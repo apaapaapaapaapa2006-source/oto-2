@@ -1,0 +1,598 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#07081a">
+<title>KIRA ─ あなたがキラカードになる</title>
+<meta name="description" content="カメラに映ったあなたが、ホログラムのキラカードになる。左右に動くとカードが傾き、虹色の箔が光の帯になって走る。プリズム・金箔・クラックアイス・ギャラクシーの四つ。撮影と録画ができる。">
+<!--
+  KIRA キラ ─ あなたがキラカードになる
+
+  REFERENCE  90 年代のトレーディングカードの「キラ」（ホロ箔の当たりカード）。傾けると箔の虹色が光の帯になって
+             走り、絵柄の人物だけが箔の上に浮いて見える、あの一枚。袋から出した瞬間の裏面からの一回転も。
+  LAYERS     1 夜の机（暗い紺の地、カードの落とす影、部屋の色がうっすら映る）
+             2 カード本体（63:88、角丸。三次元で傾くので、遠い側が小さく見える）
+             3 箔（プリズムの放射と細い斜線／金箔のヘアライン／ひび割れた氷の破片／黒地の星屑。
+                傾きで色が動き、光の帯が斜めに走る）
+             4 絵柄の窓（あなたを人の切り抜きで箔の上に立たせ、輪郭に虹の縁、明るい所にだけ箔が透ける）
+             5 枠と刷り（金属の縁、名前の帯、レアリティの星、通し番号、HOLO の印）
+             6 きらめき（速く動くと星が散る）と音（光の帯が通るたびの小さな鈴、めくる音）
+  MOTION     あなたが左右・上下に動くと、カードがその向きへ傾く（ばねで少し行き過ぎて戻る）。
+             カードを指でなぞっても傾けられる。タップでくるりと一回転。
+             はじめは素のカメラ。「カードにする」で裏面から一回転して表になる。
+  PALETTE    夜の紺 #07081a ／ 金 #e8c15a ／ 銀 #d9e3ef ／ 刷りの黒 #121420
+  TYPE       Bungee（カードの名前と番号）と M PLUS 1p（画面の文字）
+  TECH       WebGL2 の一枚のシェーダで、画面の画素ごとにカードの平面との交点を求める。
+             人の切り抜きは MediaPipe ImageSegmenter（selfie）。読めないときは箔の上にそのままの映像を貼り、カードは自然に揺れる。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bungee&family=M+PLUS+1p:wght@400;700&display=swap">
+<style>
+  :root{--bg:#07081a;--fg:#eef0ff;--dim:rgba(238,240,255,.62);--line:rgba(238,240,255,.22);--gold:#e8c15a;--glass:rgba(10,12,34,.6)}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);overflow:hidden;font-family:"M PLUS 1p","Hiragino Sans",sans-serif;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #gl{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  #brand{position:fixed;left:calc(env(safe-area-inset-left) + 16px);top:calc(env(safe-area-inset-top) + 12px);pointer-events:none;
+    font-family:Bungee,sans-serif;font-size:20px;letter-spacing:.12em;background:linear-gradient(90deg,#ff9ad5,#ffe38a,#9effd8,#9ec8ff,#d7a0ff);
+    -webkit-background-clip:text;background-clip:text;color:transparent}
+  #brand small{display:block;font-family:"M PLUS 1p",sans-serif;font-size:10px;letter-spacing:.3em;color:var(--dim)}
+  #status{position:fixed;left:calc(env(safe-area-inset-left) + 16px);top:calc(env(safe-area-inset-top) + 56px);font-size:11px;color:var(--dim);
+    pointer-events:none;white-space:pre-line;line-height:1.7;max-width:calc(100vw - 110px);text-shadow:0 1px 6px #000}
+  .btn{appearance:none;font:inherit;font-size:12px;letter-spacing:.08em;color:var(--fg);background:var(--glass);border:1px solid var(--line);
+    border-radius:999px;height:40px;min-width:40px;padding:0 14px;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}
+  .btn:active{background:rgba(238,240,255,.2)}
+  .btn.on{background:var(--fg);color:#0b0d24}
+  #rec.on{background:#e23a4e;border-color:#e23a4e;color:#fff}
+  .tb{position:fixed;right:calc(env(safe-area-inset-right) + 14px);z-index:3;display:none}
+  .live .tb{display:block}
+  #gear{top:calc(env(safe-area-inset-top) + 10px);padding:0;font-size:16px}
+  #flip{top:calc(env(safe-area-inset-top) + 58px)}
+  #bar{position:fixed;left:0;right:0;bottom:0;display:none;justify-content:center;gap:10px;align-items:center;z-index:3;
+    padding:14px 16px calc(env(safe-area-inset-bottom) + 16px);pointer-events:none}
+  .live #bar{display:flex}
+  #bar .btn{pointer-events:auto}
+  #shot{width:46px;height:46px;padding:0;position:relative}
+  #shot::after{content:"";position:absolute;inset:9px;border-radius:50%;background:var(--fg)}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 14px);top:calc(env(safe-area-inset-top) + 106px);z-index:3;width:min(280px,calc(100vw - 28px));
+    padding:14px 16px;border:1px solid var(--line);border-radius:16px;background:rgba(10,12,34,.82);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+    display:flex;flex-direction:column;gap:12px;transition:opacity .25s}
+  #panel.hide{opacity:0;pointer-events:none}
+  #foils{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
+  #foils .btn{height:34px;font-size:12px;padding:0 6px}
+  .sl{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px;color:var(--dim)}
+  .sl input{width:150px;accent-color:var(--gold)}
+  #panel .note{font-size:10px;line-height:1.8;color:var(--dim)}
+  #start{position:fixed;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:24px;text-align:center;
+    background:radial-gradient(120% 80% at 50% 30%,#1b1d4a 0%,#07081a 62%)}
+  #start h1{margin:0;font-family:Bungee,sans-serif;font-weight:400;font-size:clamp(60px,20vw,120px);letter-spacing:.06em;line-height:1;
+    background:linear-gradient(100deg,#ff9ad5 0%,#ffe38a 25%,#9effd8 50%,#9ec8ff 75%,#d7a0ff 100%);background-size:200% 100%;
+    -webkit-background-clip:text;background-clip:text;color:transparent;animation:sh 3s linear infinite}
+  @keyframes sh{to{background-position:-200% 0}}
+  #start .jp{font-size:13px;letter-spacing:.6em;padding-left:.6em;color:var(--gold);margin-top:-6px}
+  #start p{margin:0;max-width:330px;font-size:13px;line-height:2;color:var(--dim)}
+  #go{appearance:none;font:inherit;font-size:14px;letter-spacing:.4em;padding:14px 40px 14px 46px;border-radius:999px;border:0;color:#0b0d24;
+    background:linear-gradient(100deg,#ff9ad5,#ffe38a,#9effd8,#9ec8ff,#d7a0ff);font-weight:700}
+  #err{color:#ff9fb0;font-size:12px;line-height:1.8;max-width:330px;white-space:pre-line;min-height:1em}
+  #mini{width:86px;height:120px;border-radius:8px;border:2px solid var(--gold);
+    background:conic-gradient(from 30deg,#ff9ad5,#ffe38a,#9effd8,#9ec8ff,#d7a0ff,#ff9ad5);transform:rotate(-8deg);
+    box-shadow:0 10px 30px rgba(0,0,0,.5);animation:tilt 3s ease-in-out infinite}
+  @keyframes tilt{50%{transform:rotate(8deg) scale(1.04)}}
+  @media (prefers-reduced-motion:reduce){#start h1,#mini{animation:none}}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+
+<div id="brand">KIRA<small>キ ラ ／ APARTMENT</small></div>
+<div id="status"></div>
+
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<div id="bar">
+  <button class="btn on" id="card">▣ カード</button>
+  <button class="btn" id="rec">● REC</button>
+  <button class="btn" id="shot" aria-label="いまの画面を保存"></button>
+</div>
+<div id="panel" class="hide">
+  <div id="foils">
+    <button class="btn on" data-f="0">プリズム</button><button class="btn" data-f="1">金箔</button>
+    <button class="btn" data-f="2">クラックアイス</button><button class="btn" data-f="3">ギャラクシー</button>
+  </div>
+  <label class="sl">傾き<input id="tiltk" type="range" min="0" max="2" step="0.05" value="1"></label>
+  <label class="sl">箔の強さ<input id="foilk" type="range" min="0.2" max="1.6" step="0.05" value="1"></label>
+  <div class="note">左右・上下に動くと、カードがその向きへ傾いて光の帯が走る。カードを指でなぞっても傾く。タップでくるりと一回転。</div>
+</div>
+
+<div id="start">
+  <div id="mini"></div>
+  <h1>KIRA</h1>
+  <div class="jp">キラカード</div>
+  <p>カメラに映ったあなたが、<br>ホログラムのキラカードになる。<br>左右に動くとカードが傾いて、<br>虹色の箔が光の帯になって走る。</p>
+  <button id="go">START</button>
+  <div id="err"></div>
+</div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const cv = $('gl'), vid = $('vid'), statusEl = $('status');
+const say = (t, ms) => { statusEl.textContent = t; if (ms) { clearTimeout(say.t); say.t = setTimeout(() => { if (statusEl.textContent === t) statusEl.textContent = ''; }, ms); } };
+
+const gl = cv.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: false });
+if (!gl) { $('err').textContent = 'この端末では WebGL2 が使えません。新しい Safari か Chrome で開いてください。'; $('go').disabled = true; throw new Error('no webgl2'); }
+
+const VS = `#version 300 es
+in vec2 p; out vec2 vUv; void main(){ vUv = p*.5+.5; gl_Position = vec4(p,0.,1.); }`;
+const FS = `#version 300 es
+precision highp float; in vec2 vUv; out vec4 o;
+uniform sampler2D uCam, uMask, uFront, uBack;
+uniform vec2 uRes, uHalf, uCenter, uArtScale, uArtShift, uFull;
+uniform vec3 uRot;           // x tilt, y tilt, z roll
+uniform float uMir, uSeg, uFoil, uFoilK, uTime, uShow, uSpark, uFocal;
+const float PI = 3.14159265;
+float h21(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7)))*43758.5453); }
+vec2 h22(vec2 p){ return fract(sin(vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3))))*43758.5453); }
+vec3 spec(float x){ return .5 + .5*cos(6.2832*(x + vec3(0., .33, .67))); }
+vec3 camAt(vec2 c){ if(uMir > .5) c.x = 1. - c.x; return texture(uCam, clamp(c, .001, .999)).rgb; }
+float maskAt(vec2 c){ if(uMir > .5) c.x = 1. - c.x; return texture(uMask, clamp(c, .001, .999)).r; }
+mat3 rotX(float a){ float c = cos(a), s = sin(a); return mat3(1.,0.,0., 0.,c,s, 0.,-s,c); }
+mat3 rotY(float a){ float c = cos(a), s = sin(a); return mat3(c,0.,-s, 0.,1.,0., s,0.,c); }
+mat3 rotZ(float a){ float c = cos(a), s = sin(a); return mat3(c,s,0., -s,c,0., 0.,0.,1.); }
+// voronoi: distance to the nearest cell centre and that cell's id
+vec3 vor(vec2 p){ vec2 i = floor(p), f = fract(p); float d = 9.; vec2 id = vec2(0.);
+  for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){ vec2 g = vec2(x,y), q = g + h22(i+g) - f; float e = dot(q,q); if(e < d){ d = e; id = i+g; } }
+  return vec3(sqrt(d), id); }
+// the foil, seen from a tilt: returns colour; uv in card space, t = tilt vector
+vec3 foil(vec2 uv, vec2 t, float sweep){
+  float diag = uv.x*.7 + uv.y*.55;
+  float band = exp(-pow((diag - .62 - sweep)/.17, 2.)) + .55*exp(-pow((diag - .1 - sweep*1.3)/.1, 2.));
+  vec3 c;
+  if(uFoil < .5){        // prism: a starburst from the upper corner plus fine diagonal lines
+    vec2 q = uv - vec2(.82, .08); float ang = atan(q.y, q.x), r = length(q);
+    float rays = .5 + .5*sin(ang*36. + r*6.);
+    float lines = .5 + .5*sin((uv.x - uv.y*1.4)*260.);
+    float x = r*1.6 + ang*.08 + t.x*1.4 - t.y*1.1 + rays*.12;
+    c = spec(x)*(.35 + .45*rays*lines) + spec(x + .2)*band*.9;
+  } else if(uFoil < 1.5){ // gold leaf: brushed hairlines that catch the light
+    float hair = .5 + .5*sin(uv.y*900. + sin(uv.x*40.)*3.) * (.6 + .4*h21(floor(uv*vec2(3., 400.))));
+    vec3 gold = vec3(1., .78, .32);
+    c = gold*(.28 + .35*hair) + gold*band*(1.1 + .5*hair) + spec(diag*2. + t.x)*band*.18;
+  } else if(uFoil < 2.5){ // cracked ice: shards, each tilted its own way
+    vec3 v = vor(uv*vec2(9., 12.6));
+    float tilt = h21(v.yz)*6.2832; vec2 sn = vec2(cos(tilt), sin(tilt));
+    float face = .5 + .5*sin(dot(sn, t)*6. + h21(v.yz + 3.)*6.2832);
+    c = mix(vec3(.62, .72, .86), vec3(1.), face*.6)*(.35 + .5*face) + spec(face + diag)*(.25 + band*.8)*face;
+    c += band*.5;
+  } else {                // galaxy: black foil with star glitter
+    vec3 v = vor(uv*vec2(40., 56.)); float tw = h21(v.yz);
+    float star = smoothstep(.12, .0, v.x)*step(.55, tw)*(.4 + .6*sin(tw*40. + t.x*14. - t.y*9.));
+    vec3 v2 = vor(uv*vec2(12., 17.)); float big = smoothstep(.06, .0, v2.x)*step(.8, h21(v2.yz));
+    c = vec3(.03, .03, .08) + vec3(.12, .06, .22)*(1. - uv.y) + spec(tw + t.x*.5)*max(star, 0.)*1.2 + vec3(1.)*big*(.6 + band);
+    c += spec(diag*1.5 + t.x)*band*.35;
+  }
+  return c;
+}
+void main(){
+  vec2 px = vec2(vUv.x*uRes.x, (1. - vUv.y)*uRes.y);   // top-down pixels
+  // the room behind: the camera full-screen while plain, then a dark desk tinted by the room
+  vec2 sc = px/uRes; vec2 ca = .5 + (sc - .5)*uFull;
+  vec3 room = camAt(ca);
+  float vig = 1. - .55*smoothstep(.2, .9, length((sc - .5)*vec2(uRes.x/uRes.y, 1.)));
+  vec3 desk = mix(vec3(.028, .03, .085), room*.22, .35)*vig;
+  vec3 col = mix(room, desk, smoothstep(0., .35, uShow));
+  // the card plane: eye at (0,0,-F) looking through the screen plane z=0
+  mat3 R = rotZ(uRot.z)*rotY(uRot.y)*rotX(uRot.x);
+  vec3 ax = R*vec3(1.,0.,0.), ay = R*vec3(0.,1.,0.), nz = R*vec3(0.,0.,1.);
+  vec3 E = vec3(0., 0., -uFocal), D = vec3(px - uCenter, uFocal);
+  float dn = dot(D, nz);
+  // soft shadow under the card
+  vec2 sd = (px - uCenter - vec2(0., uHalf.y*.06))/(uHalf*1.04);
+  float sh = 1. - .65*smoothstep(1.25, .7, max(abs(sd.x), abs(sd.y)))*smoothstep(0., .5, uShow);
+  col *= sh;
+  if(abs(dn) > 1e-4 && uShow > .001){
+    float t = dot(-E, nz)/dn; vec3 hit = E + t*D;
+    vec2 lc = vec2(dot(hit, ax), dot(hit, ay))/uHalf;   // -1..1
+    vec2 uv = lc*.5 + .5;
+    vec2 q = abs(lc) - vec2(1.) + vec2(.08, .08*uHalf.x/uHalf.y);
+    float rr = .08, dbox = length(max(q + rr, 0.)) - rr;
+    float inside = smoothstep(.006, -.006, dbox);
+    if(inside > 0.){
+      vec2 tv = vec2(uRot.y, -uRot.x);
+      float sweep = tv.x*1.3 - tv.y*1.0 + .12*sin(uTime*.6);
+      vec3 cc;
+      if(dn < 0.){
+        // the back of the card
+        vec4 b = texture(uBack, vec2(1. - uv.x, uv.y));
+        cc = b.rgb + spec(uv.x + uv.y + tv.x)*exp(-pow((uv.x*.7 + uv.y*.55 - .6 - sweep)/.2, 2.))*.25;
+      } else {
+        vec3 fo = foil(uv, tv, sweep)*uFoilK;
+        cc = fo;
+        // the picture window
+        vec2 aw0 = vec2(.075, .1), aw1 = vec2(.925, .655);
+        vec2 au = (uv - aw0)/(aw1 - aw0);
+        float inArt = step(0., au.x)*step(au.x, 1.)*step(0., au.y)*step(au.y, 1.);
+        if(inArt > 0.){
+          vec2 cu = .5 + (au - .5)*uArtScale + uArtShift;
+          vec3 me = camAt(cu);
+          float m = uSeg > .5 ? smoothstep(.3, .7, maskAt(cu)) : 1.;
+          float lum = dot(me, vec3(.299,.587,.114));
+          me = clamp((me - .5)*1.15 + .53, 0., 1.);
+          me = mix(vec3(lum), me, 1.18);
+          // a little foil shows through your highlights; a rainbow edge rings you
+          me = mix(me, me*.7 + fo*.6, smoothstep(.62, .95, lum)*.35*uFoilK);
+          float e = uSeg > .5 ? smoothstep(.12, .5, maskAt(cu)) - smoothstep(.5, .88, maskAt(cu)) : 0.;
+          vec3 bgArt = uSeg > .5 ? fo : mix(me, fo, .45);
+          cc = mix(bgArt, me, m) + spec(au.y*2. + tv.x*2. + uTime*.1)*e*1.1;
+          // inner bevel of the window
+          vec2 bd = min(au, 1. - au); float bev = min(bd.x, bd.y*.9);
+          cc *= .72 + .28*smoothstep(0., .02, bev);
+        }
+        // printed chrome: frame, name band, stars, number, seal
+        vec4 f = texture(uFront, uv);
+        cc = mix(cc, f.rgb*(f.a > .5 ? 1. : 1.), f.a);
+        // the metal frame catches the light too
+        float fr = smoothstep(.0, .002, min(min(uv.x, 1. - uv.x), min(uv.y, 1. - uv.y)) - .0) * (1. - smoothstep(.04, .045, min(min(uv.x, 1. - uv.x), min(uv.y, 1. - uv.y)*1.4)));
+        vec3 metal = uFoil > 1.5 && uFoil < 2.5 ? vec3(.85, .9, .97) : vec3(.95, .76, .34);
+        cc = mix(cc, metal*(.55 + .6*exp(-pow((uv.x*.7 + uv.y*.55 - .62 - sweep)/.12, 2.))) + spec(uv.y + tv.x)*.08, fr);
+        // a clear gloss over everything
+        float gloss = exp(-pow((uv.x*.7 + uv.y*.55 - .66 - sweep*1.1)/.05, 2.));
+        cc += gloss*.22;
+        // glitter that bursts when you move fast
+        vec3 gv = vor(uv*vec2(26., 36.) + floor(uTime*8.)*.37); float g = smoothstep(.09, .0, gv.x)*step(1. - uSpark*.5, h21(gv.yz));
+        cc += spec(h21(gv.yz))*g*1.4;
+      }
+      // darker rim on the very edge of the card, for thickness
+      cc *= 1. - .35*smoothstep(-.012, 0., dbox);
+      col = mix(col, cc, inside*smoothstep(0., .12, uShow));
+    }
+  }
+  o = vec4(col, 1.);
+}`;
+function sh(t, s){ const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x);
+  if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) { const m = gl.getShaderInfoLog(x); $('err').textContent = 'shader: ' + m; throw new Error(m); } return x; }
+const P = gl.createProgram(); gl.attachShader(P, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(P, sh(gl.FRAGMENT_SHADER, FS));
+gl.bindAttribLocation(P, 0, 'p'); gl.linkProgram(P); gl.useProgram(P);
+const U = {}; const u = n => (n in U) ? U[n] : (U[n] = gl.getUniformLocation(P, n));
+gl.bindVertexArray(gl.createVertexArray()); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+function tex(){ const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); return t; }
+const camTex = tex(), maskTex = tex(), frontTex = tex(), backTex = tex();
+gl.bindTexture(gl.TEXTURE_2D, camTex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([20, 22, 50, 255]));
+gl.bindTexture(gl.TEXTURE_2D, maskTex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([255]));
+
+/* ---------------- printed card chrome (front and back) ---------------- */
+const serial = String(1 + Math.floor(Math.random()*999)).padStart(3, '0');
+const today = (() => { const d = new Date(); return d.getFullYear() + '.' + String(d.getMonth() + 1).padStart(2, '0') + '.' + String(d.getDate()).padStart(2, '0'); })();
+function paintFront(){
+  const c = document.createElement('canvas'); c.width = 630; c.height = 880; const g = c.getContext('2d');
+  g.clearRect(0, 0, 630, 880);
+  // name band
+  const nb = g.createLinearGradient(0, 590, 0, 660); nb.addColorStop(0, 'rgba(14,16,34,.92)'); nb.addColorStop(1, 'rgba(26,28,58,.92)');
+  g.fillStyle = nb; g.beginPath(); g.roundRect(44, 596, 542, 62, 10); g.fill();
+  g.strokeStyle = 'rgba(232,193,90,.9)'; g.lineWidth = 3; g.stroke();
+  g.fillStyle = '#f4f0e0'; g.font = '40px Bungee, sans-serif'; g.textBaseline = 'middle'; g.fillText('KIRA', 66, 629);
+  g.fillStyle = '#e8c15a'; g.font = '30px sans-serif'; g.textAlign = 'right'; g.fillText('★★★★★', 568, 629); g.textAlign = 'left';
+  // text box
+  g.fillStyle = 'rgba(244,240,224,.9)'; g.beginPath(); g.roundRect(44, 676, 542, 150, 10); g.fill();
+  g.strokeStyle = 'rgba(232,193,90,.9)'; g.lineWidth = 3; g.stroke();
+  g.fillStyle = '#1b1c30'; g.font = '700 22px "M PLUS 1p", sans-serif'; g.fillText('SECRET RARE · HOLO', 66, 708);
+  g.fillStyle = '#3a3c58'; g.font = '20px "M PLUS 1p", sans-serif';
+  g.fillText('傾けると光る、今日だけの一枚。', 66, 748); g.fillText(today, 66, 786);
+  g.font = '22px Bungee, sans-serif'; g.textAlign = 'right'; g.fillText('No.' + serial + '/999', 566, 786); g.textAlign = 'left';
+  // HOLO seal
+  const sg = g.createLinearGradient(500, 690, 580, 740); ['#ff9ad5', '#ffe38a', '#9effd8', '#9ec8ff'].forEach((s, i) => sg.addColorStop(i/3, s));
+  g.fillStyle = sg; g.beginPath(); g.ellipse(536, 718, 34, 20, 0, 0, Math.PI*2); g.fill();
+  g.fillStyle = '#1b1c30'; g.font = '14px Bungee, sans-serif'; g.textAlign = 'center'; g.fillText('HOLO', 536, 719); g.textAlign = 'left';
+  // thin line around the picture window
+  g.strokeStyle = 'rgba(232,193,90,.95)'; g.lineWidth = 4; g.strokeRect(47, 88, 536, 488);
+  gl.bindTexture(gl.TEXTURE_2D, frontTex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
+}
+function paintBack(){
+  const c = document.createElement('canvas'); c.width = 630; c.height = 880; const g = c.getContext('2d');
+  const bg = g.createRadialGradient(315, 440, 40, 315, 440, 560); bg.addColorStop(0, '#2b3bb0'); bg.addColorStop(1, '#0a0f3c'); g.fillStyle = bg; g.fillRect(0, 0, 630, 880);
+  g.save(); g.translate(315, 440);
+  for (let i = 0; i < 48; i++) { g.rotate(Math.PI*2/48); g.fillStyle = i % 2 ? 'rgba(255,255,255,.05)' : 'rgba(120,160,255,.08)'; g.beginPath(); g.moveTo(0, 0); g.lineTo(700, -40); g.lineTo(700, 40); g.fill(); }
+  g.restore();
+  g.strokeStyle = '#e8c15a'; g.lineWidth = 18; g.strokeRect(9, 9, 612, 862);
+  g.beginPath(); g.ellipse(315, 440, 230, 150, -0.15, 0, Math.PI*2); g.fillStyle = '#f2c94c'; g.fill(); g.lineWidth = 8; g.strokeStyle = '#0a0f3c'; g.stroke();
+  g.fillStyle = '#0a0f3c'; g.font = '120px Bungee, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('KIRA', 315, 448);
+  gl.bindTexture(gl.TEXTURE_2D, backTex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
+}
+paintFront(); paintBack();
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { paintFront(); paintBack(); });
+
+/* ---------------- size ---------------- */
+let W = 0, H = 0;
+function resize(){ const dpr = Math.min(devicePixelRatio || 1, 2); let w = innerWidth*dpr, h = innerHeight*dpr;
+  const k = Math.min(1, Math.sqrt(2.0e6/(w*h))); w = Math.round(w*k); h = Math.round(h*k); if (w !== W || h !== H) { W = cv.width = w; H = cv.height = h; } }
+addEventListener('resize', resize); resize();
+
+/* ---------------- camera ---------------- */
+let facing = 'user', stream = null, camOK = false;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+const mirrored = () => facing === 'user';
+
+/* ---------------- person cut-out, and where you are ---------------- */
+let seg = null, segFailed = false, mask8 = null, mw = 0, mh = 0, lastVT = -1, lastTs = 0, hasMask = false;
+const me = { x: .5, y: .45, ok: false, vx: 0, vy: 0 };
+async function initSeg(){
+  try {
+    const { FilesetResolver, ImageSegmenter } = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+    const fs = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    const opts = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite', delegate: d },
+      runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false });
+    try { seg = await ImageSegmenter.createFromOptions(fs, opts('GPU')); } catch (e) { seg = await ImageSegmenter.createFromOptions(fs, opts('CPU')); }
+    say('');
+  } catch (e) { console.warn(e); segFailed = true; say('人の切り抜きを読み込めませんでした（ネット接続を確認）。\nそのままの映像でカードになります。', 7000); }
+}
+function segment(now, dt){
+  if (!seg || !camOK || vid.readyState < 2 || vid.currentTime === lastVT) return;
+  lastVT = vid.currentTime; const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts;
+  let r = null; try { r = seg.segmentForVideo(vid, ts); } catch (e) { return; }
+  try {
+    const m = r && r.confidenceMasks && r.confidenceMasks[0];
+    if (!m || !(m.width > 0) || !(m.height > 0)) return;
+    const f = m.getAsFloat32Array();
+    if (!mask8 || mw !== m.width || mh !== m.height) { mw = m.width; mh = m.height; mask8 = new Uint8Array(mw*mh); }
+    let sx = 0, sy = 0, sn = 0;
+    for (let y = 0; y < mh; y++) for (let x = 0; x < mw; x++) { const i = y*mw + x, v = f[i]; const b = v > 0 ? (v < 1 ? v*255 : 255) : 0; mask8[i] = b;
+      if (b > 128 && (x & 3) === 0 && (y & 3) === 0) { sx += x; sy += y; sn++; } }
+    gl.bindTexture(gl.TEXTURE_2D, maskTex); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, mw, mh, 0, gl.RED, gl.UNSIGNED_BYTE, mask8); hasMask = true;
+    if (sn > 20) {   // where you are in the picture (screen space, mirrored like the picture)
+      let x = sx/sn/mw, y = sy/sn/mh; if (mirrored()) x = 1 - x;
+      const k = 1 - Math.exp(-dt*10);
+      const nx = me.x + (x - me.x)*k, ny = me.y + (y - me.y)*k;
+      me.vx = (nx - me.x)/Math.max(dt, 1e-3); me.vy = (ny - me.y)/Math.max(dt, 1e-3); me.x = nx; me.y = ny; me.ok = true;
+    } else { me.ok = false; me.vx = me.vy = 0; }
+  } finally { if (r && r.close) r.close(); }
+}
+
+/* ---------------- tilt: a spring toward where you lean ---------------- */
+const tilt = { x: 0, y: 0, vx: 0, vy: 0, drag: null, dx: 0, dy: 0, spin: 0, spinV: 0 };
+let show = 0, showGoal = 1, flipT = 1, foilType = 0, tiltK = 1, foilK = 1, spark = 0;
+cv.addEventListener('pointerdown', e => {
+  $('panel').classList.add('hide');
+  if (showGoal < .5) return;
+  tilt.drag = { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, t: performance.now() }; cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener('pointermove', e => { const d = tilt.drag; if (!d) return;
+  tilt.dx = Math.max(-.8, Math.min(.8, (e.clientX - d.x0)/innerWidth*2.2)); tilt.dy = Math.max(-.7, Math.min(.7, (e.clientY - d.y0)/innerHeight*2.2)); });
+const endDrag = e => { const d = tilt.drag; if (!d) return; tilt.drag = null;
+  const moved = Math.hypot(e.clientX - d.x0, e.clientY - d.y0), quick = performance.now() - d.t < 350;
+  if (moved < 10 && quick) { tilt.spinV += 14; chime(1.2); }   // tap: spin once
+  tilt.dx = tilt.dy = 0; };
+cv.addEventListener('pointerup', endDrag); cv.addEventListener('pointercancel', endDrag);
+
+/* ---------------- sound ---------------- */
+let AC = null, master = null, recDest = null, verb = null, lastBand = 0;
+function initAudio(){
+  AC = new (window.AudioContext || window.webkitAudioContext)();
+  master = AC.createGain(); master.gain.value = .7; const comp = AC.createDynamicsCompressor(); master.connect(comp); comp.connect(AC.destination);
+  recDest = AC.createMediaStreamDestination(); comp.connect(recDest);
+  const len = AC.sampleRate*1.8 | 0, ir = AC.createBuffer(2, len, AC.sampleRate);
+  for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < len; i++) d[i] = (Math.random()*2 - 1)*Math.pow(1 - i/len, 3.2); }
+  verb = AC.createConvolver(); verb.buffer = ir; const vg = AC.createGain(); vg.gain.value = .55; verb.connect(vg); vg.connect(master);
+}
+const SCALE = [0, 4, 7, 11, 14, 19, 23];
+function chime(v = 1, base = 1046.5){
+  if (!AC) return; const t0 = AC.currentTime;
+  for (let i = 0; i < 4; i++) { const t = t0 + i*.055, o = AC.createOscillator(), g = AC.createGain();
+    o.type = 'sine'; o.frequency.value = base*Math.pow(2, SCALE[(Math.random()*SCALE.length) | 0]/12);
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(.06*v, t + .005); g.gain.exponentialRampToValueAtTime(.0001, t + .9);
+    o.connect(g); g.connect(master); g.connect(verb); o.start(t); o.stop(t + 1); }
+}
+function whoosh(){
+  if (!AC) return; const t = AC.currentTime, n = AC.createBufferSource(), b = AC.createBuffer(1, AC.sampleRate*.5 | 0, AC.sampleRate), d = b.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = (Math.random()*2 - 1)*Math.sin(Math.PI*i/d.length);
+  const bp = AC.createBiquadFilter(), g = AC.createGain(); bp.type = 'bandpass'; bp.Q.value = .8; bp.frequency.setValueAtTime(600, t); bp.frequency.exponentialRampToValueAtTime(3000, t + .45);
+  g.gain.value = .25; n.buffer = b; n.connect(bp); bp.connect(g); g.connect(master); n.start(t);
+}
+
+/* ---------------- loop ---------------- */
+let last = performance.now(), T = 0, shotReq = false;
+function frame(now){
+  requestAnimationFrame(frame);
+  const dt = Math.min(.05, Math.max(.001, (now - last)/1000)); last = now; T += dt; resize();
+  if (camOK && vid.readyState >= 2) { gl.bindTexture(gl.TEXTURE_2D, camTex); try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, vid); } catch (e) {} }
+  segment(now, dt);
+  // where the card wants to lean: toward you, plus a finger, plus a slow sway when no one is found
+  const sway = me.ok ? 0 : 1;
+  const gx = me.ok ? (me.x - .5)*1.1 : .25*Math.sin(T*.7);
+  const gy = me.ok ? (me.y - .42)*.8 : .12*Math.sin(T*.53 + 1);
+  const ty = (gx + tilt.dx)*tiltK, tx = -(gy + tilt.dy)*tiltK*.8;
+  tilt.vx += ((tx - tilt.x)*38 - tilt.vx*7)*dt; tilt.vy += ((ty - tilt.y)*38 - tilt.vy*7)*dt;
+  tilt.x += tilt.vx*dt; tilt.y += tilt.vy*dt;
+  tilt.spinV *= Math.exp(-dt*2.2); tilt.spin += tilt.spinV*dt;
+  if (tilt.spinV < .6) { const k = Math.round(tilt.spin/(Math.PI*2))*Math.PI*2; tilt.spin += (k - tilt.spin)*Math.min(1, dt*6); }
+  const speed = Math.hypot(me.vx, me.vy);
+  spark += (Math.min(1, speed*1.6) - spark)*Math.min(1, dt*(speed > .3 ? 8 : 1.5));
+  show += (showGoal - show)*Math.min(1, dt*(showGoal > show ? 2.2 : 5));
+  flipT = Math.min(1, flipT + dt/1.3);
+  const ease = 1 - Math.pow(1 - flipT, 3);
+  // layout: the card fits the short side, a little above centre (above the buttons)
+  const ar = 63/88, maxH = H*.78, maxW = W*.9; let ch = Math.min(maxH, maxW/ar); const cw = ch*ar;
+  const scaleIn = 1 + (1 - ease)*.25;
+  gl.useProgram(P);
+  gl.uniform2f(u('uRes'), W, H); gl.uniform2f(u('uHalf'), cw/2*scaleIn, ch/2*scaleIn); gl.uniform2f(u('uCenter'), W/2, H*.47);
+  gl.uniform3f(u('uRot'), tilt.x, tilt.y + (1 - ease)*Math.PI*2 + tilt.spin, (1 - ease)*.25);
+  gl.uniform1f(u('uFocal'), Math.max(W, H)*1.6);
+  // picture window crop: cover the window's aspect, centred on you
+  const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, va = vw/vh, wa = (.85*cw)/(.555*ch);
+  let sx = 1, sy = 1; if (va > wa) sx = wa/va; else sy = va/wa; sx *= .92; sy *= .92;
+  const cx = me.ok ? Math.max(sx/2, Math.min(1 - sx/2, me.x)) : .5;
+  gl.uniform2f(u('uArtScale'), sx, sy); gl.uniform2f(u('uArtShift'), cx - .5, Math.max(-.5 + sy/2, Math.min(.5 - sy/2, (me.ok ? me.y - .05 : .45) - .5))*.6);
+  const fa = W/H; let fx = 1, fy = 1; if (va > fa) fx = fa/va; else fy = va/fa;
+  gl.uniform1f(u('uMir'), mirrored() ? 1 : 0); gl.uniform1f(u('uSeg'), hasMask ? 1 : 0); gl.uniform1f(u('uFoil'), foilType); gl.uniform1f(u('uFoilK'), foilK);
+  gl.uniform1f(u('uTime'), T); gl.uniform1f(u('uShow'), show); gl.uniform1f(u('uSpark'), spark);
+  gl.uniform2f(u('uFull'), fx, fy);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, camTex); gl.uniform1i(u('uCam'), 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, maskTex); gl.uniform1i(u('uMask'), 1);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, frontTex); gl.uniform1i(u('uFront'), 2);
+  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, backTex); gl.uniform1i(u('uBack'), 3);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  // a chime each time the light band crosses the middle of the card
+  const band = Math.sign(tilt.y*1.3 + tilt.x*1.0 - .02);
+  if (band !== lastBand && show > .8 && Math.abs(tilt.vy) + Math.abs(tilt.vx) > .25) chime(.5, 1568);
+  lastBand = band;
+  if (shotReq) { shotReq = false; saveShot(); }
+}
+
+/* ---------------- UI ---------------- */
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  try { initAudio(); if (AC.state === 'suspended') AC.resume().catch(() => {}); } catch (e) { console.warn(e); }
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  show = 0; showGoal = 1; flipT = 0; setTimeout(whoosh, 50); setTimeout(() => chime(1), 900);
+  if (!seg && !segFailed) { say('人の切り抜きを準備中…'); initSeg(); }
+};
+$('card').onclick = e => {
+  showGoal = showGoal > .5 ? 0 : 1; e.currentTarget.classList.toggle('on', showGoal > .5); e.currentTarget.textContent = showGoal > .5 ? '▣ カード' : '□ 素のカメラ';
+  if (showGoal > .5) { flipT = 0; whoosh(); setTimeout(() => chime(1), 850); }
+};
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  hasMask = false; me.ok = false; lastVT = -1;
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+document.querySelectorAll('#foils .btn').forEach(b => b.onclick = () => { foilType = +b.dataset.f; document.querySelectorAll('#foils .btn').forEach(x => x.classList.toggle('on', x === b)); chime(.7); });
+$('tiltk').oninput = e => tiltK = +e.target.value; $('foilk').oninput = e => foilK = +e.target.value;
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'kira_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording') { mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder) { say('このブラウザでは録画できません', 3000); return; }
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracks), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err) { say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'kira_' + Date.now() + '.' + ext;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+window.__kira = { state: () => ({ show: +show.toFixed(2), seg: !!seg, segFailed, hasMask, me: { x: +me.x.toFixed(3), y: +me.y.toFixed(3), ok: me.ok }, tilt: [+tilt.x.toFixed(2), +tilt.y.toFixed(2)], foilType, facing }),
+  setFoil: f => { foilType = f; } };
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
