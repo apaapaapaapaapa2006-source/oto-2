@@ -1,0 +1,486 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#1a1003">
+<title>TAIYO ─ 黄色い太陽の霧に立つ</title>
+<meta name="description" content="部屋がナトリウム灯の黄色い光だけになり、霧の向こうの巨大な太陽を背に、あなたは影になって立つ。体のふちが光り、霧の中に光の筋が走り、動くと霧がかき回される。太陽・霧・虹の三つ。撮影と録画ができる。">
+<!--
+  TAIYO 太陽 ─ 黄色い太陽の霧に立つ
+
+  REFERENCE  オラファー・エリアソン「ウェザー・プロジェクト」（2003、テート・モダンのタービン・ホール）。
+             単一の波長しか出さないナトリウム灯の半円と天井の鏡で、霧の満ちたホールに巨大な太陽をつくった。
+             その光の中では色が消え、すべてが黄色と黒になり、来た人は太陽を背に影になった。
+             「霧」は同じ作家の、色の霧の中を手探りで歩く「Your blind passenger」（2010）、
+             「虹」は霧の幕に虹が浮かぶ「Beauty」（1993）から。虹は見る人の頭の影を中心に、四十二度の輪になる。
+  LAYERS     1 部屋（ナトリウムの光で、色が消えて黄色と黒の二色になる）
+             2 霧（ゆっくり流れ、動いた所がかき回されて渦になる）
+             3 太陽（頭の後ろの巨大な円。まわりに光のにじみ）
+             4 光の筋（太陽から霧の中へ。あなたの体が光をさえぎるので、体の影の筋ができる）
+             5 あなた（逆光の影。太陽の側のふちが光る）
+             6 天井の鏡（上のほうに、さかさまのホールがぼんやり映る）
+             7 音（ホールの低いうなりと、ランプのかすかな音。動くと霧の音がふくらむ）
+  PALETTE    ナトリウムの黄 #ffc23a ／ 影の焦げ茶 #1a1003 ／ 霧の琥珀 #f29e1e
+  TYPE       Archivo Narrow（題）と BIZ UDPGothic（画面の文字）
+  MOTION     はじめは素のカメラ。「灯す」でナトリウム灯がつく ── 本物と同じく、はじめは暗い赤で、だんだん黄色になる。
+  TECH       WebGL2。人の切り抜きは MediaPipe ImageSegmenter（selfie）。光の筋は太陽へ向かって切り抜きをたどる放射のぼかし。
+             読めないときは、部屋の暗い所が光をさえぎる。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo+Narrow:wght@500;700&family=BIZ+UDPGothic&display=swap">
+<style>
+  :root{--bg:#1a1003;--fg:#ffe7a8;--dim:rgba(255,231,168,.62);--line:rgba(255,231,168,.25);--sun:#ffc23a;--glass:rgba(26,16,3,.55)}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);overflow:hidden;font-family:"BIZ UDPGothic","Hiragino Sans",sans-serif;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #gl{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  #brand{position:fixed;left:calc(env(safe-area-inset-left) + 16px);top:calc(env(safe-area-inset-top) + 12px);pointer-events:none;
+    font-family:"Archivo Narrow",sans-serif;font-weight:700;font-size:18px;letter-spacing:.35em}
+  #brand small{display:block;font-family:"BIZ UDPGothic",sans-serif;font-size:10px;letter-spacing:.3em;color:var(--dim)}
+  #status{position:fixed;left:calc(env(safe-area-inset-left) + 16px);top:calc(env(safe-area-inset-top) + 56px);font-size:11px;color:var(--dim);
+    pointer-events:none;white-space:pre-line;line-height:1.7;max-width:calc(100vw - 110px)}
+  .btn{appearance:none;font:inherit;font-size:12px;letter-spacing:.1em;color:var(--fg);background:var(--glass);border:1px solid var(--line);
+    border-radius:999px;height:40px;min-width:40px;padding:0 14px;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}
+  .btn:active{background:rgba(255,231,168,.2)}
+  .btn.on{background:var(--sun);border-color:var(--sun);color:#1a1003}
+  #rec.on{background:#d33a2c;border-color:#d33a2c;color:#fff}
+  .tb{position:fixed;right:calc(env(safe-area-inset-right) + 14px);z-index:3;display:none}
+  .live .tb{display:block}
+  #gear{top:calc(env(safe-area-inset-top) + 10px);padding:0;font-size:16px}
+  #flip{top:calc(env(safe-area-inset-top) + 58px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:10px;align-items:center;z-index:3;
+    padding:14px 16px calc(env(safe-area-inset-bottom) + 16px);pointer-events:none}
+  .live #bar{display:flex}
+  #bar .btn{pointer-events:auto}
+  #shot{width:46px;height:46px;padding:0;position:relative}
+  #shot::after{content:"";position:absolute;inset:9px;border-radius:50%;background:var(--fg)}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 14px);top:calc(env(safe-area-inset-top) + 106px);z-index:3;width:min(280px,calc(100vw - 28px));
+    padding:14px 16px;border:1px solid var(--line);border-radius:16px;background:rgba(26,16,3,.86);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+    display:flex;flex-direction:column;gap:12px;transition:opacity .25s}
+  #panel.hide{opacity:0;pointer-events:none}
+  #modes{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+  #modes .btn{height:34px;padding:0}
+  .sl{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px;color:var(--dim)}
+  .sl input{width:150px;accent-color:var(--sun)}
+  #panel .note{font-size:10px;line-height:1.8;color:var(--dim)}
+  #start{position:fixed;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:24px;text-align:center;
+    background:radial-gradient(60% 40% at 50% 30%,#ffc23a 0%,#e88a10 30%,#5a3406 62%,#1a1003 100%)}
+  #start .disc{width:120px;height:120px;border-radius:50%;background:#fff1b8;box-shadow:0 0 60px 20px rgba(255,214,90,.8)}
+  #start h1{margin:0;font-family:"Archivo Narrow",sans-serif;font-weight:700;font-size:clamp(52px,16vw,92px);letter-spacing:.3em;padding-left:.3em;line-height:1;color:#1a1003}
+  #start .jp{font-size:13px;letter-spacing:.9em;padding-left:.9em;color:#2a1904;margin-top:-6px}
+  #start p{margin:0;max-width:330px;font-size:13px;line-height:2;color:#2a1904}
+  #go{appearance:none;font:inherit;font-size:13px;letter-spacing:.5em;padding:14px 40px 14px 46px;border-radius:999px;border:0;background:#1a1003;color:#ffe7a8}
+  #err{color:#5a0d06;font-size:12px;line-height:1.8;max-width:330px;white-space:pre-line;min-height:1em;font-weight:bold}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<div id="brand">TAIYO<small>太 陽 ／ APARTMENT</small></div>
+<div id="status"></div>
+
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<div id="bar">
+  <button class="btn on" id="lamp">◐ 灯す</button>
+  <button class="btn" id="rec">● REC</button>
+  <button class="btn" id="shot" aria-label="いまの画面を保存"></button>
+</div>
+<div id="panel" class="hide">
+  <div id="modes"><button class="btn on" data-m="0">太陽</button><button class="btn" data-m="1">霧</button><button class="btn" data-m="2">虹</button></div>
+  <label class="sl">霧の濃さ<input id="fog" type="range" min="0.2" max="1.6" step="0.05" value="1"></label>
+  <label class="sl">光の筋<input id="rays" type="range" min="0" max="2" step="0.05" value="1"></label>
+  <label class="sl">太陽の大きさ<input id="size" type="range" min="0.6" max="1.6" step="0.05" value="1"></label>
+  <div class="note">太陽を背に、あなたは影になる。体が光をさえぎって、霧の中に影の筋ができる。動くと霧がかき回される。虹は、あなたの頭の影を中心に浮かぶ。</div>
+</div>
+
+<div id="start">
+  <div class="disc"></div>
+  <h1>TAIYO</h1>
+  <div class="jp">太陽</div>
+  <p>部屋がナトリウム灯の黄色い光だけになり、<br>霧の向こうの巨大な太陽を背に、<br>あなたは影になって立つ。</p>
+  <button id="go">START</button>
+  <div id="err"></div>
+</div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const cv = $('gl'), vid = $('vid'), statusEl = $('status');
+const say = (t, ms) => { statusEl.textContent = t; if (ms) { clearTimeout(say.t); say.t = setTimeout(() => { if (statusEl.textContent === t) statusEl.textContent = ''; }, ms); } };
+
+const gl = cv.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: false });
+if (!gl) { $('err').textContent = 'この端末では WebGL2 が使えません。新しい Safari か Chrome で開いてください。'; $('go').disabled = true; throw new Error('no webgl2'); }
+const FLOAT_OK = !!gl.getExtension('EXT_color_buffer_float');
+
+const VS = `#version 300 es
+in vec2 p; out vec2 vUv; void main(){ vUv = p*.5+.5; gl_Position = vec4(p,0.,1.); }`;
+const HEAD = `#version 300 es
+precision highp float; in vec2 vUv; out vec4 o;
+uniform vec2 uScale; uniform float uMir;
+vec2 camUV(vec2 u){ vec2 c = .5 + (u-.5)*uScale; if(uMir>.5) c.x = 1.-c.x; return clamp(c, .001, .999); }
+float h1(float n){ return fract(sin(n)*43758.5453); }
+float vn(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f); float n=dot(i,vec2(1.,57.));
+  return mix(mix(h1(n),h1(n+1.),f.x), mix(h1(n+57.),h1(n+58.),f.x), f.y); }
+float fbm(vec2 p){ return .5*vn(p) + .27*vn(p*2.03 + 7.) + .15*vn(p*4.1 + 13.) + .08*vn(p*8.3 + 3.); }
+`;
+// stir: where you moved, the mist is churned (r) and pushed (gb)
+const STIR = HEAD + `
+uniform sampler2D uPrev, uMask, uMask0, uCam, uCam0; uniform vec2 uRes; uniform float uDt, uSeg;
+vec4 P(vec2 t){ return texture(uPrev, vec2(t.x, 1.-t.y)); }
+void main(){
+  vec2 u = vec2(vUv.x, 1.-vUv.y), e = 1.5/uRes, cu = camUV(u);
+  vec4 s = (P(u)*2. + P(u+vec2(e.x,0.)) + P(u-vec2(e.x,0.)) + P(u+vec2(0.,e.y)) + P(u-vec2(0.,e.y)))/6.;
+  float d = uSeg > .5 ? abs(texture(uMask, cu).r - texture(uMask0, cu).r) : length(texture(uCam, cu).rgb - texture(uCam0, cu).rgb)*1.5;
+  s.r = max(s.r*exp(-uDt*.7), smoothstep(.08, .5, d));
+  o = s;
+}`;
+const SHOW = HEAD + `
+uniform sampler2D uCam, uMask, uStir;
+uniform vec2 uRes, uSun, uHead; uniform float uSeg, uShow, uWarm, uMode, uFog, uRays, uSize, uTime;
+vec4 S(vec2 t){ return texture(uStir, vec2(t.x, 1.-t.y)); }
+float L(vec3 c){ return dot(c, vec3(.299,.587,.114)); }
+// the lamp warms up like a real low-pressure sodium lamp: dim red, then orange, then yellow
+vec3 sodium(float k){ return mix(mix(vec3(.55, .08, .05), vec3(1., .42, .06), smoothstep(0., .5, k)), vec3(1., .78, .22), smoothstep(.45, 1., k)); }
+float occ(vec2 u){   // how much this point blocks the light: you (or, with no cut-out, the dark parts of the room)
+  vec2 c = camUV(u);
+  return uSeg > .5 ? smoothstep(.35, .75, texture(uMask, c).r) : smoothstep(.45, .2, L(texture(uCam, c).rgb))*.8;
+}
+vec3 spec(float x){ return clamp(abs(fract(x + vec3(0., .67, .33))*6. - 3.) - 1., 0., 1.); }
+void main(){
+  vec2 u = vec2(vUv.x, 1.-vUv.y), cu = camUV(u);
+  float asp = uRes.x/uRes.y; vec2 ar = vec2(asp, 1.);
+  vec3 cam = texture(uCam, cu).rgb; float lum = L(cam);
+  vec4 st = S(u);
+  float m = occ(u);
+  vec3 lamp = sodium(uWarm);
+  vec3 res;
+  // the mist: slow drifting fbm, churned where you moved
+  float churn = st.r;
+  vec2 fp = u*vec2(asp, 1.)*2.6 + vec2(uTime*.018, -uTime*.01) + churn*vec2(.6, -.4)*sin(uTime*1.7 + u.yx*9.);
+  float mist = fbm(fp) + churn*.35*fbm(fp*3. + uTime*.3);
+  if(uMode < .5){
+    // ── the sun ──
+    float R = .13*uSize;
+    vec2 q = (u - uSun)*ar; float d = length(q);
+    float disc = smoothstep(R, R - .004, d);
+    float glow = exp(-max(d - R, 0.)*6.)*.75 + exp(-max(d - R, 0.)*1.8)*.28;
+    // light shafts: march from this pixel toward the sun, counting the light that is not blocked
+    float shaft = 0., w = 1.; vec2 stp = (uSun - u)/28.;
+    for(int i = 0; i < 28; i++){
+      vec2 sp = u + stp*float(i);
+      float sd = length((sp - uSun)*ar);
+      float lit = smoothstep(R*1.05, R*.6, sd) + exp(-max(sd - R, 0.)*5.)*.45;
+      shaft += lit*(1. - occ(sp))*w; w *= .955;
+    }
+    shaft /= 14.;
+    float fog = (.3 + .5*mist)*uFog;
+    vec3 room = mix(vec3(.03, .016, .0), lamp, pow(lum, 1.1))*.3;
+    vec3 bg = room*(1. - fog*.5) + lamp*fog*(.05 + glow*.95) + lamp*shaft*uRays*(.45 + .9*mist) + mix(lamp, vec3(1., .96, .82), .65)*disc*1.2;
+    // you: a backlit shadow, the side toward the sun rimmed with light
+    vec2 g = vec2(occ(u + vec2(.004, 0.)) - occ(u - vec2(.004, 0.)), occ(u + vec2(0., .004)) - occ(u - vec2(0., .004)));
+    vec2 toSun = normalize((uSun - u)*ar + 1e-5);
+    float rim = clamp(-dot(normalize(g + 1e-5), toSun), 0., 1.)*smoothstep(.0, .25, length(g))*(.6 + .8*exp(-length((u - uSun)*ar)*2.));
+    vec3 you = mix(vec3(.018, .01, .0), lamp*.2, pow(lum, 1.4)) + lamp*rim*1.35;
+    res = mix(bg, you, m);
+    res += lamp*fog*.12*m;                          // a little mist in front of you too
+    // the mirrored ceiling: the hall upside down, faint, with the seams of the panels
+    float top = .2;
+    if(u.y < top){ vec2 ru = vec2(u.x, top + (top - u.y)*3.2); ru.y = min(ru.y, .999);
+      float rm = occ(ru); vec3 rc = mix(bg*.6, vec3(.03, .02, .0), rm*.8);
+      float seam = smoothstep(.003, .0, abs(fract(u.x*7.) - .5) - .497);
+      res = mix(res, rc*(1. - .3*seam), .35*smoothstep(top, top - .06, u.y)); }
+  } else if(uMode < 1.5){
+    // ── coloured fog: you can barely see past your own hand ──
+    vec3 fc = .55 + .45*cos(6.2832*(uTime*.025 + vec3(0., .33, .67)) + u.y*1.2);
+    float fog = clamp((.55 + .5*mist)*uFog, 0., 1.);
+    vec3 room = cam*fc*.6;
+    vec3 bg = mix(room, fc*(.75 + .35*mist), fog*.9);
+    vec3 you = mix(cam*fc*.55, fc*.25, .4);
+    res = mix(bg, mix(you, fc*.8, fog*.35), m);
+  } else {
+    // ── a rainbow in a falling mist curtain, around the shadow of your head ──
+    float curtain = fbm(vec2(u.x*asp*40., u.y*2. - uTime*.9)) *.6 + fbm(vec2(u.x*asp*9., u.y*.8 - uTime*.35))*.5;
+    curtain = smoothstep(.25, .9, curtain)*(.6 + .45*mist)*uFog;
+    float d = length((u - uHead)*ar), R = .3*uSize;
+    float band = (d - R)/(.055*uSize);
+    vec3 bow = spec(clamp(band*.5 + .5, 0., 1.)*.78)*smoothstep(1.1, .7, abs(band));
+    float b2 = (d - R*1.32)/(.1*uSize);
+    vec3 bow2 = spec(clamp(.5 - b2*.5, 0., 1.)*.78)*smoothstep(1.1, .7, abs(b2))*.35;
+    vec3 room = cam*.12;
+    vec3 bg = room + vec3(.55, .6, .65)*curtain*.16 + (bow + bow2)*(.25 + curtain*1.5)*uRays;
+    vec3 you = cam*.22 + vec3(.6, .7, .8)*.05;
+    res = mix(bg, you, m);
+  }
+  o = vec4(mix(cam, res, uShow), 1.);
+}`;
+function sh(t, s){ const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x);
+  if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) { const m = gl.getShaderInfoLog(x); $('err').textContent = 'shader: ' + m; throw new Error(m); } return x; }
+const vso = sh(gl.VERTEX_SHADER, VS);
+function prog(fs){ const p = gl.createProgram(); gl.attachShader(p, vso); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs)); gl.bindAttribLocation(p, 0, 'p'); gl.linkProgram(p);
+  const c = {}; return { p, u: n => (n in c) ? c[n] : (c[n] = gl.getUniformLocation(p, n)) }; }
+const PS = prog(STIR), PD = prog(SHOW);
+gl.bindVertexArray(gl.createVertexArray()); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+function tex(){ const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); return t; }
+const camTex = [tex(), tex()], maskTex = [tex(), tex()];
+for (const t of camTex) { gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([40, 26, 6, 255])); }
+for (const t of maskTex) { gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([0])); }
+function target(w, h){ const t = tex();
+  if (FLOAT_OK) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+  else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  gl.viewport(0, 0, w, h); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); return { t, f, w, h }; }
+let A = null, B = null, W = 0, H = 0;
+function resize(){ const dpr = Math.min(devicePixelRatio || 1, 2); let w = innerWidth*dpr, h = innerHeight*dpr;
+  const k = Math.min(1, Math.sqrt(1.5e6/(w*h))); w = Math.round(w*k); h = Math.round(h*k);
+  if (w === W && h === H) return; W = cv.width = w; H = cv.height = h;
+  const s = 200/Math.min(w, h), sw = Math.round(w*s), shh = Math.round(h*s);
+  for (const x of [A, B]) if (x) { gl.deleteTexture(x.t); gl.deleteFramebuffer(x.f); }
+  A = target(sw, shh); B = target(sw, shh); }
+addEventListener('resize', resize); resize();
+
+/* ---------------- camera ---------------- */
+let facing = 'user', stream = null, camOK = false, camI = 0, lastCamT = -1;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+const mirrored = () => facing === 'user';
+function cover(){ const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, va = vw/vh, ca = W/H; return va > ca ? [ca/va, 1] : [1, va/ca]; }
+function toScreen(x, y){ const s = cover(); if (mirrored()) x = 1 - x; return [(x - .5)/s[0] + .5, (y - .5)/s[1] + .5]; }
+
+/* ---------------- person cut-out ---------------- */
+let seg = null, segFailed = false, mask8 = null, mw = 0, mh = 0, lastVT = -1, lastTs = 0, hasMask = false, maskI = 0, moveAmt = 0;
+const head = { x: .5, y: .3, ok: false };
+async function initSeg(){
+  try {
+    const { FilesetResolver, ImageSegmenter } = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+    const fs = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    const opts = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite', delegate: d },
+      runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false });
+    try { seg = await ImageSegmenter.createFromOptions(fs, opts('GPU')); } catch (e) { seg = await ImageSegmenter.createFromOptions(fs, opts('CPU')); }
+    say('');
+  } catch (e) { console.warn(e); segFailed = true; say('人の切り抜きを読み込めませんでした（ネット接続を確認）。\n部屋の暗い所が光をさえぎります。', 7000); }
+}
+let prevMask = null;
+function segment(now){
+  if (!seg || !camOK || vid.readyState < 2 || vid.currentTime === lastVT) return;
+  lastVT = vid.currentTime; const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts;
+  let r = null; try { r = seg.segmentForVideo(vid, ts); } catch (e) { return; }
+  try {
+    const m = r && r.confidenceMasks && r.confidenceMasks[0];
+    if (!m || !(m.width > 0) || !(m.height > 0)) return;
+    const f = m.getAsFloat32Array();
+    if (!mask8 || mw !== m.width || mh !== m.height) { mw = m.width; mh = m.height; mask8 = new Uint8Array(mw*mh); prevMask = new Uint8Array(mw*mh); }
+    let sx = 0, sn = 0, top = mh, diff = 0;
+    for (let y = 0; y < mh; y++) for (let x = 0; x < mw; x++) { const i = y*mw + x, v = f[i], b = v > 0 ? (v < 1 ? v*255 : 255) : 0; mask8[i] = b;
+      if ((x & 3) === 0 && (y & 3) === 0) { diff += Math.abs(b - prevMask[i]); prevMask[i] = b; if (b > 128) { sx += x; sn++; if (y < top) top = y; } } }
+    maskI ^= 1; gl.bindTexture(gl.TEXTURE_2D, maskTex[maskI]); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, mw, mh, 0, gl.RED, gl.UNSIGNED_BYTE, mask8); hasMask = true;
+    moveAmt = Math.min(1, diff/(mw*mh/16)/40);
+    if (sn > 20) { const hx = sx/sn/mw, hy = top/mh + .09; const p = toScreen(hx, hy); head.x += (p[0] - head.x)*.3; head.y += (p[1] - head.y)*.3; head.ok = true; } else head.ok = false;
+  } finally { if (r && r.close) r.close(); }
+}
+
+/* ---------------- sound: the hall ---------------- */
+let AC = null, master = null, recDest = null, humG = null, airG = null, airF = null;
+function initAudio(){
+  AC = new (window.AudioContext || window.webkitAudioContext)();
+  master = AC.createGain(); master.gain.value = .8; const comp = AC.createDynamicsCompressor(); master.connect(comp); comp.connect(AC.destination);
+  recDest = AC.createMediaStreamDestination(); comp.connect(recDest);
+  const len = AC.sampleRate*4 | 0, nb = AC.createBuffer(2, len, AC.sampleRate);
+  for (let c = 0; c < 2; c++) { const d = nb.getChannelData(c); let v = 0; for (let i = 0; i < len; i++) { v = v*.985 + (Math.random()*2 - 1)*.06; d[i] = v; } }
+  const room = AC.createBufferSource(); room.buffer = nb; room.loop = true; const rl = AC.createBiquadFilter(); rl.type = 'lowpass'; rl.frequency.value = 180;
+  humG = AC.createGain(); humG.gain.value = 0; room.connect(rl); rl.connect(humG); humG.connect(master); room.start();
+  for (const [f, g] of [[50, .05], [100, .025], [150, .012]]) { const o = AC.createOscillator(), gg = AC.createGain(); o.frequency.value = f; gg.gain.value = g; o.connect(gg); gg.connect(humG); o.start(); }
+  const air = AC.createBufferSource(); air.buffer = nb; air.loop = true; air.playbackRate.value = 1.7; airF = AC.createBiquadFilter(); airF.type = 'bandpass'; airF.Q.value = .7; airF.frequency.value = 700;
+  airG = AC.createGain(); airG.gain.value = 0; air.connect(airF); airF.connect(airG); airG.connect(master); air.start();
+}
+
+/* ---------------- loop ---------------- */
+let show = 0, showGoal = 1, warm = 0, mode = 0, fogK = 1, raysK = 1, sizeK = 1, T = 0, last = performance.now(), shotReq = false;
+function frame(now){
+  requestAnimationFrame(frame);
+  const dt = Math.min(.05, Math.max(.001, (now - last)/1000)); last = now; T += dt; resize();
+  if (camOK && vid.readyState >= 2 && vid.currentTime !== lastCamT) { lastCamT = vid.currentTime; camI ^= 1; gl.bindTexture(gl.TEXTURE_2D, camTex[camI]); try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, vid); } catch (e) {} }
+  segment(now);
+  show += (showGoal - show)*Math.min(1, dt*(showGoal > show ? 1.4 : 3));
+  warm = showGoal > .5 ? Math.min(1, warm + dt/3.2) : Math.max(0, warm - dt*2);
+  const s = cover(), sun = [.5, head.ok ? Math.max(.18, Math.min(.42, head.y)) : .3];
+  // the mist being churned
+  gl.useProgram(PS.p); let u = PS.u;
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, A.t); gl.uniform1i(u('uPrev'), 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, maskTex[maskI]); gl.uniform1i(u('uMask'), 1);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, maskTex[maskI ^ 1]); gl.uniform1i(u('uMask0'), 2);
+  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, camTex[camI]); gl.uniform1i(u('uCam'), 3);
+  gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, camTex[camI ^ 1]); gl.uniform1i(u('uCam0'), 4);
+  gl.uniform2f(u('uScale'), s[0], s[1]); gl.uniform1f(u('uMir'), mirrored() ? 1 : 0); gl.uniform2f(u('uRes'), A.w, A.h);
+  gl.uniform1f(u('uDt'), dt); gl.uniform1f(u('uSeg'), hasMask ? 1 : 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, B.f); gl.viewport(0, 0, B.w, B.h); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  { const x = A; A = B; B = x; }
+  // the hall
+  gl.useProgram(PD.p); u = PD.u;
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, camTex[camI]); gl.uniform1i(u('uCam'), 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, maskTex[maskI]); gl.uniform1i(u('uMask'), 1);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, A.t); gl.uniform1i(u('uStir'), 2);
+  gl.uniform2f(u('uScale'), s[0], s[1]); gl.uniform1f(u('uMir'), mirrored() ? 1 : 0); gl.uniform2f(u('uRes'), W, H);
+  gl.uniform2f(u('uSun'), sun[0], sun[1]); gl.uniform2f(u('uHead'), head.x, head.y);
+  gl.uniform1f(u('uSeg'), hasMask ? 1 : 0); gl.uniform1f(u('uShow'), show); gl.uniform1f(u('uWarm'), warm); gl.uniform1f(u('uMode'), mode);
+  gl.uniform1f(u('uFog'), fogK); gl.uniform1f(u('uRays'), raysK); gl.uniform1f(u('uSize'), sizeK); gl.uniform1f(u('uTime'), T);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  if (AC && humG) { const t = AC.currentTime; humG.gain.setTargetAtTime(show*.6, t, .5); airG.gain.setTargetAtTime(show*(.05 + moveAmt*.5), t, .15); airF.frequency.setTargetAtTime(500 + moveAmt*1800, t, .2); }
+  if (shotReq) { shotReq = false; saveShot(); }
+}
+
+/* ---------------- UI ---------------- */
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  try { initAudio(); if (AC.state === 'suspended') AC.resume().catch(() => {}); } catch (e) { console.warn(e); }
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  show = 0; showGoal = 1; warm = 0;
+  if (!seg && !segFailed) { say('人の切り抜きを準備中…'); initSeg(); }
+};
+$('lamp').onclick = e => { showGoal = showGoal > .5 ? 0 : 1; e.currentTarget.classList.toggle('on', showGoal > .5); e.currentTarget.textContent = showGoal > .5 ? '◐ 灯す' : '○ 素のカメラ'; };
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  hasMask = false; head.ok = false; lastVT = -1;
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+cv.addEventListener('pointerdown', () => $('panel').classList.add('hide'));
+document.querySelectorAll('#modes .btn').forEach(b => b.onclick = () => { mode = +b.dataset.m; document.querySelectorAll('#modes .btn').forEach(x => x.classList.toggle('on', x === b)); });
+$('fog').oninput = e => fogK = +e.target.value; $('rays').oninput = e => raysK = +e.target.value; $('size').oninput = e => sizeK = +e.target.value;
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'taiyo_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording') { mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder) { say('このブラウザでは録画できません', 3000); return; }
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracks), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err) { say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'taiyo_' + Date.now() + '.' + ext;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+window.__taiyo = { state: () => ({ show: +show.toFixed(2), warm: +warm.toFixed(2), seg: !!seg, segFailed, hasMask, head: { x: +head.x.toFixed(3), y: +head.y.toFixed(3), ok: head.ok }, mode, facing }),
+  setMode: m => { mode = m; } };
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
