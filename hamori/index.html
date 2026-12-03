@@ -1,0 +1,473 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#000000">
+<title>HAMORI ─ 四つの顔で歌う合唱</title>
+<meta name="description" content="あなたの顔が四つ、暗闇にひし形に並び、四声の合唱隊になる。口をあけると歌い、首をかしげると和音が変わり、眉を上げると高い声が加わる。歌うほど顔が残像になって尾を引く。撮影と録画ができる。">
+<!--
+  HAMORI ハモリ ─ 四つの顔で歌う合唱（楽器）
+
+  REFERENCE  1975 年のロックバンドのミュージックビデオの、あの冒頭 ── 真っ暗な中に四人の顔がひし形に浮かび、
+             真上からの光で頬がこけ、アカペラの四声で歌い出す。顔は動くと何重にも残像になって尾を引いた。
+             ここでは四人とも、あなた。
+  LAYERS     1 闇
+             2 四つの顔（上＝ソプラノ、左＝アルト、右＝テナー、下＝バス）。真上からの光、強いコントラスト、
+               楕円のふちから闇に溶ける。四つは少しずつ遅れて動くので、首を振ると輪唱のように追いかけてくる
+             3 残像（歌う声が大きいほど、顔が何重にも尾を引いて広がる）
+             4 和音の名前（下に小さく）
+             5 合唱の音（四声。ノコギリ波を声の通り道＝フォルマントのフィルタに通した「アー」「ウー」、ゆっくりのビブラート、長い残響）
+  PLAY       口をあける → 歌う（大きくあけるほど大きく明るく）／唇をすぼめる → 「ウー」
+             首を左右にかしげる → 和音が変わる（まっすぐで B♭、左へ E♭・Gm、右へ F・Cm）
+             眉を上げる → ソプラノが一オクターブ上がる
+             顔が映らないときは、画面を押しているあいだ歌い、左右の位置で和音、上下で「アー」「ウー」
+  PALETTE    闇 #000 ／ 顔の白 ／ 残像の金 #e7c27a
+  TYPE       Playfair Display（和音の名前）と Noto Serif JP（画面の文字）
+  TECH       WebGL2。顔は MediaPipe FaceLandmarker（ブレンドシェイプつき）。顔の切り抜きを二十四枚の輪にためて遅らせる。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@1,600&family=Noto+Serif+JP:wght@400;600&display=swap">
+<style>
+  :root{--fg:#f3ecdc;--dim:rgba(243,236,220,.55);--gold:#e7c27a;--line:rgba(243,236,220,.2);--glass:rgba(0,0,0,.5)}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:#000;color:var(--fg);overflow:hidden;font-family:"Noto Serif JP","Hiragino Mincho ProN",serif;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #gl{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  #brand{position:fixed;left:calc(env(safe-area-inset-left) + 16px);top:calc(env(safe-area-inset-top) + 12px);pointer-events:none;
+    font-family:"Playfair Display",serif;font-style:italic;font-size:20px;letter-spacing:.12em}
+  #brand small{display:block;font-family:"Noto Serif JP",serif;font-style:normal;font-size:10px;letter-spacing:.3em;color:var(--dim)}
+  #status{position:fixed;left:calc(env(safe-area-inset-left) + 16px);top:calc(env(safe-area-inset-top) + 58px);font-size:11px;color:var(--dim);
+    pointer-events:none;white-space:pre-line;line-height:1.8;max-width:calc(100vw - 110px)}
+  #chord{position:fixed;left:0;right:0;bottom:calc(env(safe-area-inset-bottom) + 76px);text-align:center;pointer-events:none;display:none;
+    font-family:"Playfair Display",serif;font-style:italic;font-size:34px;color:var(--gold);letter-spacing:.06em;text-shadow:0 0 18px rgba(231,194,122,.45);transition:opacity .3s}
+  .live #chord{display:block}
+  .btn{appearance:none;font:inherit;font-size:12px;letter-spacing:.1em;color:var(--fg);background:var(--glass);border:1px solid var(--line);
+    border-radius:999px;height:40px;min-width:40px;padding:0 14px;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}
+  .btn:active{background:rgba(243,236,220,.2)}
+  #rec.on{background:#c62b2b;border-color:#c62b2b;color:#fff}
+  .tb{position:fixed;right:calc(env(safe-area-inset-right) + 14px);z-index:3;display:none}
+  .live .tb{display:block}
+  #gear{top:calc(env(safe-area-inset-top) + 10px);padding:0;font-size:16px}
+  #flip{top:calc(env(safe-area-inset-top) + 58px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:10px;align-items:center;z-index:3;
+    padding:14px 16px calc(env(safe-area-inset-bottom) + 16px);pointer-events:none}
+  .live #bar{display:flex}
+  #bar .btn{pointer-events:auto}
+  #shot{width:46px;height:46px;padding:0;position:relative}
+  #shot::after{content:"";position:absolute;inset:9px;border-radius:50%;background:var(--fg)}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 14px);top:calc(env(safe-area-inset-top) + 106px);z-index:3;width:min(280px,calc(100vw - 28px));
+    padding:14px 16px;border:1px solid var(--line);border-radius:16px;background:rgba(10,10,10,.85);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+    display:flex;flex-direction:column;gap:12px;transition:opacity .25s}
+  #panel.hide{opacity:0;pointer-events:none}
+  .sl{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px;color:var(--dim)}
+  .sl input{width:150px;accent-color:var(--gold)}
+  #panel .note{font-size:10px;line-height:1.9;color:var(--dim)}
+  #start{position:fixed;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:24px;text-align:center;background:#000}
+  #dia{width:150px;height:150px;position:relative}
+  #dia i{position:absolute;width:52px;height:64px;border-radius:50%;background:radial-gradient(ellipse at 50% 30%,#f3ecdc 0%,#8a7f6c 45%,transparent 72%)}
+  #start h1{margin:0;font-family:"Playfair Display",serif;font-style:italic;font-weight:600;font-size:clamp(50px,15vw,88px);letter-spacing:.06em;line-height:1}
+  #start .jp{font-size:13px;letter-spacing:.9em;padding-left:.9em;color:var(--gold);margin-top:-4px}
+  #start p{margin:0;max-width:330px;font-size:13px;line-height:2.1;color:var(--dim)}
+  #go{appearance:none;font:inherit;font-size:13px;letter-spacing:.5em;padding:14px 40px 14px 46px;border-radius:999px;border:1px solid var(--fg);background:transparent;color:var(--fg)}
+  #go:active{background:var(--fg);color:#000}
+  #err{color:#ff8b7a;font-size:12px;line-height:1.8;max-width:330px;white-space:pre-line;min-height:1em}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<div id="brand">Hamori<small>ハ モ リ ／ APARTMENT</small></div>
+<div id="status"></div>
+<div id="chord">B♭</div>
+
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<div id="bar">
+  <button class="btn" id="rec">● REC</button>
+  <button class="btn" id="shot" aria-label="いまの画面を保存"></button>
+</div>
+<div id="panel" class="hide">
+  <label class="sl">残響<input id="verb" type="range" min="0" max="1" step="0.01" value="0.5"></label>
+  <label class="sl">残像<input id="echo" type="range" min="0" max="1" step="0.01" value="0.6"></label>
+  <label class="sl">遅れ<input id="lag" type="range" min="0" max="1" step="0.01" value="0.5"></label>
+  <div class="note">口をあけると歌う（唇をすぼめると「ウー」）。首を左右にかしげると和音が変わる。眉を上げると、上の声が一オクターブ上がる。<br>顔が映らないときは、画面を押しているあいだ歌い、左右で和音、上下で「アー」「ウー」。</div>
+</div>
+
+<div id="start">
+  <div id="dia"><i style="left:49px;top:0"></i><i style="left:0;top:43px"></i><i style="left:98px;top:43px"></i><i style="left:49px;top:86px"></i></div>
+  <h1>Hamori</h1>
+  <div class="jp">四声の合唱</div>
+  <p>あなたの顔が四つ、暗闇にひし形に並ぶ。<br>口をあけると、四人のあなたが歌い出す。<br>首をかしげると和音が変わり、<br>眉を上げると、高い声が加わる。</p>
+  <button id="go">START</button>
+  <div id="err"></div>
+</div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const cv = $('gl'), vid = $('vid'), statusEl = $('status');
+const say = (t, ms) => { statusEl.textContent = t; if (ms) { clearTimeout(say.t); say.t = setTimeout(() => { if (statusEl.textContent === t) statusEl.textContent = ''; }, ms); } };
+
+const gl = cv.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: false });
+if (!gl) { $('err').textContent = 'この端末では WebGL2 が使えません。新しい Safari か Chrome で開いてください。'; $('go').disabled = true; throw new Error('no webgl2'); }
+
+const RING = 24, CROP = 384;
+const VS = `#version 300 es
+in vec2 p; out vec2 vUv; void main(){ vUv = p*.5+.5; gl_Position = vec4(p,0.,1.); }`;
+// 1: cut the face out of the camera into the ring
+const CROPFS = `#version 300 es
+precision highp float; in vec2 vUv; out vec4 o;
+uniform sampler2D uCam; uniform vec2 uC, uS; uniform float uMir;
+void main(){ vec2 l = vec2(vUv.x, 1. - vUv.y); if(uMir > .5) l.x = 1. - l.x;
+  vec2 c = uC + (l - .5)*uS; float inb = step(0., c.x)*step(c.x, 1.)*step(0., c.y)*step(c.y, 1.);
+  o = vec4(texture(uCam, clamp(c, .001, .999)).rgb*inb, 1.); }`;
+// 2: the four faces in the dark, with the trailing echo
+const SHOWFS = `#version 300 es
+precision highp float; precision highp sampler2DArray; in vec2 vUv; out vec4 o;
+uniform sampler2DArray uRing; uniform sampler2D uPrev;
+uniform vec2 uRes; uniform vec4 uSlot[4]; uniform float uLayer[4], uAmp[4], uFade, uZoom, uOn, uTime;
+void main(){
+  vec2 px = vec2(vUv.x, 1. - vUv.y)*uRes;
+  vec3 prev = texture(uPrev, (vUv - .5)*uZoom + .5).rgb;
+  vec3 col = vec3(0.);
+  for(int i = 0; i < 4; i++){
+    vec2 l = (px - uSlot[i].xy)/uSlot[i].z + .5;
+    if(l.x < 0. || l.x > 1. || l.y < 0. || l.y > 1.) continue;
+    vec3 c = texture(uRing, vec3(l.x, 1. - l.y, uLayer[i])).rgb;   // the ring is stored bottom-up
+    float lum = dot(c, vec3(.299,.587,.114));
+    c = mix(vec3(lum), c, .55);                                   // most of the colour drains away
+    float top = mix(1.08, .28, smoothstep(.2, .92, l.y));        // light from straight above
+    c = pow(c, vec3(1.3))*1.32*top;
+    float v = smoothstep(.5, .3, length((l - vec2(.5, .47))*vec2(1.05, .86)));   // the face dissolves into the dark
+    c *= v*(.72 + .5*uAmp[i]);
+    col = max(col, c*uOn);
+  }
+  // the echo: the last frame, a little larger and dimmer, tinted gold
+  col = max(col, prev*uFade*vec3(1., .93, .8));
+  o = vec4(col, 1.);
+}`;
+const BLITFS = `#version 300 es
+precision highp float; in vec2 vUv; out vec4 o; uniform sampler2D uSrc; void main(){ o = texture(uSrc, vUv); }`;
+function sh(t, s){ const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x);
+  if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) { const m = gl.getShaderInfoLog(x); $('err').textContent = 'shader: ' + m; throw new Error(m); } return x; }
+const vso = sh(gl.VERTEX_SHADER, VS);
+function prog(fs){ const p = gl.createProgram(); gl.attachShader(p, vso); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs)); gl.bindAttribLocation(p, 0, 'p'); gl.linkProgram(p);
+  const c = {}; return { p, u: n => (n in c) ? c[n] : (c[n] = gl.getUniformLocation(p, n)) }; }
+const PC = prog(CROPFS), PSH = prog(SHOWFS), PB = prog(BLITFS);
+gl.bindVertexArray(gl.createVertexArray()); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+function tex(target = gl.TEXTURE_2D){ const t = gl.createTexture(); gl.bindTexture(target, t);
+  gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(target, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(target, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); return t; }
+const camTex = tex(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+const ringTex = tex(gl.TEXTURE_2D_ARRAY); gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RGBA8, CROP, CROP, RING, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+const ringFB = gl.createFramebuffer();
+let ringHead = 0, ringFilled = 0;
+function target(w, h){ const t = tex(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  gl.viewport(0, 0, w, h); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); return { t, f, w, h }; }
+let A = null, B = null, W = 0, H = 0;
+function resize(){ const dpr = Math.min(devicePixelRatio || 1, 2); let w = innerWidth*dpr, h = innerHeight*dpr;
+  const k = Math.min(1, Math.sqrt(1.6e6/(w*h))); w = Math.round(w*k); h = Math.round(h*k);
+  if (w === W && h === H) return; W = cv.width = w; H = cv.height = h;
+  for (const x of [A, B]) if (x) { gl.deleteTexture(x.t); gl.deleteFramebuffer(x.f); }
+  A = target(w, h); B = target(w, h); }
+addEventListener('resize', resize); resize();
+
+/* ---------------- camera ---------------- */
+let facing = 'user', stream = null, camOK = false, lastCamT = -1;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+const mirrored = () => facing === 'user';
+
+/* ---------------- the face ---------------- */
+let fl = null, flFailed = false, lastVT = -1, lastTs = 0;
+const face = { ok: false, cx: .5, cy: .42, side: .5, jaw: 0, funnel: 0, brow: 0, roll: 0, seen: 0 };
+let forced = null;
+async function initFace(){
+  try {
+    const { FilesetResolver, FaceLandmarker } = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+    const fs = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    const opts = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task', delegate: d },
+      runningMode: 'VIDEO', numFaces: 1, outputFaceBlendshapes: true });
+    try { fl = await FaceLandmarker.createFromOptions(fs, opts('GPU')); } catch (e) { fl = await FaceLandmarker.createFromOptions(fs, opts('CPU')); }
+    say('口をあけると歌う。首をかしげると和音が変わる。\n眉を上げると、上の声が高くなる。', 7000);
+  } catch (e) { console.warn(e); flFailed = true; say('顔の検出を読み込めませんでした（ネット接続を確認）。\n画面を押しているあいだ歌います。左右で和音、上下で声。', 9000); }
+}
+const ok = p => p && Number.isFinite(p.x) && Number.isFinite(p.y);
+function detect(now){
+  if (!fl || !camOK || vid.readyState < 2 || vid.currentTime === lastVT) return;
+  lastVT = vid.currentTime; const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts;
+  let r = null; try { r = fl.detectForVideo(vid, ts); } catch (e) { return; }
+  const lm = r && r.faceLandmarks && r.faceLandmarks[0];
+  if (!Array.isArray(lm) || lm.length < 400 || ![10, 152, 33, 263, 1].every(i => ok(lm[i]))) { if (now - face.seen > 400) face.ok = false; return; }
+  const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9;
+  const top = lm[10], chin = lm[152], fhPx = Math.hypot((chin.x - top.x)*vw, (chin.y - top.y)*vh);
+  const cx = (top.x + chin.x)/2, cy = (top.y + chin.y)/2 - .06*fhPx/vh, side = fhPx*2.05;
+  const k = face.ok ? .35 : 1;
+  face.cx += (cx - face.cx)*k; face.cy += (cy - face.cy)*k; face.side += (side/vh - face.side)*k;
+  let roll = Math.atan2((lm[263].y - lm[33].y)*vh, (lm[263].x - lm[33].x)*vw); if (mirrored()) roll = -roll;
+  face.roll += (roll - face.roll)*.4;
+  const bs = r.faceBlendshapes && r.faceBlendshapes[0] && r.faceBlendshapes[0].categories;
+  if (Array.isArray(bs)) { const g = n => { const c = bs.find(c => c && c.categoryName === n); return c && Number.isFinite(c.score) ? c.score : 0; };
+    face.jaw = g('jawOpen'); face.funnel = Math.max(g('mouthFunnel'), g('mouthPucker')); face.brow = (g('browInnerUp') + (g('browOuterUpLeft') + g('browOuterUpRight'))/2)/1.5; }
+  face.ok = true; face.seen = now;
+}
+
+/* ---------------- the choir ---------------- */
+// B♭ major, close-ish voicings; [bass, tenor, alto, soprano] as MIDI notes
+const CHORDS = [
+  { name: 'Gm',  n: [43, 55, 58, 62] },
+  { name: 'E♭',  n: [39, 55, 58, 63] },
+  { name: 'B♭',  n: [46, 53, 58, 62] },
+  { name: 'F',   n: [41, 57, 60, 65] },
+  { name: 'Cm',  n: [36, 55, 60, 63] },
+];
+const VOW = { a: [800, 1150, 2900], u: [350, 640, 2400] };
+let AC = null, master = null, recDest = null, choir = null, formants = [], voices = [], wetG = null, dryG = null, bright = null, an = null, abuf = null;
+const hz = m => 440*Math.pow(2, (m - 69)/12);
+function initAudio(){
+  AC = new (window.AudioContext || window.webkitAudioContext)();
+  master = AC.createGain(); master.gain.value = .9; const comp = AC.createDynamicsCompressor(); comp.threshold.value = -14; master.connect(comp); comp.connect(AC.destination);
+  recDest = AC.createMediaStreamDestination(); comp.connect(recDest);
+  an = AC.createAnalyser(); an.fftSize = 1024; abuf = new Float32Array(an.fftSize); comp.connect(an);
+  const len = AC.sampleRate*3.6 | 0, ir = AC.createBuffer(2, len, AC.sampleRate);
+  for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < len; i++) d[i] = (Math.random()*2 - 1)*Math.pow(1 - i/len, 2.6); }
+  const verb = AC.createConvolver(); verb.buffer = ir; wetG = AC.createGain(); dryG = AC.createGain(); wetG.gain.value = .5; dryG.gain.value = .75;
+  choir = AC.createGain(); choir.gain.value = 0;
+  bright = AC.createBiquadFilter(); bright.type = 'lowpass'; bright.frequency.value = 2500;
+  // three formant bands, the shape of the vowel
+  const sum = AC.createGain();
+  VOW.a.forEach((f, i) => { const bp = AC.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = f; bp.Q.value = [6, 8, 10][i];
+    const g = AC.createGain(); g.gain.value = [1, .6, .25][i]*3; choir.connect(bp); bp.connect(g); g.connect(sum); formants.push(bp); });
+  const body = AC.createGain(); body.gain.value = .12; choir.connect(body); body.connect(sum);
+  sum.connect(bright); bright.connect(dryG); bright.connect(verb); verb.connect(wetG); dryG.connect(master); wetG.connect(master);
+  // four voices, each two slightly detuned saws with a slow vibrato that comes in after the note starts
+  for (let v = 0; v < 4; v++) {
+    const g = AC.createGain(); g.gain.value = [.9, .7, .65, .6][v]; g.connect(choir);
+    const vib = AC.createOscillator(), vd = AC.createGain(); vib.frequency.value = 4.8 + v*.3; vd.gain.value = 6; vib.connect(vd); vib.start();
+    const oscs = [-7, 6].map(det => { const o = AC.createOscillator(); o.type = 'sawtooth'; o.detune.value = det; vd.connect(o.detune); o.connect(g); o.start(); return o; });
+    voices.push({ g, oscs });
+  }
+  setChord(2, true);
+}
+let chordI = 2, octUp = 0;
+function setChord(i, now){
+  chordI = i; $('chord').textContent = CHORDS[i].name;
+  if (!AC) return; const t = AC.currentTime;
+  CHORDS[i].n.forEach((m, v) => { const f = hz(m + (v === 3 ? 12*octUp : 0)); voices[v].oscs.forEach(o => now ? o.frequency.setValueAtTime(f, t) : o.frequency.setTargetAtTime(f, t, .07)); });
+}
+
+/* ---------------- loop ---------------- */
+let sing = 0, vowel = 0, amp = [0, 0, 0, 0], echoK = .6, lagK = .5, T = 0, last = performance.now(), shotReq = false;
+const press = { on: false, x: .5, y: .5 };
+function frame(now){
+  requestAnimationFrame(frame);
+  const dt = Math.min(.05, Math.max(.001, (now - last)/1000)); last = now; T += dt; resize();
+  const newFrame = camOK && vid.readyState >= 2 && vid.currentTime !== lastCamT;
+  if (newFrame) { lastCamT = vid.currentTime; gl.bindTexture(gl.TEXTURE_2D, camTex); try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, vid); } catch (e) {} }
+  detect(now);
+  // what you are doing → what the choir does
+  const F = forced || face;
+  let jaw = 0, funnel = 0, brow = 0, roll = 0, have = false;
+  if (forced || face.ok) { jaw = F.jaw; funnel = F.funnel; brow = F.brow; roll = F.roll; have = true; }
+  if (press.on) { jaw = .7; funnel = press.y > .55 ? (press.y - .55)*2.2 : 0; roll = (press.x - .5)*1.2; brow = press.y < .25 ? .8 : 0; have = true; }
+  const target = have ? Math.min(1, Math.max(0, (jaw - .07)/.45)) : 0;
+  sing += (target - sing)*Math.min(1, dt*(target > sing ? 14 : 6));
+  vowel += (Math.min(1, funnel*1.6) - vowel)*Math.min(1, dt*8);
+  const deg = roll*180/Math.PI, idx = deg < -18 ? 0 : deg < -7 ? 1 : deg <= 7 ? 2 : deg <= 18 ? 3 : 4;
+  if (idx !== chordI) setChord(idx);
+  const up = brow > .45 ? 1 : 0; if (up !== octUp) { octUp = up; setChord(chordI); }
+  if (AC && choir) {
+    const t = AC.currentTime;
+    choir.gain.setTargetAtTime(sing*.14, t, .04);
+    bright.frequency.setTargetAtTime(1200 + sing*4200 + octUp*1500, t, .06);
+    formants.forEach((bp, i) => bp.frequency.setTargetAtTime(VOW.a[i] + (VOW.u[i] - VOW.a[i])*vowel, t, .06));
+  }
+  for (let v = 0; v < 4; v++) amp[v] += (sing*(v === 0 && octUp ? 1.2 : 1) - amp[v])*Math.min(1, dt*10);
+  // cut this frame's face into the ring
+  if (newFrame) {
+    const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9;
+    const side = face.ok ? face.side : .8, sx = side*vh/vw, sy = side;
+    gl.useProgram(PC.p); let u = PC.u;
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, camTex); gl.uniform1i(u('uCam'), 0);
+    gl.uniform2f(u('uC'), face.ok ? face.cx : .5, face.ok ? face.cy : .45); gl.uniform2f(u('uS'), sx, sy); gl.uniform1f(u('uMir'), mirrored() ? 1 : 0);
+    ringHead = (ringHead + 1) % RING; ringFilled = Math.min(RING, ringFilled + 1);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, ringFB); gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, ringTex, 0, ringHead);
+    gl.viewport(0, 0, CROP, CROP); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  // the diamond
+  const m = Math.min(W, H*.8), D = m*.27, S = m*.44, cx = W/2, cy = H*.46;   // fits the height in landscape
+  const slots = [[cx, cy - D], [cx - D, cy], [cx + D, cy], [cx, cy + D]];       // soprano, alto, tenor, bass
+  const sv = new Float32Array(16), lay = new Float32Array(4), am = new Float32Array(4);
+  const stepLag = Math.round(1 + lagK*4);
+  for (let i = 0; i < 4; i++) { sv.set([slots[i][0], slots[i][1], S, 0], i*4);
+    const back = Math.min(ringFilled - 1, i*stepLag); lay[i] = ((ringHead - Math.max(0, back)) % RING + RING) % RING; am[i] = amp[3 - i]; }
+  gl.useProgram(PSH.p); let u = PSH.u;
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, ringTex); gl.uniform1i(u('uRing'), 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, A.t); gl.uniform1i(u('uPrev'), 1);
+  gl.uniform2f(u('uRes'), W, H); gl.uniform4fv(u('uSlot'), sv); gl.uniform1fv(u('uLayer'), lay); gl.uniform1fv(u('uAmp'), am);
+  gl.uniform1f(u('uFade'), echoK*(.55 + .4*sing)); gl.uniform1f(u('uZoom'), 1 - (.006 + .02*sing)*echoK); gl.uniform1f(u('uOn'), ringFilled > 0 ? 1 : 0); gl.uniform1f(u('uTime'), T);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, B.f); gl.viewport(0, 0, W, H); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  { const x = A; A = B; B = x; }
+  gl.useProgram(PB.p); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, A.t); gl.uniform1i(PB.u('uSrc'), 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  $('chord').style.opacity = .35 + .65*sing;
+  if (shotReq) { shotReq = false; saveShot(); }
+}
+
+/* ---------------- UI ---------------- */
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  try { initAudio(); if (AC.state === 'suspended') AC.resume().catch(() => {}); } catch (e) { console.warn(e); }
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  if (!fl && !flFailed) { say('顔の検出を準備中…'); initFace(); }
+};
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  face.ok = false; lastVT = -1;
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+const pxy = e => { const r = cv.getBoundingClientRect(); return [(e.clientX - r.left)/r.width, (e.clientY - r.top)/r.height]; };
+cv.addEventListener('pointerdown', e => { $('panel').classList.add('hide'); press.on = true; [press.x, press.y] = pxy(e); cv.setPointerCapture(e.pointerId); });
+cv.addEventListener('pointermove', e => { if (press.on) [press.x, press.y] = pxy(e); });
+const up = () => { press.on = false; }; cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
+$('verb').oninput = e => { if (wetG) { wetG.gain.value = +e.target.value; dryG.gain.value = .95 - .4*(+e.target.value); } };
+$('echo').oninput = e => echoK = +e.target.value; $('lag').oninput = e => lagK = +e.target.value;
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'hamori_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording') { mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder) { say('このブラウザでは録画できません', 3000); return; }
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracks), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err) { say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'hamori_' + Date.now() + '.' + ext;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+window.__hamori = {
+  force: f => { forced = f ? Object.assign({ jaw: 0, funnel: 0, brow: 0, roll: 0 }, f) : null; },
+  state: () => { let rms = 0; if (an) { an.getFloatTimeDomainData(abuf); for (const v of abuf) rms += v*v; rms = Math.sqrt(rms/abuf.length); }
+    return { face: face.ok, fl: !!fl, flFailed, chord: CHORDS[chordI].name, octUp, sing: +sing.toFixed(2), rms: +rms.toFixed(4), facing }; },
+};
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
