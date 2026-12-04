@@ -1,0 +1,844 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#e9e5dc">
+<title>HERA ─ 写真に絵具を引く</title>
+<meta name="description" content="カメラに映ったあなたが一枚の写真になり、手のひらがへらになる。動かした手のとおりに油絵具の帯が写真の上を引かれ、かすれの隙間からあなたがのぞく。速く大きく払うほど、へらは長くなる。赤・灰・ケージ・青の四つ。撮影と録画ができる。">
+<!--
+  HERA へら ─ 写真に絵具を引く
+
+  REFERENCE  ゲルハルト・リヒター「上塗りした写真（Übermalte Fotografien）」（1989–）。
+             ふつうのスナップ写真の上に、大きな抽象画を描いたときにスキージ（へら）に残った油絵具をこすりつけた小品。
+             絵具は写真をかくし、ところどころでかすれて、下の写真がのぞく。色の帯は、へらに並べてのせた数色が
+             引かれながら混ざってできる。灰色の版は同じ作家の「グレイ・ペインティング」、四つめの「ケージ」は
+             灰白の層の下から赤・緑・黄がのぞく 2006 年の連作から。
+  ONE IMAGE  色あせた写真のあなたの上を、厚い油絵具の帯が横切り、へらのかすれの隙間から顔がのぞく。
+  LAYERS     1 写真（いまのカメラを、色のあせたプリントの調子に。白い余白と、鉛筆の日付）
+             2 へら（手のひらの位置に見えない長いへら。本物の引き方どおり、ひと引きは縦か横の一直線で、
+               速く大きく払うほど長くなる。止めると絵具がのり直し、新しい線で引くと新しい色になる）
+             3 引きずりと削り（へらは通った所の色をすくって先へ運ぶ。絵具が尽きたへらで同じ線を往復すると、
+               濡れた絵具が削れて下の写真がのぞき、あなたの顔そのものが筋になって流れる）
+             4 絵具の厚み（厚みの地図から光を計算する。左上からの一灯、乾く前の油のつや、へらの両端に盛り上がる縁、
+               引いた向きに走る細い溝、へらが浮いた所のかすれ）
+             5 乾きと再生（つやは数秒で消え、絵具はゆっくり薄れて、写真のあなたが戻ってくる）
+             6 切り替え（素のカメラから、画面いっぱいのへらが一本引かれて写真になる。戻すときはへらが拭き取る）
+             7 音（へらが紙をこする音。速さで高くなり、絵具が多いほど湿った音になる）
+  PALETTE    ROT  カドミウムレッド #c8231c ／ アリザリン #7a0f14 ／ チタン白 #ece6da ／ 黒 #141210
+             GRAU 灰 #282827 #78776f #c8c6be ／ 白 #ecebe6
+             CAGE 灰白 #d6d2c8 の下から 赤 #b11a14 ／ 緑 #1f5a3a ／ 黄 #e0b520
+             BLAU ウルトラマリン #1b2d8f ／ プルシアン #0c1f3a ／ 白 ／ わずかな黄 #e8c21a
+             紙 #e9e5dc
+  TYPE       Darker Grotesque（題・数字）と BIZ UDMincho（日本語）
+  MOTION     絵具は手の速さでだけ動く。何もしなければ、静かに乾いて薄れていく。
+  TECH       WebGL2。絵具は色と厚みの 2 枚のテクスチャ。へらは 256 画素の「運んでいる絵具」の帯を持ち、
+             一歩ごとに「すくう」と「置く」をくり返す（置くのはアルファ合成なので読み書きの衝突がない）。
+             手は MediaPipe HandLandmarker（2 手、動的 import）。読めないときは指でなぞっても引ける。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Darker+Grotesque:wght@400;600;800&family=BIZ+UDMincho&display=swap">
+<style>
+  :root{--paper:#e9e5dc;--ink:#151412;--dim:rgba(21,20,18,.6);--line:rgba(21,20,18,.22);--glass:rgba(233,229,220,.72);--red:#c8231c}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--paper);color:var(--ink);overflow:hidden;font-family:"BIZ UDMincho","Hiragino Mincho ProN",serif;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #gl{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  #status{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(env(safe-area-inset-bottom) + 82px);font-size:12px;color:var(--ink);
+    background:var(--glass);padding:6px 14px;border-radius:2px;pointer-events:none;white-space:pre-line;line-height:1.7;text-align:center;
+    max-width:calc(100vw - 32px);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px)}
+  #status:empty{display:none}
+  .btn{appearance:none;font:inherit;font-size:12px;letter-spacing:.12em;color:var(--ink);background:var(--glass);border:1px solid var(--line);
+    border-radius:2px;height:38px;min-width:38px;padding:0 14px;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);cursor:pointer}
+  .btn:active{background:rgba(21,20,18,.12)}
+  .btn.on{background:var(--ink);border-color:var(--ink);color:var(--paper)}
+  #rec.on{background:var(--red);border-color:var(--red);color:#fff}
+  .tb{position:fixed;right:calc(env(safe-area-inset-right) + 16px);z-index:3;display:none}
+  .live .tb{display:block}
+  #gear{top:calc(env(safe-area-inset-top) + 16px);padding:0;font-size:16px}
+  #flip{top:calc(env(safe-area-inset-top) + 62px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:8px;align-items:center;z-index:3;
+    padding:14px 16px calc(env(safe-area-inset-bottom) + 18px);pointer-events:none}
+  .live #bar{display:flex}
+  #bar .btn{pointer-events:auto}
+  #shot{width:44px;height:44px;padding:0;position:relative;border-radius:50%}
+  #shot::after{content:"";position:absolute;inset:8px;border-radius:50%;background:var(--ink)}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 16px);top:calc(env(safe-area-inset-top) + 108px);z-index:3;width:min(286px,calc(100vw - 32px));
+    padding:16px;border:1px solid var(--line);border-radius:2px;background:rgba(233,229,220,.9);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+    display:flex;flex-direction:column;gap:12px;transition:opacity .25s}
+  #panel.hide{opacity:0;pointer-events:none}
+  #pals{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+  #pals .btn{height:46px;padding:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;font-family:"Darker Grotesque",sans-serif;font-weight:600;font-size:13px;letter-spacing:.14em}
+  #pals .sw{display:flex;height:6px;width:30px}
+  #pals .sw i{flex:1}
+  .sl{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px;color:var(--dim)}
+  .sl input{width:146px;accent-color:var(--ink)}
+  #panel .row{display:flex;gap:6px}
+  #panel .row .btn{flex:1;height:32px;font-size:11px;padding:0}
+  #panel .note{font-size:10.5px;line-height:1.9;color:var(--dim)}
+  #start{position:fixed;inset:0;z-index:5;display:flex;align-items:center;justify-content:center;padding:24px;background:var(--paper)}
+  #start .card{display:flex;flex-direction:column;align-items:flex-start;gap:16px;max-width:340px;width:100%}
+  #start .plate{position:relative;width:100%;aspect-ratio:4/3;background:#2a2723;overflow:hidden;box-shadow:0 0 0 10px #f3f0ea,0 1px 0 11px rgba(0,0,0,.08)}
+  #start .plate canvas{position:absolute;inset:0;width:100%;height:100%}
+  #start h1{margin:10px 0 0;font-family:"Darker Grotesque",sans-serif;font-weight:800;font-size:clamp(64px,22vw,104px);line-height:.72;letter-spacing:-.01em}
+  #start .jp{font-size:13px;letter-spacing:.6em;color:var(--dim)}
+  #start p{margin:0;font-size:13px;line-height:2.05}
+  #go{appearance:none;font-family:"Darker Grotesque",sans-serif;font-weight:800;font-size:18px;letter-spacing:.4em;padding:10px 30px 12px 36px;border:0;border-radius:2px;background:var(--ink);color:var(--paper);cursor:pointer}
+  #err{color:#9b1610;font-size:12px;line-height:1.8;white-space:pre-line;min-height:1em}
+  #start .ref{font-size:10px;color:var(--dim);letter-spacing:.08em}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<div id="status"></div>
+
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<div id="bar">
+  <button class="btn on" id="mode">◐ 上塗り</button>
+  <button class="btn" id="rec">● REC</button>
+  <button class="btn" id="shot" aria-label="いまの画面を保存"></button>
+</div>
+<div id="panel" class="hide">
+  <div id="pals"></div>
+  <label class="sl">絵具の厚み<input id="thick" type="range" min="0.3" max="1.3" step="0.05" value="1"></label>
+  <label class="sl">かすれ<input id="skip" type="range" min="0" max="1" step="0.05" value="0.6"></label>
+  <label class="sl">写真のぼかし<input id="blur" type="range" min="0" max="1" step="0.05" value="0.3"></label>
+  <label class="sl">乾いて消えるまで<input id="life" type="range" min="10" max="130" step="5" value="45"></label>
+  <div class="row"><button class="btn" id="border">余白 あり</button><button class="btn" id="wipe">まっさらに</button></div>
+  <div class="note">手のひらがへら。動かした向きに直角に構えて、絵具を引く。止めると、へらに絵具がのり直す。速く大きく払うほど、へらは長くなる。乾いて消えるまでを右端にすると、絵具は消えない。</div>
+</div>
+
+<div id="start">
+  <div class="card">
+    <div class="plate"><canvas id="plate" width="680" height="510"></canvas></div>
+    <h1>HERA</h1>
+    <div class="jp">へ ら</div>
+    <p>あなたが一枚の写真になる。<br>手のひらはへら。動かすと、油絵具が引かれる。</p>
+    <button id="go">START</button>
+    <div id="err"></div>
+    <div class="ref">after Gerhard Richter, Übermalte Fotografien</div>
+  </div>
+</div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const cv = $('gl'), vid = $('vid'), statusEl = $('status');
+const say = (t, ms) => { statusEl.textContent = t; clearTimeout(say.t); if (ms) say.t = setTimeout(() => { if (statusEl.textContent === t) statusEl.textContent = ''; }, ms); };
+
+const gl = cv.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: false });
+if (!gl) { $('err').textContent = 'この端末では WebGL2 が使えません。新しい Safari か Chrome で開いてください。'; $('go').disabled = true; throw new Error('no webgl2'); }
+const FLOAT_OK = !!gl.getExtension('EXT_color_buffer_float');
+
+/* ---------------- the start plate: a small overpainted photograph, drawn by hand in 2D ---------------- */
+try { (function plate(){
+  const c = $('plate'); if (!c) return; const x = c.getContext('2d'), w = c.width, h = c.height;
+  let seed = 7; const rnd = () => (seed = (seed*16807) % 2147483647)/2147483647;
+  const g = x.createRadialGradient(w*.55, h*.42, 10, w*.5, h*.5, w*.75); g.addColorStop(0, '#6b625a'); g.addColorStop(1, '#1d1b19');
+  x.fillStyle = g; x.fillRect(0, 0, w, h);
+  x.filter = 'blur(14px)'; x.fillStyle = '#c9b8a6';                     // a soft figure: head and shoulders
+  x.beginPath(); x.ellipse(w*.55, h*.42, w*.1, h*.17, 0, 0, 7); x.fill();
+  x.fillStyle = '#d8d0c4'; x.beginPath(); x.ellipse(w*.55, h*1.02, w*.33, h*.4, 0, 0, 7); x.fill(); x.filter = 'none';
+  function pull(y0, y1, cols, x0, x1, skip){
+    const bands = cols.length;
+    for (let y = y0; y < y1; y++) {
+      const t = (y - y0)/(y1 - y0), k = Math.max(0, Math.min(bands - 1, Math.floor(t*bands + (rnd() - .5)*.08)));
+      const gap = rnd() < skip ? 1 : 0;
+      const xs = x0 + rnd()*18 + Math.sin(y*.3)*4, xe = x1 - rnd()*rnd()*w*.35;
+      const grd = x.createLinearGradient(xs, 0, xe, 0);
+      grd.addColorStop(0, cols[k]); grd.addColorStop(.75, cols[k]); grd.addColorStop(1, cols[k] + '00');
+      x.globalAlpha = gap ? .12 : .78 + rnd()*.22; x.fillStyle = grd; x.fillRect(xs, y, xe - xs, 1);
+    }
+    x.globalAlpha = 1;
+  }
+  pull(h*.2, h*.46, ['#c8231c', '#ece6da', '#7a0f14'], -10, w + 10, .22);
+  pull(h*.58, h*.7, ['#141210', '#c8231c', '#ece6da'], w*.08, w*.95, .4);
+})(); } catch (e) { console.warn(e); }
+
+/* ---------------- palettes ---------------- */
+const PAL = [
+  { id: 'ROT',  cols: ['#c8231c', '#7a0f14', '#ece6da', '#141210', '#d9682a'], w: [3, 2, 2.2, .9, .6],
+    sat: .62, sh: [.11, .075, .07], hi: [.97, .93, .86], gam: 1.05, blur: .3 },
+  { id: 'GRAU', cols: ['#282827', '#78776f', '#c8c6be', '#ecebe6', '#4a4a47'], w: [2.2, 2, 2, 1.6, 1.2],
+    sat: 0, sh: [.075, .075, .08], hi: [.94, .93, .9], gam: 1.1, blur: .62 },
+  { id: 'CAGE', cols: ['#d6d2c8', '#b11a14', '#1f5a3a', '#e0b520', '#23241f'], w: [4.5, 1.4, 1.4, 1, .8],
+    sat: .45, sh: [.09, .09, .085], hi: [.95, .94, .9], gam: 1, blur: .25 },
+  { id: 'BLAU', cols: ['#1b2d8f', '#0c1f3a', '#e6e2d6', '#e8c21a', '#5a76b8'], w: [3.2, 2, 2.4, .5, 1],
+    sat: .4, sh: [.06, .07, .12], hi: [.93, .94, .95], gam: 1.05, blur: .3 },
+];
+const hex = h => [parseInt(h.slice(1, 3), 16) / 255, parseInt(h.slice(3, 5), 16) / 255, parseInt(h.slice(5, 7), 16) / 255];
+for (const p of PAL) p.rgb = p.cols.map(hex);
+let pal = 0;
+
+/* ---------------- shaders ---------------- */
+const VS = `#version 300 es
+layout(location=0) in vec2 p; out vec2 vUv; void main(){ vUv = p*.5+.5; gl_Position = vec4(p,0.,1.); }`;
+const VS_STRIP = `#version 300 es
+layout(location=0) in vec2 aP; layout(location=1) in vec2 aUT; out float vU; out float vTr;
+void main(){ vU = aUT.x; vTr = aUT.y; gl_Position = vec4(aP.x*2.-1., 1.-aP.y*2., 0., 1.); }`;
+const NOISE = `
+float h1(float n){ return fract(sin(n)*43758.5453); }
+float h2(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7)))*43758.5453); }
+float vn(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f); float n=dot(i,vec2(1.,57.));
+  return mix(mix(h1(n),h1(n+1.),f.x), mix(h1(n+57.),h1(n+58.),f.x), f.y); }
+uniform float uSkip;
+// where the blade really touches: streaks that run along the pull and change slowly as it travels
+float contact(float u, float tr, float seed){
+  float a = vn(vec2(u*7. + seed, tr*1.6 + seed*.37));
+  float b = vn(vec2(u*29. + seed*3.1, tr*4.5));
+  float c = vn(vec2(u*150. + seed*7.3, tr*14.));
+  float v = .55*a + .3*b + .15*c;
+  float thr = mix(.18, .66, uSkip);
+  return smoothstep(thr - .07, thr + .07, v);
+}`;
+// the photograph: the live camera as a faded colour (or silver) print, inside a white paper border
+const PHOTO = `
+uniform sampler2D uCam; uniform vec2 uScale; uniform float uMir, uBlur, uSat, uGam; uniform vec3 uSh, uHi, uPaper; uniform vec2 uBorder;
+vec2 camUV(vec2 u){ vec2 c = .5 + (u-.5)*uScale; if(uMir>.5) c.x = 1.-c.x; return clamp(c, .001, .999); }
+vec3 grade(vec3 c){
+  float l = dot(c, vec3(.299,.587,.114));
+  c = mix(vec3(l), c, uSat);
+  c = clamp((c - .03)/.94, 0., 1.);
+  c = pow(c, vec3(uGam));
+  c = c*c*(3. - 2.*c)*.55 + c*.45;              // a soft print S-curve
+  return mix(uSh, uHi, c);
+}
+bool inPrint(vec2 u){ return all(greaterThan(u, uBorder)) && all(lessThan(u, 1. - uBorder)); }
+vec3 photoRaw(vec2 u){
+  vec2 cu = camUV(u); float bw = uBlur*.018*uScale.x;
+  vec3 c = texture(uCam, cu).rgb*.22;
+  c += (texture(uCam, cu + vec2(bw*.35, 0.)).rgb + texture(uCam, cu - vec2(bw*.35, 0.)).rgb)*.19;
+  c += (texture(uCam, cu + vec2(bw*.75, 0.)).rgb + texture(uCam, cu - vec2(bw*.75, 0.)).rgb)*.14;
+  c += (texture(uCam, cu + vec2(bw*1.2, 0.)).rgb + texture(uCam, cu - vec2(bw*1.2, 0.)).rgb)*.06;
+  return grade(c);
+}
+vec3 photo(vec2 u){ return inPrint(u) ? photoRaw(u) : uPaper; }`;
+
+// PICK: the blade scoops up what lies under it, and loses paint as it lays it down
+const FS_PICK = `#version 300 es
+precision highp float; out vec4 o;
+uniform sampler2D uCar, uC, uH; uniform vec2 uB, uA; uniform float uStep, uTr, uSeed;
+${NOISE}${PHOTO}
+void main(){
+  float x = gl_FragCoord.x/256.;
+  float u = x*2. - 1.;
+  vec4 car = texture(uCar, vec2(x, .5));
+  vec2 p = clamp(uB + uA*u, 0., 1.);
+  vec4 c = texture(uC, vec2(p.x, 1.-p.y)); vec4 h = texture(uH, vec2(p.x, 1.-p.y));
+  vec3 surf = mix(photo(p), c.rgb, c.a);
+  float con = contact(u, uTr, uSeed)*smoothstep(1., .9, abs(u));
+  // a loaded blade keeps its own colour; an empty one drags whatever it passes over, your face included
+  float full = smoothstep(.12, .7, car.a);
+  float k = clamp((mix(.0024, .00025, full)*(1. - c.a) + mix(.01, .0007, full)*c.a)*uStep, 0., .5)*con;
+  float load = car.a*(1. - .0015*uStep*con) + c.a*h.r*.0009*uStep*con;
+  o = vec4(mix(car.rgb, surf, k), clamp(load, 0., 1.));
+}`;
+// LAY: the strip swept by one small step of the blade receives the paint it carries
+const FS_LAY = `#version 300 es
+precision highp float; in float vU; in float vTr;
+layout(location=0) out vec4 o0; layout(location=1) out vec4 o1;
+uniform sampler2D uCar; uniform float uSeed, uStr, uTr0, uScrape;
+${NOISE}
+void main(){
+  float u = clamp(vU, -1., 1.);
+  vec4 car = texture(uCar, vec2(u*.5 + .5, .5));
+  float con = contact(u, vTr, uSeed);
+  // ragged ends of the band: the blade's corners lift and dig as it goes
+  float lim = 1. - .09*vn(vec2(vTr*7. + uSeed, u > 0. ? 1. : 9.)) - .04*vn(vec2(vTr*31., u > 0. ? 3. : 5.));
+  float edge = smoothstep(0., .035, lim - abs(u));
+  float load = car.a;
+  // the first touch of a pull is torn, not cut straight
+  float st = smoothstep(0., .025, vTr - uTr0 - .06*vn(vec2(u*9. + uSeed, 3.)) - .02*vn(vec2(u*60., 1.)));
+  if(uScrape > .5){
+    // an emptying blade scrapes the wet paint off again, and the photograph shows through
+    float sc = .55*con*edge*st*(1. - smoothstep(.12, .6, load));
+    o0 = vec4(0., 0., 0., sc); o1 = vec4(0., 0., 0., sc); return;
+  }
+  float a = clamp(uStr*con*edge*st*(.3 + .7*smoothstep(.05, .5, load)), 0., 1.);
+  float g = vn(vec2(u*190. + uSeed, vTr*.5)) - .5;            // fine grooves along the pull
+  float r = vn(vec2(u*34. + uSeed*2., vTr*.9)) - .5;           // broader ridges and valleys
+  float rim = smoothstep(.8, .95, abs(u))*smoothstep(1., .96, abs(u));   // paint squeezed out at the blade ends
+  float h = clamp(.12 + .55*load + .22*r*(.3 + load) + .06*g + .35*rim*load, 0., 1.);
+  o0 = vec4(car.rgb*(1. + .05*g), a); o1 = vec4(h, 1., 0., a);
+}`;
+// DRY: the gloss goes first, then the paint slowly thins away
+const FS_DRY = `#version 300 es
+precision highp float; layout(location=0) out vec4 o0; layout(location=1) out vec4 o1;
+uniform float uFade, uWet; void main(){ o0 = vec4(0., 0., 0., uFade); o1 = vec4(0., uWet, 0., 0.); }`;
+const FS_SHOW = `#version 300 es
+precision highp float; in vec2 vUv; out vec4 o;
+uniform sampler2D uC, uH, uIns; uniform vec2 uRes, uPRes, uInsP, uInsS; uniform float uRev, uTime, uEdge;
+uniform vec4 uBl[3];
+${NOISE}${PHOTO}
+float hgt(vec2 t){ vec4 h = texture(uH, t); return h.r*texture(uC, t).a; }
+void main(){
+  vec2 u = vec2(vUv.x, 1.-vUv.y), t = vec2(u.x, 1.-u.y);
+  vec3 plain = texture(uCam, camUV(u)).rgb;
+  vec3 base;
+  if(inPrint(u)) base = photoRaw(u);
+  else { float pn = vn(u*uRes*.35)*.5 + vn(u*uRes*.09)*.5; base = uPaper*(.975 + .035*pn); }
+  // pencil date on the bottom margin
+  vec2 iu = (u - uInsP)/uInsS;
+  if(all(greaterThan(iu, vec2(0.))) && all(lessThan(iu, vec2(1.)))) base = mix(base, vec3(.32, .31, .3), texture(uIns, iu).a*.85);
+  vec4 c = texture(uC, t); vec4 hh = texture(uH, t);
+  vec2 e = 1.5/uPRes;
+  float hx = hgt(t + vec2(e.x, 0.)) - hgt(t - vec2(e.x, 0.));
+  float hy = hgt(t - vec2(0., e.y)) - hgt(t + vec2(0., e.y));     // screen-down
+  vec3 n = normalize(vec3(-hx*2.7, -hy*2.7, 1.));
+  vec3 L = normalize(vec3(-.55, -.65, .55));
+  float shade = 1. + .65*(dot(n, L) - L.z);
+  vec3 Hv = normalize(L + vec3(0., 0., 1.));
+  float wet = hh.g;
+  float sp = pow(max(dot(n, Hv), 0.), 34.)*(.06 + .5*wet) + pow(max(dot(n, Hv), 0.), 8.)*.04*wet;
+  vec3 paint = c.rgb*shade;
+  vec3 res = mix(base, paint, c.a) + vec3(1., .99, .96)*sp*smoothstep(.0, .35, c.a);
+  // a faint steel edge where a blade is moving
+  for(int i = 0; i < 3; i++){
+    vec4 b = uBl[i]; if(b.w < .01) continue;
+    vec2 q = (u - b.xy)*uRes; vec2 ax = vec2(cos(b.z), sin(b.z));
+    float along = dot(q, ax), across = dot(q, vec2(-ax.y, ax.x));
+    float len = b.w*min(uRes.x, uRes.y);
+    float m = smoothstep(1.6, .4, abs(across))*smoothstep(len, len - 6., abs(along));
+    res = mix(res, vec3(.08, .08, .085), m*.18);
+  }
+  // film grain
+  float gr = h2(u*uRes + fract(uTime*7.3)*91.) - .5;
+  res += gr*.045;
+  float v = length((u - .5)*vec2(uRes.x/uRes.y, 1.)); res *= 1. - .1*smoothstep(.45, 1.1, v);
+  // the switch: effect to the left of the line, plain camera to the right
+  float s = smoothstep(uRev + .002, uRev - .002, u.x);
+  vec3 outc = mix(plain, res, s);
+  float edgeL = smoothstep(.006, .0, abs(u.x - uRev))*uEdge;
+  outc = mix(outc, vec3(.06), edgeL*.6);
+  o = vec4(outc, 1.);
+}`;
+function sh(t, s){ const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x);
+  if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) { const m = gl.getShaderInfoLog(x); $('err').textContent = 'shader: ' + m; throw new Error(m); } return x; }
+function prog(vs, fs){ const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) { const m = gl.getProgramInfoLog(p); $('err').textContent = 'link: ' + m; throw new Error(m); }
+  const c = {}; return { p, u: n => (n in c) ? c[n] : (c[n] = gl.getUniformLocation(p, n)) }; }
+const P_PICK = prog(VS, FS_PICK), P_LAY = prog(VS_STRIP, FS_LAY), P_DRY = prog(VS, FS_DRY), P_SHOW = prog(VS, FS_SHOW);
+
+const vaoFull = gl.createVertexArray(); gl.bindVertexArray(vaoFull);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+const vaoStrip = gl.createVertexArray(); gl.bindVertexArray(vaoStrip);
+const stripBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, stripBuf); gl.bufferData(gl.ARRAY_BUFFER, 16*4, gl.DYNAMIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
+gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
+const stripData = new Float32Array(16);
+gl.bindVertexArray(null);
+
+function tex(filter){ const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter || gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter || gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); return t; }
+const camTex = tex();
+gl.bindTexture(gl.TEXTURE_2D, camTex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([200, 196, 188, 255]));
+const insTex = tex(); const insCv = document.createElement('canvas'); insCv.width = 512; insCv.height = 96;
+
+/* paint: colour + coverage (C) and thickness + wetness (H) */
+let PW = 0, PH = 0, paintC = null, paintH = null, paintF = null;
+function makePaint(w, h){
+  for (const t of [paintC, paintH]) if (t) gl.deleteTexture(t); if (paintF) gl.deleteFramebuffer(paintF);
+  PW = w; PH = h; paintC = tex(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  paintH = tex(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  paintF = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, paintF);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, paintC, 0);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, paintH, 0);
+  gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+  clearPaint();
+}
+function clearPaint(){ gl.bindFramebuffer(gl.FRAMEBUFFER, paintF); gl.viewport(0, 0, PW, PH); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); }
+
+let W = 0, H = 0, S = 1;
+function resize(){ const dpr = Math.min(devicePixelRatio || 1, 2); let w = innerWidth*dpr, h = innerHeight*dpr;
+  const k = Math.min(1, Math.sqrt(1.6e6/(w*h))); w = Math.round(w*k); h = Math.round(h*k);
+  if (w === W && h === H) return; W = cv.width = w; H = cv.height = h; S = Math.min(W, H);
+  const pk = Math.min(1, Math.sqrt(9e5/(w*h))); makePaint(Math.round(w*pk), Math.round(h*pk)); drawIns(); }
+
+/* the date, in pencil, on the bottom margin */
+function drawIns(){
+  const x = insCv.getContext('2d'); x.clearRect(0, 0, 512, 96);
+  const d = new Date(), s = d.getDate() + '.' + (d.getMonth() + 1) + '.' + String(d.getFullYear()).slice(2);
+  x.font = '600 64px "Darker Grotesque", sans-serif'; x.textAlign = 'right'; x.textBaseline = 'middle'; x.fillStyle = '#000';
+  x.save(); x.translate(500, 50); x.rotate(-.025); x.fillText(s, 0, 0); x.restore();
+  // pencil: break the stroke up a little
+  const id = x.getImageData(0, 0, 512, 96), a = id.data;
+  for (let i = 3; i < a.length; i += 4) a[i] = a[i]*(.55 + Math.random()*.45);
+  x.putImageData(id, 0, 0);
+  gl.bindTexture(gl.TEXTURE_2D, insTex); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, insCv);
+}
+
+/* ---------------- blades ---------------- */
+const CW = 256;
+const carBuf = new Float32Array(CW*4), carBuf8 = new Uint8Array(CW*4);
+function makeBlade(name){
+  const b = { name, car: [], fb: [], ci: 0, on: false, x: .5, y: .5, ang: Math.PI/2, L: .1, tr: 0, seed: Math.random()*100, t: 0,
+    vx: 0, vy: 0, dx: 0, dy: 0, since: 0, still: 0, loaded: false, mx: .5, my: .5, show: 0, speed: 0, load: 0 };
+  for (let i = 0; i < 2; i++) { const t = tex(gl.NEAREST);
+    if (FLOAT_OK) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, CW, 1, 0, gl.RGBA, gl.FLOAT, null);
+    else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, CW, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+    b.car.push(t); b.fb.push(f); }
+  return b;
+}
+const blades = [makeBlade('hand0'), makeBlade('hand1'), makeBlade('touch'), makeBlade('auto')];
+const BH = [blades[0], blades[1]], BT = blades[2], BA = blades[3];
+
+/* load the blade: two or three colours laid side by side along it, the way the paint is put on a squeegee */
+function reload(b, amount){
+  const p = PAL[pal], n = 2 + (Math.random() < .55 ? 1 : 0);
+  const pick = []; const tot = p.w.reduce((a, c) => a + c, 0);
+  while (pick.length < n) { let r = Math.random()*tot, k = 0; while (r > p.w[k]) { r -= p.w[k]; k++; } if (!pick.includes(k) || pick.length >= p.cols.length) pick.push(k); }
+  const cuts = [0]; for (let i = 1; i < n; i++) cuts.push(i/n + (Math.random() - .5)*.25/n); cuts.push(1);
+  const lo = Math.max(.05, Math.min(1, amount == null ? 1 : amount));
+  const wob = Math.random()*10;
+  for (let i = 0; i < CW; i++) {
+    const x = i/(CW - 1) + Math.sin(i*.09 + wob)*.012;
+    let k = 0; while (k < n - 1 && x > cuts[k + 1]) k++;
+    // soft seams where neighbouring colours already touch on the blade
+    const c0 = p.rgb[pick[k]]; let c = c0;
+    const dn = k < n - 1 ? cuts[k + 1] - x : 1, up = k > 0 ? x - cuts[k] : 1;
+    if (dn < .025) { const c1 = p.rgb[pick[k + 1]], f = .5*(1 - dn/.025); c = c0.map((v, j) => v + (c1[j] - v)*f); }
+    else if (up < .025) { const c1 = p.rgb[pick[k - 1]], f = .5*(1 - up/.025); c = c0.map((v, j) => v + (c1[j] - v)*f); }
+    const l = lo*(.75 + .25*Math.sin(i*.05 + wob*2)**2)*(i < 3 || i > CW - 4 ? .6 : 1);
+    carBuf[i*4] = c[0]; carBuf[i*4 + 1] = c[1]; carBuf[i*4 + 2] = c[2]; carBuf[i*4 + 3] = l;
+  }
+  gl.bindTexture(gl.TEXTURE_2D, b.car[b.ci]);
+  if (FLOAT_OK) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, CW, 1, gl.RGBA, gl.FLOAT, carBuf);
+  else { for (let i = 0; i < carBuf.length; i++) carBuf8[i] = Math.round(carBuf[i]*255); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, CW, 1, gl.RGBA, gl.UNSIGNED_BYTE, carBuf8); }
+  b.seed = Math.random()*100; b.loaded = true; b.load = lo;
+}
+// blade axis (half-length vector) in screen-uv, from an angle and a half-length measured in short-edge units
+function axis(a, L){ return [Math.cos(a)*L*S/W, Math.sin(a)*L*S/H]; }
+let thickK = 1, skipK = .6, blurK = .3, lifeS = 45, borderOn = true, strokes = 0;
+
+function setPhotoUniforms(P){
+  const p = PAL[pal], s = cover(), u = P.u;
+  gl.uniform1i(u('uCam'), 0); gl.uniform2f(u('uScale'), s[0], s[1]); gl.uniform1f(u('uMir'), mirrored() ? 1 : 0);
+  gl.uniform1f(u('uBlur'), blurK); gl.uniform1f(u('uSat'), p.sat); gl.uniform1f(u('uGam'), p.gam);
+  gl.uniform3fv(u('uSh'), p.sh); gl.uniform3fv(u('uHi'), p.hi); gl.uniform3f(u('uPaper'), .913, .898, .863);
+  const m = borderOn ? .028*S : 0; gl.uniform2f(u('uBorder'), m/W, m/H); gl.uniform1f(u('uSkip'), skipK);
+}
+/* one small step of the blade: scoop at the new place, then lay the strip between the old and new place */
+function step(b, x0, y0, a0, L0, tr0, x1, y1, a1, L1, tr1, stepPx){
+  const A1 = axis(a1, L1), A0 = axis(a0, L0);
+  gl.useProgram(P_PICK.p); let u = P_PICK.u;
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, camTex);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, b.car[b.ci]); gl.uniform1i(u('uCar'), 1);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, paintC); gl.uniform1i(u('uC'), 2);
+  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, paintH); gl.uniform1i(u('uH'), 3);
+  setPhotoUniforms(P_PICK); gl.uniform1f(u('uSkip'), b === BA ? Math.min(1, skipK + .2) : skipK);
+  gl.uniform2f(u('uB'), x1, y1); gl.uniform2f(u('uA'), A1[0], A1[1]); gl.uniform1f(u('uStep'), stepPx); gl.uniform1f(u('uTr'), tr1); gl.uniform1f(u('uSeed'), b.seed);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, b.fb[b.ci ^ 1]); gl.viewport(0, 0, CW, 1); gl.bindVertexArray(vaoFull); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  b.ci ^= 1;
+  gl.useProgram(P_LAY.p); u = P_LAY.u;
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, b.car[b.ci]); gl.uniform1i(u('uCar'), 1);
+  gl.uniform1f(u('uSeed'), b.seed); gl.uniform1f(u('uStr'), Math.min(1, .96*thickK)); gl.uniform1f(u('uSkip'), b === BA ? Math.min(1, skipK + .2) : skipK);
+  const d = stripData;
+  d.set([x0 - A0[0], y0 - A0[1], -1, tr0,  x0 + A0[0], y0 + A0[1], 1, tr0,  x1 - A1[0], y1 - A1[1], -1, tr1,  x1 + A1[0], y1 + A1[1], 1, tr1]);
+  gl.bindVertexArray(vaoStrip); gl.bindBuffer(gl.ARRAY_BUFFER, stripBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, d);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, paintF); gl.viewport(0, 0, PW, PH);
+  gl.uniform1f(u('uTr0'), b.tr0 || 0);
+  gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD);
+  gl.uniform1f(u('uScrape'), 1); gl.blendFuncSeparate(gl.ZERO, gl.ONE, gl.ZERO, gl.ONE_MINUS_SRC_ALPHA);   // colour kept, coverage reduced
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.uniform1f(u('uScrape'), 0); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.disable(gl.BLEND); gl.bindVertexArray(null);
+}
+let budget = 0;   // sub-steps left this frame (keeps a slow phone from choking on a wild swipe)
+/* the blade itself: n small steps from where it is to (x,y), turning to a1 and stretching to L1 on the way */
+function sweepCore(b, x, y, a1, L1){
+  const dist = Math.hypot((x - b.x)*W/S, (y - b.y)*H/S);
+  const dpx = Math.hypot((x - b.x)*PW, (y - b.y)*PH);
+  let n = Math.max(1, Math.ceil(dpx/3)); n = Math.min(n, 60, Math.max(4, budget)); budget -= n;
+  const stepPx = dpx/n, stepS = dist/n;
+  let px = b.x, py = b.y, pa = b.ang, pL = b.L, ptr = b.tr;
+  for (let i = 1; i <= n; i++) {
+    const f = i/n, cx = b.x + (x - b.x)*f, cy = b.y + (y - b.y)*f, ca = b.ang + (a1 - b.ang)*f, cL = b.L + (L1 - b.L)*f, ctr = ptr + stepS;
+    step(b, px, py, pa, pL, ptr, cx, cy, ca, cL, ctr, stepPx);
+    px = cx; py = cy; pa = ca; pL = cL; ptr = ctr;
+  }
+  b.x = x; b.y = y; b.ang = a1; b.L = L1; b.tr = ptr; b.load *= Math.exp(-dpx*.0015); b.show = 1; strokes++;
+}
+/* scripted pulls */
+function sweepTo(b, x, y, dt, force){ sweepCore(b, x, y, force.ang, force.L); }
+/* a hand (or a finger) holding the blade. Like a real squeegee pull, each pull runs along one straight line:
+   the first few centimetres of movement choose across or down, and from then on the blade slides along that line,
+   following the hand only a little sideways. Moving well off the line, or stopping, ends the pull. */
+function steer(b, x, y, dt){
+  const hX = x*W/S, hY = y*H/S;
+  const k = Math.min(1, dt*9);
+  const dX = hX - (b.hx == null ? hX : b.hx), dY = hY - (b.hy == null ? hY : b.hy);
+  b.vx += (dX/Math.max(dt, 1e-3) - b.vx)*k; b.vy += (dY/Math.max(dt, 1e-3) - b.vy)*k;
+  b.hx = hX; b.hy = hY;
+  const sp = Math.hypot(b.vx, b.vy); b.speed = sp;
+  if (!b.lock) {
+    const mX = hX - b.x*W/S, mY = hY - b.y*H/S, d = Math.hypot(mX, mY);
+    if (d < .035 || sp < .12) {
+      b.still += dt;
+      if (b.still > .45 && !b.loaded) reload(b, .95);
+      if (d > .25) { b.x = x; b.y = y; }        // drifted far without pulling: pick the blade up and set it down here
+      return;
+    }
+    const hz = Math.abs(mX) >= Math.abs(mY), tilt = (Math.random() - .5)*.07;
+    const ux0 = hz ? Math.sign(mX) : 0, uy0 = hz ? 0 : Math.sign(mY);
+    b.lock = { ux: ux0*Math.cos(tilt) - uy0*Math.sin(tilt), uy: ux0*Math.sin(tilt) + uy0*Math.cos(tilt), ox: b.x*W/S, oy: b.y*H/S, s: 0, dir: 1 };
+    b.ang = Math.atan2(b.lock.uy, b.lock.ux) + Math.PI/2;
+    b.L = Math.min(.8, .14 + sp*.15); b.still = 0; b.tr0 = b.tr;
+    if (b.load < .4) reload(b, .9);           // a new pull in a new place starts with fresh paint
+  }
+  const lk = b.lock, rX = hX - lk.ox, rY = hY - lk.oy;
+  const s = rX*lk.ux + rY*lk.uy, p = -rX*lk.uy + rY*lk.ux;
+  if (Math.abs(p) > Math.max(.17, b.L*.9)) { b.lock = null; b.x = x; b.y = y; b.still = 0; return; }   // off the line: this pull is over
+  if (sp < .1) { b.still += dt; if (b.still > .5) { b.lock = null; if (!b.loaded) reload(b, .95); } return; }
+  b.still = 0;
+  // back the other way along the same line: turn the blade over, fresh colour
+  const ds = s - lk.s;
+  if (Math.abs(ds) < .002) return;
+  const dir = Math.sign(ds);
+  lk.dir = dir; lk.s = s; b.since += dt; b.loaded = false;
+  const cX = lk.ox + lk.ux*s - lk.uy*p*.22, cY = lk.oy + lk.uy*s + lk.ux*p*.22;
+  const tL = Math.min(.82, .13 + sp*.19);
+  const L1 = tL > b.L ? b.L + (tL - b.L)*Math.min(1, dt*5) : b.L + (tL - b.L)*Math.min(1, dt*.8);
+  sweepCore(b, cX*S/W, cY*S/H, b.ang, L1);
+}
+function place(b, x, y, t){ b.on = true; b.x = x; b.y = y; b.hx = x*W/S; b.hy = y*H/S; b.vx = b.vy = 0; b.t = t; b.still = 0; b.lock = null; if (!b.loaded) reload(b, .95); }
+function lift(b){ b.on = false; b.vx = b.vy = 0; b.speed = 0; b.lock = null; }
+
+/* ---------------- camera ---------------- */
+let facing = 'user', stream = null, camOK = false, lastCamT = -1;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+const mirrored = () => facing === 'user';
+function cover(){ const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, va = vw/vh, ca = W/H; return va > ca ? [ca/va, 1] : [1, va/ca]; }
+function toScreen(x, y){ const s = cover(); if (mirrored()) x = 1 - x; return [(x - .5)/s[0] + .5, (y - .5)/s[1] + .5]; }
+
+/* ---------------- hands ---------------- */
+let hands = null, handsFailed = false, lastVT = -1, lastTs = 0, seenHand = false;
+async function initHands(){
+  try {
+    const { FilesetResolver, HandLandmarker } = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+    const fs = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    const opts = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate: d },
+      runningMode: 'VIDEO', numHands: 2, minHandDetectionConfidence: .5, minHandPresenceConfidence: .5, minTrackingConfidence: .5 });
+    try { hands = await HandLandmarker.createFromOptions(fs, opts('GPU')); } catch (e) { hands = await HandLandmarker.createFromOptions(fs, opts('CPU')); }
+    say('手のひらを、へらのように動かしてください', 5000);
+  } catch (e) { console.warn(e); handsFailed = true; say('手の追跡を読み込めませんでした（ネット接続を確認）。\n画面を指でなぞっても絵具を引けます。', 7000); }
+}
+function detect(now){
+  if (!hands || !camOK || vid.readyState < 2 || vid.currentTime === lastVT) return;
+  lastVT = vid.currentTime; const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts;
+  let r = null; try { r = hands.detectForVideo(vid, ts); } catch (e) { return; }
+  onHands(r, now);
+}
+const okPt = p => p && Number.isFinite(p.x) && Number.isFinite(p.y);
+const PALM = [0, 5, 9, 13, 17];
+/* the blade sits across the palm; matched to the blade that was nearest, so two hands keep their own paint */
+function onHands(r, now){
+  const lms = r && Array.isArray(r.landmarks) ? r.landmarks : [];
+  const pts = [];
+  for (const lm of lms) {
+    if (!Array.isArray(lm) || lm.length < 21) continue;
+    let sx = 0, sy = 0, k = 0;
+    for (const i of PALM) { const p = lm[i]; if (!okPt(p)) { k = -1; break; } sx += p.x; sy += p.y; k++; }
+    if (k !== PALM.length) continue;
+    const q = toScreen(sx/k, sy/k);
+    if (!Number.isFinite(q[0]) || !Number.isFinite(q[1]) || Math.abs(q[0] - .5) > 1.5 || Math.abs(q[1] - .5) > 1.5) continue;
+    pts.push(q); if (pts.length === 2) break;
+  }
+  if (pts.length) seenHand = true;
+  const used = [false, false], take = [null, null];
+  for (const q of pts) {   // nearest live blade first, otherwise a free one
+    let best = -1, bd = 1e9;
+    for (let i = 0; i < 2; i++) { if (used[i]) continue; const b = BH[i]; const d = b.on ? Math.hypot(b.x - q[0], b.y - q[1]) : 5 + i; if (d < bd) { bd = d; best = i; } }
+    if (best >= 0) { used[best] = true; take[best] = q; }
+  }
+  for (let i = 0; i < 2; i++) {
+    const b = BH[i], q = take[i];
+    if (!q) { if (b.on && now - b.t > 250) lift(b); continue; }
+    const dt = (now - b.t)/1000;
+    if (!b.on || dt > .35 || Math.hypot((q[0] - b.x)*W/S, (q[1] - b.y)*H/S) > .45) { place(b, q[0], q[1], now); continue; }
+    b.t = now;
+    if (mode === 'on') steer(b, q[0], q[1], Math.max(.005, dt)); else { b.x = q[0]; b.y = q[1]; }
+  }
+}
+
+/* ---------------- touch / mouse ---------------- */
+cv.addEventListener('pointerdown', e => { $('panel').classList.add('hide'); place(BT, e.clientX/innerWidth, e.clientY/innerHeight, performance.now()); BT.pid = e.pointerId; });
+addEventListener('pointermove', e => { if (!BT.on || e.pointerId !== BT.pid) return; const now = performance.now(), dt = Math.max(.005, (now - BT.t)/1000); BT.t = now;
+  if (mode === 'on') steer(BT, e.clientX/innerWidth, e.clientY/innerHeight, dt); else { BT.x = e.clientX/innerWidth; BT.y = e.clientY/innerHeight; } });
+addEventListener('pointerup', e => { if (e.pointerId === BT.pid) lift(BT); });
+addEventListener('pointercancel', e => { if (e.pointerId === BT.pid) lift(BT); });
+
+/* ---------------- sound: the blade on the paper ---------------- */
+let AC = null, recDest = null, scrG = null, scrF = null, wetG = null, wetF = null;
+function initAudio(){
+  AC = new (window.AudioContext || window.webkitAudioContext)();
+  const master = AC.createGain(); master.gain.value = .9; const comp = AC.createDynamicsCompressor(); master.connect(comp); comp.connect(AC.destination);
+  recDest = AC.createMediaStreamDestination(); comp.connect(recDest);
+  const len = AC.sampleRate*3 | 0, nb = AC.createBuffer(1, len, AC.sampleRate), d = nb.getChannelData(0);
+  // grainy noise: paper tooth makes the scrape crackle rather than hiss
+  for (let i = 0; i < len; i++) d[i] = (Math.random()*2 - 1)*(Math.random() < .06 ? 1 : .35);
+  const n1 = AC.createBufferSource(); n1.buffer = nb; n1.loop = true;
+  scrF = AC.createBiquadFilter(); scrF.type = 'bandpass'; scrF.Q.value = 1.4; scrF.frequency.value = 900;
+  scrG = AC.createGain(); scrG.gain.value = 0; n1.connect(scrF); scrF.connect(scrG); scrG.connect(master); n1.start();
+  const n2 = AC.createBufferSource(); n2.buffer = nb; n2.loop = true; n2.playbackRate.value = .37;
+  wetF = AC.createBiquadFilter(); wetF.type = 'lowpass'; wetF.frequency.value = 300; wetF.Q.value = 4;
+  wetG = AC.createGain(); wetG.gain.value = 0; n2.connect(wetF); wetF.connect(wetG); wetG.connect(master); n2.start();
+}
+
+/* ---------------- modes & the pull that switches ---------------- */
+let mode = 'plain', rev = 0, pull = null, T = 0, last = performance.now(), shotReq = false, fadeAcc = 0, wetAcc = 0, edge = 0;
+// a scripted full-size pull: horizontal (left to right, blade upright) or vertical (top to bottom, blade flat)
+function startPull(dir, load){
+  // the band covers part of the print, not all of it, so you stay in the picture
+  const off = (Math.random() < .5 ? -1 : 1)*(.17 + Math.random()*.06);
+  pull = { dir, t0: T, dur: dir === 'h' ? 1.7 : 1.5, c: .5 + off };
+  const a = dir === 'h' ? Math.PI/2 : 0, L = dir === 'h' ? .34*H/S : .34*W/S;
+  BA.ang = a; BA.L = L; BA.tr = Math.random()*10; BA.tr0 = BA.tr - 1; BA.on = true;
+  if (dir === 'h') { BA.x = -.04; BA.y = pull.c; } else { BA.x = pull.c; BA.y = -.04; }
+  reload(BA, load);
+}
+function runPull(){
+  if (!pull) return;
+  const p = Math.min(1, (T - pull.t0)/pull.dur), e = p < .5 ? 2*p*p : 1 - Math.pow(-2*p + 2, 2)/2;
+  const f = { ang: BA.ang, L: BA.L };
+  const x = pull.dir === 'h' ? -.04 + 1.08*e : pull.c + Math.sin(e*3.1)*.015, y = pull.dir === 'h' ? pull.c + Math.sin(e*2.7)*.02 : -.04 + 1.08*e;
+  budget = Math.max(budget, 40);
+  sweepTo(BA, x, y, .016, f);
+  if (mode === 'opening') rev = Math.max(rev, Math.min(1, x + .005));
+  BA.speed = p < 1 ? 2.2*Math.sin(Math.PI*p) : 0;
+  if (p >= 1) { pull = null; lift(BA); BA.show = 0; if (mode === 'opening') { mode = 'on'; rev = 1; } }
+}
+function setMode(on){
+  if (on && (mode === 'plain' || mode === 'closing')) { mode = 'opening'; rev = 0; clearPaint(); startPull('h', .8); }
+  else if (!on && (mode === 'on' || mode === 'opening')) { mode = 'closing'; pull = null; lift(BA); }
+  $('mode').classList.toggle('on', on); $('mode').textContent = on ? '◐ 上塗り' : '○ 素のカメラ';
+}
+
+/* ---------------- loop ---------------- */
+function frame(now){
+  requestAnimationFrame(frame);
+  const dt = Math.min(.1, Math.max(.001, (now - last)/1000)); last = now; T += dt; resize();
+  budget = 140;
+  if (camOK && vid.readyState >= 2 && vid.currentTime !== lastCamT) { lastCamT = vid.currentTime; gl.bindTexture(gl.TEXTURE_2D, camTex); try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, vid); } catch (e) {} }
+  detect(now);
+  runPull();
+  if (mode === 'closing') { rev = Math.max(0, rev - dt/.9); edge = 1; if (rev <= 0) { mode = 'plain'; clearPaint(); } }
+  edge += ((mode === 'opening' || mode === 'closing') ? 1 - edge : -edge)*Math.min(1, dt*8);
+  // drying: gloss first (a few seconds), then the paint thins away over the chosen life
+  wetAcc += dt/5; fadeAcc += lifeS >= 130 ? 0 : dt/lifeS;
+  const wq = Math.floor(wetAcc*255), fq = Math.floor(fadeAcc*255);
+  if (wq > 0 || fq > 0) {
+    wetAcc -= wq/255; fadeAcc -= fq/255;
+    gl.useProgram(P_DRY.p); gl.uniform1f(P_DRY.u('uFade'), fq/255); gl.uniform1f(P_DRY.u('uWet'), wq/255);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, paintF); gl.viewport(0, 0, PW, PH); gl.bindVertexArray(vaoFull);
+    gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_REVERSE_SUBTRACT); gl.blendFunc(gl.ONE, gl.ONE);
+    gl.drawArrays(gl.TRIANGLES, 0, 3); gl.blendEquation(gl.FUNC_ADD); gl.disable(gl.BLEND);
+  }
+  // show
+  gl.useProgram(P_SHOW.p); const u = P_SHOW.u;
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, camTex);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, paintC); gl.uniform1i(u('uC'), 1);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, paintH); gl.uniform1i(u('uH'), 2);
+  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, insTex); gl.uniform1i(u('uIns'), 3);
+  setPhotoUniforms(P_SHOW);
+  const m = .028*S, ih = m*.62, iw = ih*512/96;
+  gl.uniform2f(u('uInsP'), borderOn ? (W - m*1.1 - iw)/W : -1, (H - m*.5 - ih*.5)/H); gl.uniform2f(u('uInsS'), iw/W, ih/H);
+  gl.uniform2f(u('uRes'), W, H); gl.uniform2f(u('uPRes'), PW, PH); gl.uniform1f(u('uRev'), mode === 'plain' ? -.01 : rev);
+  gl.uniform1f(u('uTime'), T); gl.uniform1f(u('uEdge'), edge);
+  const bl = new Float32Array(12);
+  let k = 0;
+  for (const b of [BH[0], BH[1], BT]) { b.show = b.on && b.speed > .3 ? Math.min(1, b.show + dt*6) : Math.max(0, b.show - dt*3);
+    if (k < 3) { bl[k*4] = b.x; bl[k*4 + 1] = b.y; bl[k*4 + 2] = Math.atan2(Math.sin(b.ang)*S/H*H, Math.cos(b.ang)*S/W*W); bl[k*4 + 3] = mode === 'on' ? b.L*b.show : 0; k++; } }
+  gl.uniform4fv(u('uBl'), bl);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H); gl.bindVertexArray(vaoFull); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  if (AC && scrG) {
+    let sp = 0, ld = 0; for (const b of blades) if (b.on) { sp = Math.max(sp, Math.min(3, b.speed)); ld = Math.max(ld, b.load); }
+    const act = sp > .14 && mode !== 'plain' ? 1 : 0, t = AC.currentTime;
+    scrG.gain.setTargetAtTime(act*Math.min(.5, sp*.22)*(.5 + .5*(1 - ld)), t, .04);
+    scrF.frequency.setTargetAtTime(450 + sp*700, t, .05);
+    wetG.gain.setTargetAtTime(act*Math.min(.9, sp*.4)*ld, t, .06);
+    wetF.frequency.setTargetAtTime(180 + sp*160, t, .08);
+  }
+  if (shotReq) { shotReq = false; saveShot(); }
+}
+
+/* ---------------- UI ---------------- */
+for (let i = 0; i < PAL.length; i++) {
+  const b = document.createElement('button'); b.className = 'btn' + (i === pal ? ' on' : ''); b.dataset.p = i;
+  b.innerHTML = PAL[i].id + '<span class="sw">' + PAL[i].cols.slice(0, 4).map(c => '<i style="background:' + c + '"></i>').join('') + '</span>';
+  b.onclick = () => setPal(i); $('pals').appendChild(b);
+}
+function setPal(i){
+  pal = i; document.querySelectorAll('#pals .btn').forEach(x => x.classList.toggle('on', +x.dataset.p === i));
+  blurK = PAL[i].blur; $('blur').value = blurK;
+  for (const b of [BH[0], BH[1], BT]) b.loaded = false;
+  if (mode === 'on') { startPull(Math.random() < .5 ? 'v' : 'h', .85); }
+}
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  try { initAudio(); if (AC.state === 'suspended') AC.resume().catch(() => {}); } catch (e) { console.warn(e); }
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(drawIns).catch(() => {});
+  setTimeout(() => setMode(true), 700);
+  if (!hands && !handsFailed) { say('手の追跡を準備中…'); initHands(); }
+};
+$('mode').onclick = () => setMode(!(mode === 'on' || mode === 'opening'));
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  for (const b of blades) lift(b); lastVT = -1;
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+$('thick').oninput = e => thickK = +e.target.value;
+$('skip').oninput = e => skipK = +e.target.value;
+$('blur').oninput = e => blurK = +e.target.value;
+$('life').oninput = e => lifeS = +e.target.value;
+$('border').onclick = e => { borderOn = !borderOn; e.currentTarget.textContent = borderOn ? '余白 あり' : '余白 なし'; };
+$('wipe').onclick = () => { clearPaint(); if (mode === 'on') startPull('h', .8); };
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'hera_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording') { mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder) { say('このブラウザでは録画できません', 3000); return; }
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracks), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err) { say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'hera_' + Date.now() + '.' + ext;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+/* test hook: feed hand results as the tracker would; read the state */
+window.__hera = {
+  hands: (r, t) => onHands(r, t == null ? performance.now() : t),
+  state: () => ({ mode, rev: +rev.toFixed(3), pal: PAL[pal].id, hands: !!hands, handsFailed, strokes,
+    blades: blades.map(b => ({ name: b.name, on: b.on, x: +b.x.toFixed(3), y: +b.y.toFixed(3), L: +b.L.toFixed(3), ang: +b.ang.toFixed(3), speed: +b.speed.toFixed(2), loaded: b.loaded })) }),
+  setPal, setMode, clear: clearPaint, setLife: s => { lifeS = s; },
+  coverage: () => { const px = new Uint8Array(PW*PH*4); gl.bindFramebuffer(gl.FRAMEBUFFER, paintF); gl.readBuffer(gl.COLOR_ATTACHMENT0);
+    gl.readPixels(0, 0, PW, PH, gl.RGBA, gl.UNSIGNED_BYTE, px); return { w: PW, h: PH, a: Array.from({ length: PW*PH }, (_, i) => px[i*4 + 3]) }; },
+};
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
