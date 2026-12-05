@@ -1,0 +1,802 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#0b2150">
+<title>AOYAKI ─ 体で焼く青写真</title>
+<meta name="description" content="画面が日なたに置いた青写真の紙になり、あなたの体がそこに白く焼きつく。動けば、さっきまでの体が薄い青の影になって何重にも重なり、ゆっくり沈んでいく。タップすると水で洗われて一枚の青焼きとして定着する。">
+<!--
+  AOYAKI 青焼 ─ 体で焼く青写真
+
+  REFERENCE  ロバート・ラウシェンバーグとスーザン・ウェイルの等身大の青写真（Untitled〔Double Rauschenberg〕／
+             Female Figure〔Blueprint〕、1950 年ごろ）。ニューヨークのアパートの床に建築用の青写真の紙を広げ、
+             その上に裸の体を横たえて、太陽灯を当てて焼いた。紙に触れていた所は白くくっきり、浮いていた所は
+             にじんだ青に、ずらして焼いた体はもう一人の薄い影になる。紙の縁には刷毛で塗った薬の跡が残る。
+             地の青はアンナ・アトキンスの羊歯の青写真（1843）の、深く少しむらのあるプルシアンブルー。
+  ONE IMAGE  深いプルシアンブルーの紙に、あなたの体が白く抜けて焼きつき、動いた跡は薄い青の影として何枚も重なって沈んでいく。
+  LAYERS     1 焼きつけ（光を受けた所だけ青くなる。体は光をさえぎって白く残り、明るい肌はより白く、暗い髪や服は
+               少し光を通して青い陰になる ── 白い影の中に、青い陰影の肖像がうかぶ）
+             2 残像（体が離れた所は、そこから焼けはじめる。だから一瞬前の体ほど白く、前の体ほど青に沈み、
+               動いた道のりが何人もの薄い影として重なる。止まっていれば一人の体がくっきり白く残る）
+             3 にじみ（紙から浮いた体の縁は光が回り込んでやわらかい暈になる。速く動いた所ほど縁がぼける）
+             4 紙と薬（刷毛で塗った感光液の縁・刷毛目・塗りむら、木綿の紙の繊維と粒、雲がよぎる日なたのむら）
+             5 定着（タップで、上から水が流れて未露光の薬が洗われ、青が一段深くなって一枚に固まる。
+               乾くと紙は持ち上げられて左上の束に重なり、下から新しい白い紙が日に当たって焼けはじめる）
+             6 三つの技法（CYANOTYPE 青焼／VAN DYKE 茶焼／TANNIN 茶で調色した紫黒）
+             7 切り替え（素のカメラ → 日が差して画面が白く飛び、そこから紙が焼けて青写真が現れる。
+               戻すときは水が上から青を洗い流してカメラに戻る）
+             8 音（定着の水の流れ、紙を持ち上げるときのこすれ、日が差すときの風）
+  PALETTE    CYANOTYPE  紙 #f1ede2 ／ 浅葱 #b9cfe6 ／ 藍 #2f63a8 ／ プルシアン #123c86 → #0a2258
+             VAN DYKE   紙 #efe6d3 ／ #c9a77e ／ #6d4325 ／ #3a2214 → #1f120b
+             TANNIN     紙 #ece4d6 ／ #b8adb5 ／ #5a4a63 ／ #2b2133 → #15101b
+  TYPE       Cormorant Garamond（題・欧文、細身のイタリック）／ DM Mono（紙の余白の記載）／ Hina Mincho（日本語）
+  MOTION     紙はあなたが動いたぶんだけ変わる。止まれば白い体がくっきりし、動けば影が増えて重なる。
+             大きな出来事は定着の一度だけで、水はゆっくり上から下へ流れる。
+  TECH       Canvas 2D。短辺 300〜360 画素の格子で露光を持ち、上がる（焼ける）のはゆっくり・下がる（体がさえぎる）
+             のは速い非対称の追従で残像をつくる。人は MediaPipe ImageSegmenter（selfie、動的 import）。
+             読めないときは、映るものすべての明るさで焼く（ふつうのフォトグラム）。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,500;1,300;1,400&family=DM+Mono:wght@300;400&family=Hina+Mincho&display=swap">
+<style>
+  :root{--paper:#f1ede2;--ink:#0b2150;--dim:rgba(11,33,80,.62);--line:rgba(11,33,80,.2);--glass:rgba(241,237,226,.74)}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:#0b2150;color:var(--ink);overflow:hidden;font-family:"Hina Mincho","Hiragino Mincho ProN",serif;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #cv{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  #status{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(env(safe-area-inset-bottom) + 84px);font-size:12px;color:var(--ink);
+    background:var(--glass);padding:6px 14px;border-radius:1px;pointer-events:none;white-space:pre-line;line-height:1.75;text-align:center;
+    max-width:calc(100vw - 32px);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px)}
+  #status:empty{display:none}
+  .btn{appearance:none;font-family:"DM Mono",ui-monospace,monospace;font-size:11px;letter-spacing:.14em;color:var(--ink);background:var(--glass);
+    border:1px solid var(--line);border-radius:1px;height:38px;min-width:38px;padding:0 13px;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);cursor:pointer}
+  .btn .jp{font-family:"Hina Mincho",serif;letter-spacing:.2em;font-size:12px}
+  .btn:active{background:rgba(11,33,80,.12)}
+  .btn.on{background:var(--ink);border-color:var(--ink);color:var(--paper)}
+  .btn:disabled{opacity:.45}
+  #rec.on{background:#9e1b14;border-color:#9e1b14;color:#fff}
+  .tb{position:fixed;right:calc(env(safe-area-inset-right) + 16px);z-index:3;display:none}
+  .live .tb{display:block}
+  #gear{top:calc(env(safe-area-inset-top) + 16px);padding:0;font-size:16px;font-family:serif}
+  #flip{top:calc(env(safe-area-inset-top) + 62px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:7px;align-items:center;z-index:3;
+    padding:14px 16px calc(env(safe-area-inset-bottom) + 18px);pointer-events:none}
+  .live #bar{display:flex}
+  #bar .btn{pointer-events:auto}
+  #shot{width:44px;height:44px;padding:0;position:relative;border-radius:50%}
+  #shot::after{content:"";position:absolute;inset:8px;border-radius:50%;background:var(--ink)}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 16px);top:calc(env(safe-area-inset-top) + 108px);z-index:3;width:min(290px,calc(100vw - 32px));
+    padding:16px;border:1px solid var(--line);border-radius:1px;background:rgba(241,237,226,.92);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+    display:flex;flex-direction:column;gap:12px;transition:opacity .25s;max-height:calc(100dvh - 220px);overflow:auto}
+  #panel.hide{opacity:0;pointer-events:none}
+  #pals{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+  #pals .btn{height:52px;padding:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;font-size:9.5px;letter-spacing:.12em}
+  #pals .sw{display:flex;height:7px;width:44px}
+  #pals .sw i{flex:1}
+  .sl{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px;color:var(--dim)}
+  .sl input{width:140px;accent-color:var(--ink)}
+  #panel .row{display:flex;gap:6px}
+  #panel .row .btn{flex:1;height:32px;font-size:11px;padding:0;font-family:"Hina Mincho",serif;letter-spacing:.08em}
+  #panel .note{font-size:10.5px;line-height:1.95;color:var(--dim)}
+  #start{position:fixed;inset:0;z-index:5;display:flex;align-items:center;justify-content:center;padding:24px;background:var(--paper);overflow:auto}
+  #start .card{display:flex;flex-direction:column;align-items:flex-start;gap:15px;max-width:340px;width:100%}
+  #start .plate{position:relative;width:100%;aspect-ratio:4/5;max-height:46vh;overflow:hidden}
+  #start .plate canvas{position:absolute;inset:0;width:100%;height:100%}
+  #start h1{margin:6px 0 0;font-family:"Cormorant Garamond",serif;font-style:italic;font-weight:300;font-size:clamp(58px,18vw,84px);line-height:.8;letter-spacing:.01em;color:var(--ink)}
+  #start .jp{font-size:13px;letter-spacing:.7em;color:var(--dim)}
+  #start p{margin:0;font-size:13px;line-height:2.05}
+  #go{appearance:none;font-family:"DM Mono",monospace;font-size:13px;letter-spacing:.42em;padding:12px 30px 12px 36px;border:0;border-radius:1px;background:var(--ink);color:var(--paper);cursor:pointer}
+  #go:disabled{opacity:.5}
+  #err{color:#9e1b14;font-size:12px;line-height:1.8;white-space:pre-line;min-height:1em}
+  #start .ref{font-family:"Cormorant Garamond",serif;font-style:italic;font-size:13px;color:var(--dim);letter-spacing:.02em}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<div id="status"></div>
+
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<div id="bar">
+  <button class="btn on" id="mode"><span class="jp">青焼</span></button>
+  <button class="btn" id="fix"><span class="jp">定着</span></button>
+  <button class="btn" id="rec">● REC</button>
+  <button class="btn" id="shot" aria-label="いまの画面を保存"></button>
+</div>
+<div id="panel" class="hide">
+  <div id="pals"></div>
+  <label class="sl">焼ける速さ<input id="speed" type="range" min="0.15" max="1.5" step="0.05" value="0.55"></label>
+  <label class="sl">肖像の濃さ<input id="portrait" type="range" min="0" max="1" step="0.05" value="0.75"></label>
+  <label class="sl">縁のにじみ<input id="halo" type="range" min="0" max="1" step="0.05" value="0.5"></label>
+  <div class="row"><button class="btn" id="clap">拍手で定着 切</button><button class="btn" id="margin">余白 あり</button></div>
+  <div class="note">日の当たった所だけが青く焼ける。体は光をさえぎって白く残る。動くと、さっきまでの体が薄い影になって重なる。画面をタップすると、水で洗って一枚に定着する。</div>
+</div>
+
+<div id="start">
+  <div class="card">
+    <div class="plate"><canvas id="plate" width="560" height="700"></canvas></div>
+    <h1>Aoyaki</h1>
+    <div class="jp">青 焼</div>
+    <p>画面が日なたの青写真の紙になる。<br>あなたの体が、そこに白く焼きつく。</p>
+    <button id="go">START</button>
+    <div id="err"></div>
+    <div class="ref">after Rauschenberg &amp; Weil, blueprints, c.1950</div>
+  </div>
+</div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const cv = $('cv'), ctx = cv.getContext('2d', { alpha: false }), vid = $('vid'), statusEl = $('status');
+const say = (t, ms) => { statusEl.textContent = t; clearTimeout(say.t); if (ms) say.t = setTimeout(() => { if (statusEl.textContent === t) statusEl.textContent = ''; }, ms); };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const smooth = (a, b, v) => { const t = clamp((v - a)/(b - a), 0, 1); return t*t*(3 - 2*t); };
+const ease = t => t < .5 ? 2*t*t : 1 - Math.pow(-2*t + 2, 2)/2;
+
+/* ---------------- processes (palettes) ---------------- */
+const PROC = [
+  { id: 'CYANOTYPE', jp: '青焼', paper: '#f1ede2', ui: '#0b2150',
+    stops: [[0, '#f3efe4'], [.14, '#dfe6ea'], [.32, '#a9c2df'], [.55, '#4f7fbd'], [.75, '#1f4f99'], [.9, '#133c86'], [1, '#0b2560']],
+    fix: [[0, '#f6f3ea'], [.14, '#d9e3ec'], [.32, '#97b6dd'], [.55, '#3567b0'], [.75, '#163f8c'], [.9, '#0d2f72'], [1, '#071a4a']] },
+  { id: 'VAN DYKE', jp: '茶焼', paper: '#efe6d3', ui: '#2a170c',
+    stops: [[0, '#f0e7d4'], [.14, '#e6d6bb'], [.32, '#cfae86'], [.55, '#97683f'], [.75, '#5e3b20'], [.9, '#3e2614'], [1, '#26160b']],
+    fix: [[0, '#f3ebda'], [.14, '#e3d0b1'], [.32, '#c49f75'], [.55, '#835631'], [.75, '#4c2e17'], [.9, '#311c0e'], [1, '#1b0f07']] },
+  { id: 'TANNIN', jp: '茶調色', paper: '#ece4d6', ui: '#1d1524',
+    stops: [[0, '#ede5d6'], [.14, '#ddd5d0'], [.32, '#b6abb4'], [.55, '#6f5f78'], [.75, '#3d2f47'], [.9, '#271d2f'], [1, '#17101c']],
+    fix: [[0, '#f0e9dc'], [.14, '#d8cecb'], [.32, '#a99cab'], [.55, '#5d4b67'], [.75, '#30233a'], [.9, '#1e1525'], [1, '#0f0a13']] },
+];
+const hex = h => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+function makeLut(stops){
+  const L = new Uint32Array(256), le = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  for (let i = 0; i < 256; i++){
+    const t = i/255; let k = 0; while (k < stops.length - 2 && t > stops[k + 1][0]) k++;
+    const [t0, c0] = stops[k], [t1, c1] = stops[k + 1], f = clamp((t - t0)/(t1 - t0), 0, 1), a = hex(c0), b = hex(c1);
+    const r = Math.round(a[0] + (b[0] - a[0])*f), g = Math.round(a[1] + (b[1] - a[1])*f), bl = Math.round(a[2] + (b[2] - a[2])*f);
+    L[i] = le ? (255 << 24) | (bl << 16) | (g << 8) | r : (r << 24) | (g << 16) | (bl << 8) | 255;
+  }
+  return L;
+}
+for (const p of PROC){ p.lut = makeLut(p.stops); p.lutFix = makeLut(p.fix); }
+let proc = 0;
+
+/* ---------------- the start plate: a small blueprint of one figure, printed three times as it moved ---------------- */
+const SIL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAMgAAAChCAQAAAAoqjiHAAAcrUlEQVR42u3d2Y9cV34f8M+9dWvt6n3n0iQlkqLW0Yw1u2yP7UwSjwMDRgIECRD4Mf9AnvKUfyDPfs1DgCAxYEycxHYyGO8aL6PRaDQaLZQoiuLe7L27qrqWe28e6rK5iqzuLlJdHJ4GSKp0u+rU+Z7fvgWpA71yQqFAXtUhhx32DScligpCOSESbQ2fetPfO2tLU2JgV5AebDhGTJrAiCNe8Kw5z5m877NNn/pLf+VNV9SeAvIoVsGY4047rCY17Z95Uagguv83wbJz3vY//JVkUKkkOtB7G3XUgmnLRn3JM4Yf+Hxq0oTTznvbprb0KSD9W0VTFhw3Z9oxX3bYUXmp4EHULkXV6274kYtqgwjJQQUk75AF00IFc156CG3czrYCJ33NeTcGU5KEB3RfqaaSw57V8A+uS3u+7YExh8ypDqYMObiAtI17wUuOKooeyKruBeS450w/Fer9XG1L3lMxacyCSsaOer1kObH4KSD9BeSGn1k340uO7JKOQ9S1ngLS77XlmqLWrnWlWFtrUCkkPMB7q1u25ZpzavQMSyrVtKb+FJD+r44brrixS/azPcj+rIMMSKqj5kpGIb2vppqG9lNA+r8SDTV1DUnPLKvjHT90YVBZVnTgAamrWbbZk6GXCnT8mT8QiwfTlxUe8P0F1n3igpVdHG+sY2BXeOB32LLugms9CekAOcSDG6KKdr5IKJBIhbf5jQ4G0cc2e/bc1n3iBoNNIYFQqmBcJG9MXiqfObMPxh6PW+iBllNc9od+MQB0/wAKKckrCAwbUZEzZk1DSVNDWyyWSO9gAY8bqMS69R6ZUGRYUSAnGUxJEnlNpGBWqGlcqGZIaFNex0XbYjXL1hR1bMoLNAX3wBJ8TvBov+ClqPtLs04pPiRA1aWmvLy8suaBBSSQCoVigUhHcruYiHxTRd6IRNNhFdvG5G0Y1vG+hpbLLlkUqCkKJCKpRCyVijNw0gccfrBPYGLXXVVTlevhglWVM4Yb3PZF033v4tY3uflOn8fUgzueTe/67ZxQrKBoW6SspiPS1hFKpJFZ06oSLTmnHc2+diq0rmjVhqYpJe9rm/SJLRPWbIm0NTTlhDYEyloCxWyrsVhoS01JW+sB2++NSrZcNmzkoc8WzZlUlgoECmIdJamWIhp7oNogOw0SoUAsEIrvOvLun6FUIC+WqOjYVpHYNoSGYXmbRlStGzJhW17Zpo7IDTUlDduRplhBXk7FnFH5na0Me05b2ymRkpeFZn2kYd6imnENGzoigUV5k9pyRpXkpFo6Au85Z86y91y3lbGQ3R1HV+loW3fdsYcAEmDIGa+6btmyLZEUJbG6kjRThwOpeOcw056vSnAfRhxkr4ZS5MQCeaFEVaJoVGrLmJwtkyrWTZhTNGUy4zN122rOuSG0oh2kv+eUV007bkH+Dh59k9yT7M4TiqVy4h31uEvA3VsjU55vMbG2thCX/WdvaNlU09x5zwexsyBjOhUdiaNO+4p/7eWHSpFUx8fe9IZL1i0ad1RdS2xdW8GKwHF1i1bEAnVJ9q16vR537yAnlpPXFqhoYVwoZ8yUURsiI5bkHFETm9E05d9ZkIgs+lRsyUc23HDOJcuRS4bdUNLQlMjd5ky5hb7M4Lppt+R7vN/F7O+y3/e6FRf8wrs2dDJIwru4sh3uHMpJBSIFgUDDRk/uwkBk3ku2TFgx4Yxv2xQadl3HuAvavqzmY7+wbMsFGxLbGcWkPUm92ykryK5WICdSUVGyYN6UEXOmLYtMuCrwrE0d85oKFrKkjUPKOtZN2nRFxagrQTrhhNPKFpwxacHJ+2rx6V1awsO57t33NtYRe8d/91PLSmoaqtoaIom2nECqJFBXlNdQUtJw1LPWTPqW33C8J4kTu+YNkTkVU6Yy8d6l8LZUSaKl6RPv+tT7PrBlW0siEGnpZEpBmF3KvKKmUEVdR1VLx4h2JiGaqmgakpeY96yTXvOCnChjYd3PzkvIrtktTtTlMm3XXbYodi1Sd1nbkIbQsJbJTL2MBBKhHMKMR95iRkHP/Lb7X4XsX19zxFmrRly1ZMSaRRXb1lQFWg4ruiwvsKSk5IZpR10XZrmIaQ+x9ZySCRVHjajsfHJ3lW77u2RK3cd+atWSq9oIbElMGlMWixR0TDhiWeS4y5rOWFfzgoZlh7UtmcWSUUU1846qGtv5nAerKrcub1e6XXU2SHMieTlzThg1YlgkFDlpyqIJ83KqympSVTM9fNSDNkCgJZbT1pbT0ZbT0lSUkygKMzunLcCGhrprKk7uIrWnYzsTrreuUnoPBXchbmmIXfa2S9a0NE35LYeVs0TvVKSoLVDSlCqLJcpSbQWpjjzamTobZRkyaU8XldRVnznnA2eds2gjSIPssZJR40pibYnIaTOuGzKjLFV3Q8u0f+NVqbz8Hfz/0a2Ohrp1Q+YfqUOk5pKahqbYqDM9KNi7uYR3v5JKpGKpbf/oJ97zngu2tG8mWwcZt4wyfTsVKIp0BBkn7GhL5B0yrup13/Elo3sGo3dVs8tjk4yF7u4TdnNoSaZppVLhXdrmw0zE2w3F+3srlmzJGZdzzZiKcz7zmZ9bEzvrqkYW4Uxvak3pDie7tZr3eettHyJvVV3OGaOZ5bkbHf7WBbDr39udObebJ3M9eAE+3yK/0zq/PS6TSqz5P9435lfNe9ezZrzlF875sSXB3X7szy9HCD7n1UBozLgx3/aiJa/5zUfMtgZxtS35ge/b0NJ01aa8KWU1VSVLmlrWNLOQx20wRrvgf3boaNWatut+ZE3iW5lF/PlQBjs/6T5u/cFb9zpYk4zhX/Nf/LG37vBR37jLyLyvl2CvBTtBVlCWOOqZhxzxmKNOeNFLdzhmnrzVseZP/bllLTVnre6IgPQ+rsnPufKPo4IqNG3OM171L70o2YUEedT3O+gTbXTdj2f9V3/inf0lIO0fkKCHGEXXsVD1vMPKjnjR183sUEvw2NnMqo3MI1dRVdIUZG6e4L7P3+nhSyx702du+MzGjkoUWvKutduoIv1iANntypnynF/3u177wmjjXe9oagqMecFzzgk8J5XcJVPrapmPYHzH4t/wYz/0Fy6pWX0E0avHCEiwQ00Fo854Rs64Y75tTNOM4Xuobf+0U1czIlU3pOmiVcsuW3TZB9oqGibNuy50SEusspNElGQer64e1HXBBBINn/rESuYDD+6xmgYIkPutvEN+xbCOV7zuW31//02bpsWWTbvuT3zmU29rS12UyGvs8QiDPcR2DjQgt9+trvtyyrOeV5BTMm1cZNIRJ1T3RSnnvK2pakzqvL/xgUuWNTMPQLonBSP1CBM9DmKdemjOlIJv+ue+ZWxf7/UzP3TZsKNWvOcffWbrYOvOBye3N9hxPwRWbAi1bFn0vDmze/Yx1y3bMJwFTK9kQvopID26EW+ZWPCOC675tm+o7hmQljUrplXkM/+qpxSyd5ph2WfmnDJu93nIqUDddUtK/tH7fqrJQYfkIAOSqruk6pB4z7GQhiWLOjp+7pNByGU82PUhHTcEIkNeMevYHgT8zVBQK8uTeQrIPmmk7YoVH/m675nYAyBtdU1t27YHo1B6EPLEUy3hbc6L3V24QpZHmQ6G2z8cADg6mto9ODE/T3eLtXUGpbfDYFRSdPZ8mHlDckL5HkPNTwHpUTC3NfcISqyJapau9lSo92XF7OGGBxh1zApqOk9lSP9WoqOzJ6U1VDQisqrRD+f4U0BuCuZkj8cZKSuKe0zVfsqyeqaQZBe9HG53naw6Z9majaxY5ymF9AmQuqVdH2mAohEl+R5yEZ8CsisJcsEbruySSroFo4vWrFm5bybmU0D2vLYt294DhZRNKh/0GMjgARJYc9b6HgpHuxbMALVqGhQKiTW193DP84aUBylfclAASTW19xDxK5pwzOwectufAvJQSPbiHiwYMaI0OAne0RMOyKSXjFr37lMK6b/yW9tDe/3cgepr1MuG/9Og7DSwJvGi0q5CTUVVLRd8MCiNlQeHQmIXfbZrplU0bjor03/q7e2zDKnZ2oMdsm3R6qNN//zlBITWntqOt2wM0miXwdGyCr7sK7sy8VItNWs2du10eQrIQwV6oGTBwq72m6hbs2r1KYX0d+XNetnrvu2MUs/CueGKNzSMmXXMO4PSDX4QACl63le95Hkzu/q9tiXbysZNye8UZT8V6n1QeNdc8IHlXYVxA6N+3YvaWvImsuaDTwHpi8JbFxtV3JUlEao67YhI0bAJ5cHQKKOBuDRlp/2m+V0Zd3mBLXmTCgragzJxJxqIPc44bqGnvr23s6ycvIpxBZWdbj9PAdmnfjUpp+qE6T10SQkNGbGppaNoWLznmtungGQHOuarQg2Hje9JAgRGBJrmzdjS2XM66lNAdhTXFTlFZ5zcY8yvJG/DUNZ9cQDciwdZ80hs+JkPNM2b3PNO02zyw6jKIOhZB5NCbhZI32ywuh/OnzPhuNO2rbv4FJC93uouICWVfRt03ak7JYXByM56HIDk5bXklLVR0LC90yu9oCCS6CiilbVFKykbUlVVNe8lh+0vvFQybdqYyp5SiZ44QIaMWVcyqyk05LoVqW2pMbMmNG2L5SVZt92KcbMOK8gZ8jWv73sHo05puLSnKsUnEJCOjilT5uTkFY25rmNF4rh5VU2pUFMnaxyYM2rWgrK8CbPifWdV5Y2YN5GxsPSXHZC6vGecMKGkrKRiSOKGlgVlBS+YkFcQZi3JtwWGLYjkHVXuww6K5pR9qmr5oFsijxaQIAstDUlM+IaKgpITbmj6xIoThhQ9Y1zZvGrG3zsaGLHdxzK0wKgJRbms+OeXEJCbSuuMU04q+JLfMZTN4qxb9r4bThiWk4qUjRt6xN+17JBlawc7ISh6BEB0pykUDDvilFNe9YKCYeUdJbQip6BhKCukCeQ+R+A+uB/w7q7HMb9t2M9d0jy4NNJ/QFI5Ew457Ih/4bs7bftvP5xIlFHLw/y3QR+vyRH/ypyyRdsHV7RHfaWNQGTCIc/6uldMOfLAPlcPbq/XzaRq6Ei0pAqq+1Rb88a8YsUHzqo7oHlaUV9po+Co7/maMS86lr0W7PG9YqG2K9Y0LEpNe2GXMfV7nSjDXjRhxPf9rbWDWcYT9Y068qqO+YqvetmEiX0ym0CYjeC6OdEn1yfGNe2fCoX+wupBpJJ+AVJ2xLd92TFFbVN7bsl3a3UnmTS1JGId9T5ZEKGyr2r5mZWD6I7vFyCjTvk1rxlBsW8lZJEpVbERTaWdmW/7WzlVp4T+XMuNg5et1S9ACqY973n62mo/b1YqsYWhvu01hyP+g1P+yDm1JxOQYYeUuUfF7QfjClVum/PWrwt0yutuWDto+lY/AAmkDntN7PojKa8MHoGXNlTyKwrOW+2bdOrbDeyPUB/X3EP9Ru8Wzr2KcbqP/j6B0LBjftVrJg9StL1fLKtj+zFXgwf7/v11Nd/zjB/6M589eXZIpPSIbtqdVJBkE2gT3Xm6kdzOp+7u03OGjTnqkIuuZ40ynxhAtq0q96RCpj0c3Z1JcYGuS35VR941G0qWLAtsSb3guEl5hV1LmmFDcrYd8vuO+WsXDoLGFfXpBicPjFandx3v59//4K5nErG21Hk/9r5VoctWlWzaktcSOO4lLxp31KksobpXOun6AnImfMchk/6Xd7/4rnP9o5A1kw8g+i2xQAND2hJlpCL5u9SK7qjVSKiG2Ip3vSN20U+taqGlk+WPdH3F5/2DERULvua3vbLrCGNBXmLYvKKSj7Ph4gMPyC3N5+5XEoFVf+ITqStSc5Z0HBcIHfKyM1kEJRVoectPfCwWW5KXt+iK6xJN9TvkyK0V27aCs35uTd2vGNmlNAnkVBz3eyb8b2+79iQA0rSmpW3DkMLOra9bct6PveE9K2igaFuqKsCQceO3HUxsybLNbP5TKLdTRhDcNoH8/vpWx1X/zd95ye/51SwPa3cGwAlVz/oDf/wkAJLu9JCOJdlRpOqued9f+LPb7nRXcN5s13f+Ae8ZZxPOH1Zjnu7QzQ03/NySS15x0swuC3zKjpryf7O4+xe0+tVaY8YJk0piyzayY2pLdKz42MeS28av3v4T3vPK7dPc9mJAxq56y1+7KhTuqtti1+WfU1XLpjcPuAxJxbZtKxhRzOb/ddRtP0B36a9O0323DRs+teSq7/hmJqN6p5PXHfKc7/ubLyY7pV+AxFqamiKJtkXLckJlOYXHnj/cpbKr/tRbnvOq573gdI9+hNCQ58yr4H3Lj99YjPp4CEk2QTy2pSNRNJnl6j7e1ZU5TU3LPvYzr/pdx+V7DicXTPmuij/yY1cet+Mx6iO7inUy8zDS0pFoZ//6Ylb3kiz6W3nzzphUzGTWw7/NEb+B0P+z/XgHXfQLkFA+8zDFWTJcRy6zs78o53aKji1b3hD6LV9x2HhPrCsQmfFdNZdds2b98Wld/QMkyFhWVxTGmSDPib7wuqXAoh/40CEzvuI1Z1QFD91VZMbvmPKH/k5N+3HJkn4FqELFbLRQkvm2kqyB/hc/kyDVsmTJW/iB7/r3Xu7JwZI67Hva2n4g5vFoXVHf3ieS6tw2aTkRZxb3wRhW15Udl/ypdd/ympeMPUSeBFI5/8SISW+6YFPn0V+vfhiGgZwFLygLdwK4sVRoRM55Hzh/IHI7usOIN73vbdc9Y/qhDvuul2vecybEFqWiRy0R+wFIqOiE5+WzW3UzZzcyjLM+cPFAJduE6pZct6mgpPBQdTgy6pjTThoV2xY/yomI/QGkbMExoWTHC5QK5QzjQx+6fKAASaVq3vOhJSM9lEEEIiOO+6YTRuWEUk3Jo4nD9weQvMNOKopE8iK57GsMib3vI1cPYKllaNMlVzSNKok8PIqZmnLSKc+ZsamVcYMDKUNCc44pK8jL7yi63brb93zk+gHMNO96FM46r+a0yYfe90Agp+qYFx3Xlmhq9F9h6ZdQP+RZFYVsXmCYeU5LWs46b/HAFsgE1l2wLclo++GhrVSobM4z5tU0+q0O9weQvGNeNKSQlefc9GAVdZzz6YGkkFt0su4NP9F23FQPciEQKJr3ojMSTVu2+6l59UuGHHNGWZT1NszJiyS2XPCmczYOeFukQN1lsSir7uqFTgKRMTOGrFnvn4DvDyCRI55VVhBJBUIlkbp3/bk3XRuA1mFty/7Oj9UdNtsTnZA344znLLmhucc5i4+MQo46bWhHW+nOaN7ylh9ZG5BebqlE3VWhYZEoszUeVgGZU8hGV9bU+kEn/QLkkBOGd4YL5VBz0c+cHZR+uRmdrPp7f2PNlEM9OeoDeYedcdwnPjkovqxUmkVCbrkVOxq2bKoPEBwkWtred9m6ljFTxrMki88HJ1QyK/WSj6zsXxHul9o77YiqvEBLW2rciE3nnDN4K9Hwlv/pHdtmjMg9hFZCkYoxY2o29ztRtD/e3ljdqllxNmY70ZDYGJRhjvdQPG2L/toNF3zXgpzZB6bfBfKekwrFfrrDK74wQBItqy6ZUZTY1haKlPcxlv4gKMLUvOUXvm/YtP/oOw+Ro5O+YlZZyUeW9j6PoV95WWWj5gxLtXWQV3fBx19sWmYfaKVj3XVbXnBYIveAkr1AqGDWESU1y3vVuPoFSEHVnBE36zdSm665aNGgr1Sq7QPvaZu4LfH1/trmpBPOqPtEIN0Lh4j6uPFYR05HLLBpw9ogDVJ5iDp8Xs2aqnHF+3RvuQUJQ477NZs+9JFLu9cx+0UhecMOGRNo68ihZdN1y08IJKmGa666JlbNhox9vs551CumrDsnlNsdKP2r/e7mLMryTpo21QZpKHAP0mTTjy1bFBqVzwrpgvvSSdkhr/nITzQ1bO5mJFm/KKRkzJwhHalQwYRhG65Z8iStllWfuGI1G3ocPECejAnFcprq8r3H4vtDIaGSEQUy12IoEg3O/NldiPdtN/zIig1tr2Z+bfehlFDotO857u+zKoCWpBc6ifrCrsbNmTZpVGxISWBMw2ifupMcNDt+xU+c86ZvKHvZ65+buzLr13zDSbEVK5pyWHsYpewfkEDRYac8Y0pJqqyIolhhcIZm71KbrKt7w0UTYi8bEmY/d7pYIlU85+suu4hQS11T8CBLPto3HMOOed0RBZOG5XT7VVcVDCkM1mDgXdnxa7ZElryrZNppCxYcuidzOHXcv/WOf9C0JjEiwIpYcP+wxP4ppGLGnHGpMRPyUqGSkrw5w0+cHLnl7epmab7ninHHbNqSM5nl29xeBF52VN26dVdsqAo1tTXl1HTuvbDRPm9KTtWEslFVU6Z3ttTSUpIXHojs3kdHKYGO6xIFay47b860OSN3DDBLLWhbM27Dqk0No5o2faapoH6ncbBfQCLDpk2YNmbChNHs/2wbNmv04Dcu3rd1UtPS1DJrzYbjTqooK9ymeQUqphxSVDdpWcOIbZfVbClp9wOQbi3IkDGjTjpi2JQF5Syi3vVtDRs1YlhHcxBmP+1xxWKBVN2nVrV86qdeNaViypAhC1nTqnHf1BJrOe+si9a0HbGtYUNHwfbNwNZeAMmZVLJmxmEVh80aNWLsDnkRKho2Zda21f0GbQaATrY0rdoQGnbDYfOOmzbliFhN24i57OmytiWBgme1Xbeqo7RTN7ArQIqGlFUyF1vbcSdNmjFjwsg9KcuBYub1yctltSJP6uoeZ2JRpGPJhguarkq9a9acm21vA6kpr1nwibOuWBKaVBRranXV4d0AMuqkaVWRolTNtAUnjSmo3MeNEMgZMoGaovbjrdT7wmilbd0lsYKikoYRL5sWCnZ8XxUVM0ZFalYVHdW0pmarqwD15ssK5KRKxk065IR5Mw77kpfMGjWkLH+PERhks3KKmbM6OSCFO492hWjqNg2hrSRUF6n5JDMUuwlHBSOqhhXU1TRt6ShIxb1RSCTStu26sllzigqmnNrhi/ff2pBnpEpGzDvnfH9TLg/oKma5aR01bW0li5qm5d1qpxiIVFWyP1csChQNCcVavQEyZEJTZNyMSXlFOU0N8Y4RdK8B2LbkTT+xpK1jc5CGzO/Zeg9MmdWNmralWSVAbN2WMctWxGYMWxQqWhOb8Lwx6z6zqKViK+qREAsiOWVjxpRU5JUUH+iralv0tr/UMiyynEUFnnRAxhzWkRepawkUJFZcUdFQRseQqkUFE+piFfNKtgybsaGj2RsgHa1MZ9q2qKSYZZUsa8srK6kaucNl0NHUVjKlbd3Fg9au+BG5U2hZt6WaZRd0NBSEGlYk8nLyPnbRhrx1G5ra1m2oKZo3Rq8ypNuGrGxUbEVOTqxjzLC2qmkjjhm7y2BqSxVVpa748AmnjluANG1Zs60pEEvUUFK3pCGQN2JRW1kOHW1tDVu2lBQM6+j0Bsi2JTmbNgVGbRvKCLRrp5ZxNSPGSgbfkisW1aVqWnK/FBoWrEu0VAwLNbVEIpHYlrZQIbPrWwLEEm11DZ0sA7rdK4V0/S11GzqmlEyqKGiraWd8su6qaQuqUrHUVR/aUkNtwPJ790clq1YxaULOpi0FZUOo2xQpqGU2SawjlOqIJRk4NLR3YxgmmlItm5oKRg3JS8RyOopZyHZbrKNjVWLNee/ZsvpLwLBuF+6pFR8hr2hFix0AtgVyoixnK860MaKszKkjCXZ9ViMWtIXmsnkFVVOmVHQzXIuaWjoCGz70to9+qcC45e2LxBactKpoXiTR1G0alcuOP9UQCyVyChKpgrxo987FOCO7G9aEYgWLjsppmVXRktd0xXWLlqz65Vzd5oV117Q0dphT1w0Z7HguWtks7JycEUVNodz/B9BjoZDKAoDMAAAAAElFTkSuQmCC';
+(function plate(){
+  const c = $('plate'); if (!c) return; const x = c.getContext('2d'), w = c.width, h = c.height;
+  const im = new Image(); im.onload = () => { try {
+    x.fillStyle = '#f1ede2'; x.fillRect(0, 0, w, h);
+    const sh = document.createElement('canvas'); sh.width = w; sh.height = h; const s = sh.getContext('2d');
+    const g = s.createLinearGradient(0, 0, w*.3, h); g.addColorStop(0, '#173f8a'); g.addColorStop(1, '#0a2258'); s.fillStyle = g; s.fillRect(0, 0, w, h);
+    const fw = w*.86, fh = fw*im.height/im.width, fy = h*.5 - fh*.42;
+    const put = (dx, dy, a, bl, sc) => { s.save(); s.filter = 'blur(' + bl + 'px)'; s.globalAlpha = a;
+      s.translate(w/2 + dx, fy + fh/2 + dy); s.scale(sc, sc); s.drawImage(im, -fw/2, -fh/2, fw, fh); s.restore(); };
+    put(-w*.17, h*.035, .26, 10, .96); put(-w*.085, h*.018, .45, 5, .98); put(0, 0, .96, 1.2, 1);
+    s.globalCompositeOperation = 'destination-in'; s.globalAlpha = 1; s.drawImage(coatCanvas(w, h, w*.075, 3), 0, 0);
+    s.globalCompositeOperation = 'source-over';
+    x.drawImage(sh, 0, 0);
+    x.globalCompositeOperation = 'soft-light'; x.globalAlpha = .9; x.drawImage(grainCanvas(w, h, 5), 0, 0); x.globalCompositeOperation = 'source-over'; x.globalAlpha = 1;
+  } catch (e) { console.warn(e); } };
+  im.src = SIL;
+})();
+
+/* ---------------- paper: the brushed coat of sensitiser, and the fibre and tooth of the paper ---------------- */
+// the brushed coat: solid where the brush passed, with ragged bristle ends left and right and soft starts top and bottom
+function coatCanvas(w, h, m, sd){
+  const c = document.createElement('canvas'); c.width = w; c.height = h; const x = c.getContext('2d');
+  let seed = 977 + sd*131; const rnd = () => (seed = (seed*16807) % 2147483647)/2147483647;
+  if (m <= 0){ x.fillStyle = '#fff'; x.fillRect(0, 0, w, h); return c; }
+  const S0 = Math.min(w, h), band = S0*.16;
+  // each brush pass is a band; its two ends finish at slightly different places
+  const top = m*.95, bot = h - m*.95, rows = Math.ceil((bot - top)/band);
+  const ends = []; for (let r = 0; r <= rows; r++) ends.push([m + (rnd() - .5)*m*.45, w - m + (rnd() - .5)*m*.45]);
+  for (let y = Math.floor(top - m*.3); y < bot + m*.3; y++){
+    const r = clamp((y - top)/band, 0, rows - .001), k = r | 0, f = r - k, e0 = ends[k], e1 = ends[k + 1];
+    const xl = e0[0] + (e1[0] - e0[0])*f*f*(3 - 2*f), xr = e0[1] + (e1[1] - e0[1])*f*f*(3 - 2*f);
+    const vA = clamp(Math.min(y - (top - m*.3), (bot + m*.3) - y)/(m*.6), 0, 1);
+    if (vA <= 0) continue;
+    // bristles: a few hairs run out further than the rest, and thin out
+    const tl = rnd()*rnd()*m*.85, tr = rnd()*rnd()*m*.85;
+    const a = vA;
+    const g = x.createLinearGradient(xl - tl, 0, xr + tr, 0), p0 = tl/(xr + tr - xl + tl), p1 = 1 - tr/(xr + tr - xl + tl);
+    g.addColorStop(0, 'rgba(255,255,255,0)'); g.addColorStop(clamp(p0, 0, 1), 'rgba(255,255,255,' + a + ')');
+    g.addColorStop(clamp(p1, 0, 1), 'rgba(255,255,255,' + a + ')'); g.addColorStop(1, 'rgba(255,255,255,0)');
+    x.fillStyle = g; x.fillRect(xl - tl, y, xr + tr - xl + tl, 1);
+  }
+  return c;
+}
+// grey noise for a soft-light pass: paper tooth (light specks in the blue), fibres and a few darker flecks
+function grainCanvas(w, h, sd){
+  const c = document.createElement('canvas'); c.width = w; c.height = h; const x = c.getContext('2d');
+  let seed = 3331 + sd*17; const rnd = () => (seed = (seed*16807) % 2147483647)/2147483647;
+  const id = x.createImageData(w, h), d = id.data;
+  for (let i = 0; i < w*h; i++){ const v = 128 + (rnd() + rnd() + rnd() - 1.5)*34; d[i*4] = d[i*4 + 1] = d[i*4 + 2] = v; d[i*4 + 3] = 255; }
+  x.putImageData(id, 0, 0);
+  const n = (w*h/900) | 0;
+  for (let i = 0; i < n; i++){                                   // cotton fibres
+    const px = rnd()*w, py = rnd()*h, L = 4 + rnd()*16, a = rnd()*6.28, b = (rnd() - .5)*1.4;
+    x.strokeStyle = rnd() < .7 ? 'rgba(255,255,255,' + (.08 + rnd()*.22) + ')' : 'rgba(0,0,0,' + (.05 + rnd()*.12) + ')';
+    x.lineWidth = .6 + rnd()*.7; x.beginPath(); x.moveTo(px, py);
+    x.quadraticCurveTo(px + Math.cos(a + b)*L*.5, py + Math.sin(a + b)*L*.5, px + Math.cos(a)*L, py + Math.sin(a)*L); x.stroke();
+  }
+  return c;
+}
+
+/* ---------------- layout and buffers ---------------- */
+let W = 2, H = 2, S = 2, dpr = 1, gw = 2, gh = 2, n = 4, G = 320;
+let gridC, gctx, outC, octx, outImg, out32, sheetC, sctx, coatC, paperC, grainC, printC;
+let Lum, Mk, B1, Bm, BmPrev, Bh, Tmp, Tmp2, Vel, E, Ef, Coat, Grain, sunCol, sunRow, wav;
+let marginOn = true, mapKey = '';
+function resize(){
+  dpr = Math.min(devicePixelRatio || 1, 2);
+  W = Math.max(2, Math.round(innerWidth*dpr)); H = Math.max(2, Math.round(innerHeight*dpr)); S = Math.min(W, H);
+  cv.width = W; cv.height = H;
+  G = Math.min(W, H)/dpr > 600 ? 360 : 300;
+  gw = Math.max(8, Math.round(G*W/S)); gh = Math.max(8, Math.round(G*H/S)); n = gw*gh;
+  gridC = gridC || document.createElement('canvas'); gridC.width = gw; gridC.height = gh; gctx = gridC.getContext('2d', { willReadFrequently: true });
+  outC = outC || document.createElement('canvas'); outC.width = gw; outC.height = gh; octx = outC.getContext('2d');
+  outImg = octx.createImageData(gw, gh); out32 = new Uint32Array(outImg.data.buffer);
+  sheetC = sheetC || document.createElement('canvas'); sheetC.width = W; sheetC.height = H; sctx = sheetC.getContext('2d');
+  const F = () => new Float32Array(n);
+  Lum = F(); Mk = F(); B1 = F(); Bm = F(); BmPrev = F(); Bh = F(); Tmp = F(); Tmp2 = F(); Vel = F(); E = F(); Ef = F(); Coat = F(); Grain = new Int8Array(n);
+  sunCol = F().subarray(0, gw); sunRow = new Float32Array(gh); wav = new Float32Array(gw);
+  let seed = 41; const rnd = () => (seed = (seed*16807) % 2147483647)/2147483647;
+  for (let i = 0; i < n; i++) Grain[i] = ((rnd() + rnd() - 1)*7) | 0;
+  buildPaper(); mapKey = '';
+}
+function buildPaper(){
+  const m = marginOn ? S*.05 : 0;
+  coatC = coatCanvas(W, H, m, proc);
+  // the uncoated paper around the coat, drawn over the sheet
+  paperC = paperC || document.createElement('canvas'); paperC.width = W; paperC.height = H; const p = paperC.getContext('2d');
+  p.globalCompositeOperation = 'source-over'; p.clearRect(0, 0, W, H); p.fillStyle = PROC[proc].paper; p.fillRect(0, 0, W, H);
+  p.globalCompositeOperation = 'destination-out'; p.drawImage(coatC, 0, 0); p.globalCompositeOperation = 'source-over';
+  // coat density on the grid: brush passes overlap, so density varies a little along the strokes
+  const c = document.createElement('canvas'); c.width = gw; c.height = gh; const x = c.getContext('2d', { willReadFrequently: true });
+  x.drawImage(coatC, 0, 0, gw, gh); const d = x.getImageData(0, 0, gw, gh).data;
+  const rowS = new Float32Array(gh); let sv = 0, sd2 = 9; const rr = () => (sd2 = (sd2*16807) % 2147483647)/2147483647;
+  for (let y = 0; y < gh; y++){ sv = sv*.93 + (rr() - .5)*.05; rowS[y] = sv + Math.sin(y/gh*Math.PI*2*(H/S)*3.2)*.03; }
+  for (let k = 0; k < 2; k++) for (let y = 1; y < gh - 1; y++) rowS[y] = (rowS[y - 1] + rowS[y]*2 + rowS[y + 1])/4;
+  for (let y = 0, i = 0; y < gh; y++) for (let x = 0; x < gw; x++, i++){ const a = d[i*4 + 3]/255; Coat[i] = Math.pow(a, .7)*(.975 + rowS[y]*.55); }
+  const gs = Math.max(512, Math.min(1400, Math.max(W, H)));
+  grainC = grainCanvas(Math.round(gs*W/Math.max(W, H)), Math.round(gs*H/Math.max(W, H)), 1);
+}
+
+/* ---------------- camera ---------------- */
+let facing = 'user', stream = null, camOK = false;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true; mapKey = '';
+}
+const mirrored = () => facing === 'user';
+let crop = { sx: 0, sy: 0, sw: 16, sh: 9, vw: 16, vh: 9 };
+function updateCrop(){
+  const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, sc = Math.max(W/vw, H/vh), sw = W/sc, sh = H/sc;
+  crop = { sx: (vw - sw)/2, sy: (vh - sh)/2, sw, sh, vw, vh };
+}
+function drawCam(c, w, h){
+  c.save(); if (mirrored()){ c.translate(w, 0); c.scale(-1, 1); }
+  try { c.drawImage(vid, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, w, h); } catch (e) {}
+  c.restore();
+}
+
+/* ---------------- the person: MediaPipe selfie segmentation (dynamic import) ---------------- */
+const VISION = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
+let segmenter = null, segFailed = false, lastTs = 0, lastVT = -1, external = false;
+const SEG = { data: null, w: 0, h: 0, has: false, at: -1e9, cover: 0 };
+let colI = null, colF = null, rowI = null, rowF = null;
+async function initSeg(){
+  try {
+    const v = await import(VISION + '/vision_bundle.mjs');
+    const fs = await v.FilesetResolver.forVisionTasks(VISION + '/wasm');
+    const opts = d => ({ baseOptions: { modelAssetPath: SEG_MODEL, delegate: d }, runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false });
+    try { segmenter = await v.ImageSegmenter.createFromOptions(fs, opts('GPU')); } catch (e) { segmenter = await v.ImageSegmenter.createFromOptions(fs, opts('CPU')); }
+    if (!external) say('', 0);
+  } catch (e) {
+    console.warn(e); segFailed = true;
+    if (!external) say('人物の検出を読み込めませんでした（ネット接続を確認）。\n映るものすべての明るさで焼きます。', 7000);
+  }
+}
+function segment(now){
+  if (!segmenter || external || !camOK || vid.readyState < 2) return;
+  const vt = vid.currentTime; if (vt === lastVT) return; lastVT = vt;
+  const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts;
+  try {
+    segmenter.segmentForVideo(vid, ts, r => {
+      const ms = r && r.confidenceMasks; if (!ms || !ms.length) return;
+      const mk = ms[ms.length - 1]; ingestMask(mk.getAsFloat32Array(), mk.width, mk.height);
+    });
+  } catch (e) {}
+}
+// any mask in camera space (not mirrored), values 0..1; bad input is ignored, never thrown
+function ingestMask(data, w, h){
+  w = w | 0; h = h | 0;
+  if (!data || !(w > 0) || !(h > 0) || w*h > 4e6 || !(data.length >= w*h)) return false;
+  if (!SEG.data || SEG.data.length !== w*h) SEG.data = new Float32Array(w*h);
+  let on = 0;
+  for (let i = 0, N = w*h; i < N; i++){ let m = +data[i]; if (!(m >= 0)) m = 0; else if (m > 1) m = 1; SEG.data[i] = m; if (m > .5) on++; }
+  if (SEG.w !== w || SEG.h !== h) mapKey = '';
+  SEG.w = w; SEG.h = h; SEG.has = true; SEG.at = performance.now(); SEG.cover = on/(w*h);
+  return true;
+}
+function buildMap(){
+  const key = [gw, gh, SEG.w, SEG.h, crop.vw, crop.vh, crop.sx, crop.sy, mirrored()].join(',');
+  if (key === mapKey && colI) return; mapKey = key;
+  colI = new Int32Array(gw); colF = new Float32Array(gw); rowI = new Int32Array(gh); rowF = new Float32Array(gh);
+  for (let x = 0; x < gw; x++){
+    let u = (crop.sx + (x + .5)/gw*crop.sw)/crop.vw; if (mirrored()) u = 1 - u;
+    const mx = clamp(u*SEG.w - .5, 0, SEG.w - 1.001); colI[x] = mx | 0; colF[x] = mx - (mx | 0);
+  }
+  for (let y = 0; y < gh; y++){
+    const v = (crop.sy + (y + .5)/gh*crop.sh)/crop.vh;
+    const my = clamp(v*SEG.h - .5, 0, SEG.h - 1.001); rowI[y] = my | 0; rowF[y] = my - (my | 0);
+  }
+}
+
+/* ---------------- image processing on the grid ---------------- */
+function blurH(s, d, w, h, r){
+  const inv = 1/(2*r + 1);
+  for (let y = 0; y < h; y++){
+    const o = y*w; let acc = s[o]*(r + 1);
+    for (let i = 1; i <= r; i++) acc += s[o + (i < w ? i : w - 1)];
+    for (let x = 0; x < w; x++){ d[o + x] = acc*inv; const a = x + r + 1, b = x - r; acc += s[o + (a < w ? a : w - 1)] - s[o + (b > 0 ? b : 0)]; }
+  }
+}
+function blurV(s, d, w, h, r){
+  const inv = 1/(2*r + 1);
+  for (let x = 0; x < w; x++){
+    let acc = s[x]*(r + 1);
+    for (let i = 1; i <= r; i++) acc += s[x + (i < h ? i : h - 1)*w];
+    for (let y = 0; y < h; y++){ d[x + y*w] = acc*inv; const a = y + r + 1, b = y - r; acc += s[x + (a < h ? a : h - 1)*w] - s[x + (b > 0 ? b : 0)*w]; }
+  }
+}
+function blur(s, d, r, passes){ let src = s; for (let p = 0; p < passes; p++){ blurH(src, Tmp, gw, gh, r); blurV(Tmp, d, gw, gh, r); src = d; } }
+
+const P = { speed: .55, portrait: .75, halo: .5 };
+let lumLo = .15, lumHi = .85, motion = 0, bodyCover = 0, expMean = 0, boost = 0, frozen = false;
+const hist = new Uint32Array(64);
+function process(dt, now){
+  // 1. the camera, small, mirrored like the screen
+  gctx.setTransform(1, 0, 0, 1, 0, 0); drawCam(gctx, gw, gh);
+  const px = gctx.getImageData(0, 0, gw, gh).data;
+  for (let i = 0, j = 0; i < n; i++, j += 4) Lum[i] = (px[j]*.299 + px[j + 1]*.587 + px[j + 2]*.114)/255;
+  // 2. the mask on the grid (or, with no person model, the whole picture is the "body")
+  const useSeg = SEG.has && (external || (segmenter && now - SEG.at < 1500));
+  if (useSeg){
+    buildMap(); const D = SEG.data, mw = SEG.w;
+    for (let y = 0; y < gh; y++){
+      const r0 = rowI[y]*mw, r1 = r0 + (rowI[y] + 1 < SEG.h ? mw : 0), fy = rowF[y], o = y*gw;
+      for (let x = 0; x < gw; x++){
+        const c0 = colI[x], c1 = c0 + 1 < mw ? c0 + 1 : c0, fx = colF[x];
+        const a = D[r0 + c0] + (D[r0 + c1] - D[r0 + c0])*fx, b = D[r1 + c0] + (D[r1 + c1] - D[r1 + c0])*fx;
+        const m = a + (b - a)*fy; Mk[o + x] = Mk[o + x]*.25 + m*.75;
+      }
+    }
+  } else {
+    const k = segFailed ? 1 : .0;
+    for (let i = 0; i < n; i++) Mk[i] = Mk[i]*.8 + k*.2;
+  }
+  // 3. tonal range of the person (so a face reads in any light)
+  hist.fill(0); let cnt = 0;
+  for (let i = 0; i < n; i += 3) if (Mk[i] > .5){ hist[Math.min(63, Lum[i]*64 | 0)]++; cnt++; }
+  if (cnt > 40){
+    let acc = 0, lo = 0, hi = 63; const a = cnt*.04, b = cnt*.97;
+    for (let k = 0; k < 64; k++){ acc += hist[k]; if (acc < a) lo = k; if (acc < b) hi = k; }
+    let tl = lo/64, th = (hi + 1)/64; const kk = 1 - Math.exp(-dt*3);
+    if (th - tl < .3){ const mid = (tl + th)/2, sp = th - tl; tl = mid - .22 - sp*.5; th = mid + .08 + sp*.5; }   // a low-contrast subject reads light, not as one flat shadow
+    lumLo += (tl - lumLo)*kk; lumHi += (th - lumHi)*kk;
+  }
+  // 4. edges: crisp where still, soft where moving; a wide halo where light creeps under a lifted body
+  const rm = Math.max(2, Math.round(G*.016)), rh = Math.max(4, Math.round(G*.03));
+  blurH(Mk, Tmp, gw, gh, 1); blurV(Tmp, B1, gw, gh, 1);
+  const t = BmPrev; BmPrev = Bm; Bm = t;
+  blur(Mk, Bm, rm, 1);
+  blur(Bm, Bh, rh, 2);
+  let mot = 0, cov = 0;
+  const vk = 1/Math.max(dt, 1/120)*.09, vdec = dt*1.6;
+  for (let i = 0; i < n; i++){
+    const v = Math.abs(Bm[i] - BmPrev[i])*vk; const ve = Vel[i] - vdec; Vel[i] = v > ve ? (v > 1 ? 1 : v) : (ve > 0 ? ve : 0);
+    mot += Vel[i]; cov += Mk[i];
+  }
+  motion += (mot/n*6 - motion)*(1 - Math.exp(-dt*4)); bodyCover = cov/n;
+  // 5. sun: slow cloud shadow passing over the sheet (separable, cheap)
+  const T = now/1000;
+  for (let x = 0; x < gw; x++){ const u = x/gw; sunCol[x] = Math.sin(u*3.1 + T*.21)*.5 + Math.sin(u*7.3 - T*.13 + 1.3)*.25; }
+  for (let y = 0; y < gh; y++){ const v = y/gh; sunRow[y] = Math.sin(v*2.6 - T*.17 + .4)*.5 + Math.sin(v*6.1 + T*.11)*.25; }
+  // 6. expose: rises slowly where light falls, falls fast where the body shades it
+  if (!frozen){
+    const ia = 1/Math.max(.05, lumHi - lumLo), por = P.portrait*.95, halo = P.halo*.62;
+    boost = Math.max(0, boost - dt/2.4);
+    const up = 1 - Math.exp(-dt*P.speed*(1 + 4*boost*boost)), dn = 1 - Math.exp(-dt*5.5);
+    let em = 0;
+    for (let y = 0, i = 0; y < gh; y++){
+      const sr = sunRow[y];
+      for (let x = 0; x < gw; x++, i++){
+        const s = Vel[i] > .5 ? 1 : Vel[i]*2;
+        const body = B1[i] + (Bm[i] - B1[i])*s;
+        let l = (Lum[i] - lumLo)*ia; l = l < 0 ? 0 : l > 1 ? 1 : l;
+        let q = 1 - l*1.22; q = q > 0 ? q : 0; const inner = por*q*Math.sqrt(q);
+        const prot = body*(1 - inner) + halo*Bh[i]*(1 - body);
+        const sun = .86 + .09*(sunCol[x] + sr);
+        const tgt = (1 - prot)*sun;
+        const e = E[i]; E[i] = e + (tgt - e)*(tgt > e ? up : dn);
+        em += E[i];
+      }
+    }
+    expMean = em/n;
+  }
+}
+// density → colour; while fixing, rows above the water front take the deeper, washed colour
+function paint(fixK){
+  const pr = PROC[proc], L0 = pr.lut, L1 = pr.lutFix, src = frozen ? Ef : E;
+  const front = fixK*(gh*1.25) - gh*.12, feather = gh*.1;
+  if (fixK > 0) for (let x = 0; x < gw; x++) wav[x] = Math.sin(x*.045 + fixK*9)*gh*.018 + Math.sin(x*.13 - fixK*5)*gh*.006;
+  for (let y = 0, i = 0; y < gh; y++){
+    for (let x = 0; x < gw; x++, i++){
+      let d = src[i]*Coat[i]; d = d < 0 ? 0 : d > 1 ? 1 : d;
+      // the characteristic curve of the paper: a long toe, then a deep shoulder
+      d = d*(.82 + .18*d);
+      let idx = (d*255 + Grain[i]*(.4 + d)) | 0; idx = idx < 0 ? 0 : idx > 255 ? 255 : idx;
+      if (fixK <= 0){ out32[i] = L0[idx]; continue; }
+      const k = (front + wav[x] - y)/feather;
+      if (k >= 1){ const j = idx + 10 > 255 ? 255 : idx + 10; out32[i] = L1[j]; }
+      else if (k <= 0) out32[i] = L0[idx];
+      else {
+        const j = idx + (10*k | 0) > 255 ? 255 : idx + (10*k | 0), a = L0[idx], b = L1[j], kk = k*256 | 0, ik = 256 - kk;
+        out32[i] = (255 << 24 | ((((a >>> 16) & 255)*ik + ((b >>> 16) & 255)*kk) >> 8) << 16 | ((((a >>> 8) & 255)*ik + ((b >>> 8) & 255)*kk) >> 8) << 8 | (((a & 255)*ik + (b & 255)*kk) >> 8)) >>> 0;
+      }
+    }
+  }
+  octx.putImageData(outImg, 0, 0);
+}
+// the whole sheet at screen size: the exposure, the paper around the coat, the tooth of the paper
+function composeSheet(fixK){
+  paint(fixK);
+  sctx.globalCompositeOperation = 'source-over'; sctx.globalAlpha = 1;
+  sctx.imageSmoothingEnabled = true; sctx.imageSmoothingQuality = 'high';
+  sctx.drawImage(outC, 0, 0, W, H);
+  sctx.drawImage(paperC, 0, 0);
+  sctx.globalCompositeOperation = 'soft-light'; sctx.globalAlpha = .85; sctx.drawImage(grainC, 0, 0, W, H);
+  sctx.globalCompositeOperation = 'source-over'; sctx.globalAlpha = 1;
+  // pencil notes, up the left margin: process · sheet · date · exposure time
+  if (marginOn){
+    const m = S*.05, fs = Math.max(8*dpr, Math.min(11*dpr, m*.3));
+    sctx.save(); sctx.translate(m*.5, H - m*1.4); sctx.rotate(-Math.PI/2);
+    sctx.font = '300 ' + fs + 'px "DM Mono", ui-monospace, monospace'; sctx.fillStyle = 'rgba(60,62,70,.62)'; sctx.textBaseline = 'middle';
+    const es = Math.max(0, (sheetExp)|0), tag = PROC[proc].id.toLowerCase() + '   no.' + (sheetNo) + '   ' + dateStr + '   exp. ' + (es/60 | 0) + ':' + String(es % 60).padStart(2, '0');
+    sctx.fillText(tag, 0, 0); sctx.restore();
+  }
+}
+const dateStr = (() => { const d = new Date(); return d.getFullYear() + '.' + String(d.getMonth() + 1).padStart(2, '0') + '.' + String(d.getDate()).padStart(2, '0'); })();
+let sheetNo = 1, sheetExp = 0;
+
+/* ---------------- audio: water, paper, the sun coming out ---------------- */
+let AC = null, bus = null, recDest = null, noiseBuf = null;
+function initAudio(){
+  if (AC) return; const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
+  AC = new C(); bus = AC.createGain(); bus.gain.value = .55; bus.connect(AC.destination);
+  try { recDest = AC.createMediaStreamDestination(); bus.connect(recDest); } catch (e) { recDest = null; }
+  noiseBuf = AC.createBuffer(1, AC.sampleRate*3, AC.sampleRate); const d = noiseBuf.getChannelData(0);
+  let b0 = 0, b1 = 0; for (let i = 0; i < d.length; i++){ const w = Math.random()*2 - 1; b0 = .99*b0 + w*.06; b1 = .6*b1 + w*.4; d[i] = (b0 + b1)*.7; }
+}
+function noise(dur, type, f0, f1, q, peak, att){
+  if (!AC || !noiseBuf) return; const t = AC.currentTime;
+  const s = AC.createBufferSource(); s.buffer = noiseBuf; s.loop = true;
+  const f = AC.createBiquadFilter(); f.type = type; f.Q.value = q; f.frequency.setValueAtTime(f0, t); f.frequency.exponentialRampToValueAtTime(f1, t + dur);
+  const g = AC.createGain(); g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(peak, t + att); g.gain.setTargetAtTime(0, t + dur*.6, dur*.18);
+  s.connect(f); f.connect(g); g.connect(bus); s.start(t, Math.random()*2); s.stop(t + dur + .6);
+}
+function sndWater(){ noise(2.3, 'bandpass', 900, 380, .7, .32, .25); noise(2.1, 'highpass', 2600, 1800, .5, .09, .12);
+  if (AC) for (let k = 0; k < 9; k++) setTimeout(() => noise(.12, 'bandpass', 1400 + Math.random()*1800, 900, 6, .05, .01), 200 + Math.random()*1700); }
+function sndPaper(){ noise(.55, 'bandpass', 3200, 5200, 1.2, .12, .05); }
+function sndSun(){ noise(1.6, 'lowpass', 300, 1400, .6, .16, .5); }
+
+/* ---------------- modes, fixing, the pile of prints ---------------- */
+let mode = 'plain', modeT = 0, fixT = -1, fixPhase = '', prints = [], lifting = null;
+function setMode(on){
+  const now = performance.now();
+  if (on && (mode === 'plain' || mode === 'closing')){ mode = 'opening'; modeT = now; sndSun(); }
+  else if (!on && (mode === 'on' || mode === 'opening')){ if (fixPhase) endFix(true); mode = 'closing'; modeT = now; sndWater(); }
+  $('mode').classList.toggle('on', on); $('fix').disabled = !on;
+}
+function newSheet(){ E.fill(0); frozen = false; boost = 1; sheetExp = 0; }
+function fix(){
+  if (mode !== 'on' || fixPhase) return false;
+  Ef.set(E); frozen = true; fixPhase = 'wash'; fixT = performance.now(); sndWater(); return true;
+}
+function endFix(skip){
+  fixPhase = ''; frozen = false; lifting = null;
+  if (!skip) return;
+}
+function thumbOf(c){
+  const tw = Math.round(S*.13), th = Math.round(tw*H/W), t = document.createElement('canvas'); t.width = tw; t.height = th;
+  const x = t.getContext('2d'); x.imageSmoothingQuality = 'high'; x.drawImage(c, 0, 0, tw, th); return t;
+}
+function pileSlot(i){ const m = S*.05; return { x: m*1.05 + i*S*.012, y: m*1.05 + i*S*.008, r: (((i*7919) % 11) - 5)*.012 }; }
+function drawPile(){
+  const k = Math.min(prints.length, 5);
+  for (let j = 0; j < k; j++){
+    const p = prints[prints.length - k + j], s = pileSlot(j), w = p.c.width, h = p.c.height;
+    ctx.save(); ctx.translate(s.x + w/2, s.y + h/2); ctx.rotate(s.r);
+    ctx.shadowColor = 'rgba(0,0,0,.35)'; ctx.shadowBlur = S*.012; ctx.shadowOffsetY = S*.004;
+    ctx.drawImage(p.c, -w/2, -h/2); ctx.restore();
+  }
+}
+function wetOverlay(c, k){
+  // the water front: a bright meniscus, a dark wet band above it, thin runs of water
+  const front = k*(H*1.25) - H*.12, band = H*.1;
+  c.save();
+  const g = c.createLinearGradient(0, front - band*3, 0, front + band*.25);
+  g.addColorStop(0, 'rgba(0,10,30,0)'); g.addColorStop(.7, 'rgba(0,10,30,.16)'); g.addColorStop(.93, 'rgba(255,255,255,.22)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+  c.fillStyle = g; c.fillRect(0, front - band*3, W, band*3.25);
+  c.globalCompositeOperation = 'screen';
+  c.strokeStyle = 'rgba(220,235,255,.5)'; c.lineWidth = Math.max(1, S*.0025);
+  c.beginPath();
+  for (let x = 0; x <= W; x += 6){ const gx = x/W*gw, y = front + band*.2 + (Math.sin(gx*.045 + k*9)*gh*.018 + Math.sin(gx*.13 - k*5)*gh*.006)*H/gh; x ? c.lineTo(x, y) : c.moveTo(x, y); }
+  c.stroke();
+  // runs
+  let seed = 7; const rnd = () => (seed = (seed*16807) % 2147483647)/2147483647;
+  for (let i = 0; i < 26; i++){
+    const x = rnd()*W, L = band*(1 + rnd()*5), y1 = front + band*.1;
+    const gg = c.createLinearGradient(0, y1 - L, 0, y1); gg.addColorStop(0, 'rgba(200,225,255,0)'); gg.addColorStop(1, 'rgba(200,225,255,' + (.08 + rnd()*.14) + ')');
+    c.fillStyle = gg; c.fillRect(x, y1 - L, Math.max(1, S*(.001 + rnd()*.003)), L);
+  }
+  c.restore();
+}
+
+/* ---------------- the frame ---------------- */
+let lastT = performance.now(), shotReq = false, fps = 30, tapAt = 0;
+function frame(now){
+  requestAnimationFrame(frame);
+  let dt = (now - lastT)/1000; lastT = now; if (!(dt > 0)) dt = 1/60; const pdt = Math.min(dt, .1);
+  fps += (1/Math.max(dt, 1e-3) - fps)*.05;
+  if (!camOK){ ctx.fillStyle = '#0b2150'; ctx.fillRect(0, 0, W, H); return; }
+  updateCrop(); segment(now); listenClap();
+  const showSheet = mode !== 'plain';
+  if (showSheet){ process(pdt, now); if (!frozen) sheetExp += pdt; }
+  let fixK = 0;
+  if (fixPhase){
+    const t = (now - fixT)/1000;
+    if (fixPhase === 'wash'){ fixK = ease(clamp(t/2.2, 0, 1)); if (t >= 2.2){ fixPhase = 'dry'; fixT = now; } }
+    else if (fixPhase === 'dry'){ fixK = 1; if (t >= 1.3){
+        composeSheet(1); const pc = document.createElement('canvas'); pc.width = W; pc.height = H; pc.getContext('2d').drawImage(sheetC, 0, 0);
+        lifting = { c: pc, t: now }; fixPhase = 'lift'; fixT = now; sheetNo++; newSheet(); sndPaper(); } }
+    else if (fixPhase === 'lift'){ if (t >= 1.1){ prints.push({ c: thumbOf(lifting.c) }); if (prints.length > 12) prints.shift(); lifting = null; fixPhase = ''; } }
+  }
+  if (showSheet) composeSheet(fixPhase === 'wash' || fixPhase === 'dry' ? fixK : 0);
+  // compose
+  if (mode === 'plain'){ drawCam(ctx, W, H); }
+  else if (mode === 'on'){
+    ctx.drawImage(sheetC, 0, 0);
+    if (fixPhase === 'wash') wetOverlay(ctx, fixK);
+    else if (fixPhase === 'dry'){ const t = (now - fixT)/1000; ctx.fillStyle = 'rgba(0,10,30,' + (.12*(1 - t/1.3)) + ')'; ctx.fillRect(0, 0, W, H); }
+  } else if (mode === 'opening'){
+    // the sun comes out: the camera burns to white, and the sheet starts to print out of that white
+    const t = (now - modeT)/1000;
+    if (t < .55){ drawCam(ctx, W, H); ctx.fillStyle = 'rgba(255,253,246,' + smooth(0, .55, t) + ')'; ctx.fillRect(0, 0, W, H); if (t < .05) newSheet(); }
+    else { ctx.drawImage(sheetC, 0, 0); const a = 1 - smooth(.55, 1.4, t); if (a > 0){ ctx.fillStyle = 'rgba(255,253,246,' + a + ')'; ctx.fillRect(0, 0, W, H); } }
+    if (t >= 1.4) mode = 'on';
+  } else if (mode === 'closing'){
+    // water runs down and washes the blue away, back to the camera
+    const t = (now - modeT)/1000, k = ease(clamp(t/1.6, 0, 1)), front = k*(H*1.25) - H*.12;
+    ctx.drawImage(sheetC, 0, 0);
+    ctx.save(); ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(W, 0);
+    for (let x = W; x >= 0; x -= 8){ const gx = x/W*gw; ctx.lineTo(x, front + (Math.sin(gx*.045 + k*9)*gh*.018)*H/gh); }
+    ctx.closePath(); ctx.clip(); drawCam(ctx, W, H); ctx.restore();
+    wetOverlay(ctx, k);
+    if (t >= 1.6) mode = 'plain';
+  }
+  if (mode !== 'plain'){
+    drawPile();
+    if (lifting){
+      const t = clamp((now - lifting.t)/1100, 0, 1), e = ease(t), sl = pileSlot(Math.min(prints.length, 4)), tw = S*.13/W;
+      const sc = 1 + (tw - 1)*e, cx = W/2 + (sl.x + W*tw/2 - W/2)*e, cy = H/2 + (sl.y + H*tw/2 - H/2)*e - Math.sin(e*Math.PI)*S*.05;
+      ctx.save(); ctx.translate(cx, cy); ctx.rotate(sl.r*e + Math.sin(e*Math.PI)*.03); ctx.scale(sc, sc);
+      ctx.shadowColor = 'rgba(0,0,0,' + (.5*Math.sin(e*Math.PI) + .25) + ')'; ctx.shadowBlur = S*.05; ctx.shadowOffsetY = S*.02;
+      ctx.drawImage(lifting.c, -W/2, -H/2); ctx.restore();
+    }
+  }
+  if (shotReq){ shotReq = false; saveShot(); }
+}
+
+/* ---------------- clap to fix (optional, uses the microphone) ---------------- */
+let clapOn = false, micStream = null, an = null, abuf = null, aAvg = .01, clapAt = 0;
+async function toggleClap(){
+  const b = $('clap');
+  if (clapOn){ clapOn = false; if (micStream) micStream.getTracks().forEach(t => t.stop()); micStream = null; an = null; b.textContent = '拍手で定着 切'; b.classList.remove('on'); return; }
+  try {
+    initAudio(); if (AC.state === 'suspended') AC.resume().catch(() => {});
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, video: false });
+    const src = AC.createMediaStreamSource(micStream); an = AC.createAnalyser(); an.fftSize = 1024; src.connect(an); abuf = new Float32Array(an.fftSize);
+    clapOn = true; b.textContent = '拍手で定着 入'; b.classList.add('on'); say('手を一度たたくと定着します', 2500);
+  } catch (e) { say('マイクを使えませんでした：' + (e && (e.message || e.name) || e), 3500); }
+}
+function listenClap(){
+  if (!clapOn || !an) return;
+  an.getFloatTimeDomainData(abuf); let s = 0, pk = 0;
+  for (let i = 0; i < abuf.length; i++){ const v = abuf[i]; s += v*v; const a = v < 0 ? -v : v; if (a > pk) pk = a; }
+  const rms = Math.sqrt(s/abuf.length), now = performance.now();
+  if (rms > .09 && pk > .45 && rms > aAvg*6 && now - clapAt > 2500){ clapAt = now; fix(); }
+  aAvg += (rms - aAvg)*.05;
+}
+
+/* ---------------- UI ---------------- */
+function setProc(i){
+  proc = i; document.querySelectorAll('#pals .btn').forEach(x => x.classList.toggle('on', +x.dataset.p === i));
+  document.documentElement.style.setProperty('--ink', PROC[i].ui); buildPaper();
+}
+(function pals(){
+  const box = $('pals');
+  PROC.forEach((p, i) => {
+    const b = document.createElement('button'); b.className = 'btn'; b.dataset.p = i;
+    const sw = document.createElement('span'); sw.className = 'sw';
+    [.2, .5, .78, 1].forEach(t => { const it = document.createElement('i'); let k = 0; while (k < p.stops.length - 2 && t > p.stops[k + 1][0]) k++; it.style.background = p.stops[k + 1][1]; sw.appendChild(it); });
+    const lb = document.createElement('span'); lb.textContent = p.id;
+    b.appendChild(sw); b.appendChild(lb); b.onclick = () => setProc(i); box.appendChild(b);
+  });
+})();
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  try { initAudio(); if (AC && AC.state === 'suspended') AC.resume().catch(() => {}); } catch (e) { console.warn(e); }
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  say('日を当てます…', 1600);
+  setTimeout(() => setMode(true), 900);
+  if (!segmenter && !segFailed) initSeg();
+};
+$('mode').onclick = () => setMode(!(mode === 'on' || mode === 'opening'));
+$('fix').onclick = () => fix();
+cv.addEventListener('pointerdown', e => { if (!$('panel').classList.contains('hide')){ $('panel').classList.add('hide'); return; } fix(); });
+addEventListener('keydown', e => { if (e.code === 'Space'){ e.preventDefault(); fix(); } });
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  lastVT = -1; SEG.has = false; Mk.fill(0);
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+$('speed').oninput = e => P.speed = +e.target.value;
+$('portrait').oninput = e => P.portrait = +e.target.value;
+$('halo').oninput = e => P.halo = +e.target.value;
+$('clap').onclick = () => toggleClap();
+$('margin').onclick = e => { marginOn = !marginOn; e.currentTarget.textContent = marginOn ? '余白 あり' : '余白 なし'; buildPaper(); };
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'aoyaki_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording'){ mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder){ say('このブラウザでは録画できません', 3000); return; }
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracks), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err){ say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'aoyaki_' + Date.now() + '.' + ext;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+addEventListener('resize', () => { resize(); });
+
+/* test hook: feed masks as the segmenter would, read the state, sample the sheet */
+window.__aoyaki = {
+  mask: (data, w, h) => { external = true; return ingestMask(data, w, h); },
+  state: () => ({ mode, proc: PROC[proc].id, fixPhase, prints: prints.length, sheetNo, frozen, grid: [gw, gh],
+    motion: +motion.toFixed(3), body: +bodyCover.toFixed(3), exposure: +expMean.toFixed(3), seg: !!segmenter, segFailed, fps: +fps.toFixed(1) }),
+  // exposure at a screen point (0..1 across the screen), 0 = white paper, 1 = full blue
+  sample: (x, y) => { const gx = clamp(x*gw | 0, 0, gw - 1), gy = clamp(y*gh | 0, 0, gh - 1); return +(frozen ? Ef : E)[gy*gw + gx].toFixed(3); },
+  setMode, fix, setProc, newSheet, set: (k, v) => { P[k] = v; },
+};
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
