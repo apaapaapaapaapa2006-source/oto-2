@@ -1,0 +1,1323 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#0b0603">
+<title>ARARE ─ 硝子の玉をまとう</title>
+<meta name="description" content="暗い展示室の一灯の下で、あなたの体が大小の透明な硝子玉に覆われる。玉のひとつひとつにあなたが拡大して映り、動くと玉がこぼれて床で鳴り、止まればまた玉が湧いて体を包む。手をたたくと全身の玉が崩れ落ちる。">
+<!--
+  ARARE 霰 ─ 硝子の玉をまとう
+
+  REFERENCE  名和晃平「PixCell」（2002–）。剥製の鹿やおもちゃを、大小さまざまな透明の硝子玉と
+             アクリル玉ですき間なく覆った彫刻。玉はひとつずつがレンズで、すぐ下の毛並みを拡大して見せ、
+             縁では展示室を小さく逆さに映す。暗い展示室で上から一灯だけが当たり、玉の頭に窓のような
+             白い映り込み、玉の底に集まった光、台の上には光の点を抱いた影が落ちる。
+             ここではその鹿のかわりに、あなたが台の上に立つ。
+  ONE FRAME  暗闇の一灯の下、あなたの肩から胸までが大小の硝子玉に覆われ、玉ごとにあなたの服と肌が
+             拡大されて光り、顔だけは細かい玉越しに見えている。腕を振った跡から玉がこぼれて宙にあり、
+             画面の底には落ちた玉が光りながら積もっている。
+  LAYERS     1 主役：体が硝子玉に覆われる。玉は本物の球として屈折を解き、中心ではすぐ下のあなたを拡大し、
+               縁では離れた部屋を逆さに映し、色ごとに屈折率を変えて縁に分散の色がにじむ
+             2 湧く：止まっているところから玉が泡のようにふくらんですき間を埋めていく。服と体は大玉、
+               髪は中玉、顔は細かい玉で、顔はあなたが見える密度までしか埋めない
+             3 こぼれる・ついてくる：ゆっくり動けば玉は体にのったままついてくる（映像の流れを追う）。
+               速く動いたところの玉は振り飛ばされて放物線を描き、画面の底で跳ねて鳴り、転がって積もる
+             4 一灯：上からの窓の映り込み・玉の底に集まる光・影の中の光の点・玉どうしの接する影・にじみ
+             5 拍手：手を一度たたく（マイク）か「落とす」で、全身の玉がざっと崩れ落ちる。タップした所の玉だけ
+               落とすこともできる
+             6 切り替え：素のカメラ → 明かりが落ちて一灯になり、上から霰が降ってあなたに付く。
+               戻すと玉が崩れ落ちてから明かりがつく
+             7 三つの展示室：AMBER（琥珀の玉に温かい灯）／CRYSTAL（暗い部屋に透明の玉、PixCell そのまま）／OBSIDIAN（白い部屋に黒い硝子）
+             9 スロー：落ちる玉だけを 1/3 の速さにする（体の追従はそのまま）
+             8 音：玉が底に当たる澄んだ音（大きい玉ほど低い）と、落ちた玉どうしの触れる音
+  PALETTE    AMBER     闇 #0b0603 ／ 灯 #ffd9a1 ／ 琥珀 #ff9d3e → #6b2a05（最初はこれ）
+             CRYSTAL   闇 #050506 ／ 一灯 #f2efe8 ／ 硝子 #e9f3f0（ほぼ無色、縁にわずかな緑）
+             OBSIDIAN  壁 #edece8 ／ 黒硝子 #1a1b1e ／ 映り込み #ffffff（顔には付けず、体だけが黒い玉の衣になる）
+  TYPE       Instrument Serif（題・作品札、イタリック）／ Geist Mono（作品札の記載とボタン）／ Zen Kaku Gothic Antique（日本語、細）
+  MOTION     止まっているほど玉は増えて大きくなり、体が静かに結晶する。動きは振り飛ばしと落下と跳ね返りだけ。
+             大きな出来事は拍手の一度で、そのあとはまたゆっくり湧く。
+  TECH       WebGL2。人は MediaPipe ImageSegmenter（selfie_multiclass で髪・顔・服を分ける。だめなら selfie、
+             動的 import）。玉は最大 1100 個の球を 1 回の instanced 描画で、球面の前後二回の屈折を解いて
+             下の層を引く（RGB で屈折率を変える）。体の動きは低解像度の Lucas–Kanade 光流（2 段のピラミッド）で、
+             玉はその流れにのり、速すぎると離れる。落ちた玉は重力・跳ね返り・玉どうしの押し合いで積もる。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist+Mono:wght@300;400&family=Zen+Kaku+Gothic+Antique:wght@300;400&display=swap">
+<style>
+  :root{--bg:#0b0603;--ink:#ffe3bd;--dim:rgba(242,239,232,.56);--line:rgba(242,239,232,.18);--glass:rgba(12,12,14,.55);--acc:#f2efe8}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);overflow:hidden;font-family:"Zen Kaku Gothic Antique","Hiragino Sans",sans-serif;font-weight:300;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #cv{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block;background:#050506}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  #status{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(env(safe-area-inset-bottom) + 84px);font-size:12px;color:var(--ink);
+    background:var(--glass);padding:7px 15px;pointer-events:none;white-space:pre-line;line-height:1.8;text-align:center;letter-spacing:.06em;
+    max-width:calc(100vw - 32px);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}
+  #status:empty{display:none}
+  .btn{appearance:none;font-family:"Geist Mono",ui-monospace,monospace;font-weight:300;font-size:10.5px;letter-spacing:.18em;color:var(--ink);background:var(--glass);
+    border:1px solid var(--line);border-radius:0;height:38px;min-width:38px;padding:0 13px;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);cursor:pointer}
+  .btn .jp{font-family:"Zen Kaku Gothic Antique",sans-serif;letter-spacing:.22em;font-size:11.5px}
+  .btn:active{opacity:.7}
+  .btn.on{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+  .btn:disabled{opacity:.4}
+  #rec.on{background:#b3261e;border-color:#b3261e;color:#fff}
+  .tb{position:fixed;right:calc(env(safe-area-inset-right) + 16px);z-index:3;display:none}
+  .live .tb{display:block}
+  #gear{top:calc(env(safe-area-inset-top) + 16px);padding:0;font-size:15px;font-family:serif}
+  #flip{top:calc(env(safe-area-inset-top) + 62px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:7px;align-items:center;z-index:3;
+    padding:14px 16px calc(env(safe-area-inset-bottom) + 18px);pointer-events:none}
+  .live #bar{display:flex}
+  #bar .btn{pointer-events:auto}
+  #shot{width:44px;height:44px;padding:0;position:relative;border-radius:50%}
+  #shot::after{content:"";position:absolute;inset:9px;border-radius:50%;background:radial-gradient(circle at 38% 30%,#fff 0 12%,rgba(255,255,255,.35) 26%,rgba(255,255,255,.08) 62%,rgba(255,255,255,.5) 100%)}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 16px);top:calc(env(safe-area-inset-top) + 108px);z-index:3;width:min(292px,calc(100vw - 32px));
+    padding:16px;border:1px solid var(--line);background:rgba(10,10,12,.82);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);
+    display:flex;flex-direction:column;gap:12px;transition:opacity .25s;max-height:calc(100dvh - 220px);overflow:auto}
+  #panel.hide{opacity:0;pointer-events:none}
+  #pals{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+  #pals .btn{height:58px;padding:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;font-size:9px;letter-spacing:.14em}
+  #pals .sw{width:22px;height:22px;border-radius:50%}
+  .sl{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px;color:var(--dim);letter-spacing:.08em}
+  .sl input{width:140px;accent-color:#d8d4cc}
+  #panel .row{display:flex;gap:6px}
+  #panel .row .btn{flex:1;height:32px;font-size:11px;padding:0;font-family:"Zen Kaku Gothic Antique",sans-serif;letter-spacing:.1em}
+  #panel .note{font-size:10.5px;line-height:2;color:var(--dim);letter-spacing:.04em}
+  #start{position:fixed;inset:0;z-index:5;display:flex;align-items:center;justify-content:center;padding:24px;background:#0b0603;overflow:auto}
+  #start .card{display:flex;flex-direction:column;align-items:flex-start;gap:14px;max-width:340px;width:100%}
+  #start .plate{position:relative;width:100%;aspect-ratio:4/5;max-height:46vh;overflow:hidden;background:#0b0603}
+  #start .plate canvas{position:absolute;inset:0;width:100%;height:100%}
+  #start h1{margin:4px 0 0;font-family:"Instrument Serif",serif;font-style:italic;font-weight:400;font-size:clamp(60px,19vw,88px);line-height:.82;letter-spacing:.01em;color:var(--ink)}
+  #start .jp{font-size:12px;letter-spacing:.8em;color:var(--dim)}
+  #start p{margin:0;font-size:13px;line-height:2.05;letter-spacing:.04em}
+  #go{appearance:none;font-family:"Geist Mono",monospace;font-weight:400;font-size:12px;letter-spacing:.46em;padding:12px 28px 12px 34px;border:1px solid var(--ink);border-radius:0;background:var(--ink);color:#0b0603;cursor:pointer}
+  #go:disabled{opacity:.5}
+  #err{color:#ff8a7a;font-size:12px;line-height:1.8;white-space:pre-line;min-height:1em}
+  #start .ref{font-family:"Instrument Serif",serif;font-style:italic;font-size:14px;color:var(--dim);letter-spacing:.02em}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<div id="status"></div>
+
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<div id="bar">
+  <button class="btn" id="mode"><span class="jp">硝子</span></button>
+  <button class="btn" id="drop"><span class="jp">落とす</span></button>
+  <button class="btn" id="rec">● REC</button>
+  <button class="btn" id="shot" aria-label="いまの画面を保存"></button>
+</div>
+<div id="panel" class="hide">
+  <div id="pals"></div>
+  <label class="sl">玉の大きさ<input id="size" type="range" min="0.6" max="1.5" step="0.05" value="1"></label>
+  <label class="sl">こぼれやすさ<input id="shed" type="range" min="0.2" max="1.8" step="0.05" value="1"></label>
+  <label class="sl">湧く速さ<input id="grow" type="range" min="0.2" max="2.5" step="0.05" value="1"></label>
+  <div class="row"><button class="btn" id="face">顔にも 付ける</button><button class="btn" id="clap">拍手 切</button></div>
+  <div class="row"><button class="btn" id="slow">スロー 切</button><button class="btn" id="snd">音 あり</button></div>
+  <div class="row"><button class="btn" id="cap">作品札 あり</button></div>
+  <div class="note">止まっていると、体に硝子の玉が湧いて覆っていく。速く動いたところの玉はこぼれて底で鳴る。手を一度たたくか「落とす」で、全身の玉が崩れ落ちる。画面をタップすると、そこの玉だけが落ちる。</div>
+</div>
+
+<div id="start">
+  <div class="card">
+    <div class="plate"><canvas id="plate" width="560" height="700"></canvas></div>
+    <h1>Arare</h1>
+    <div class="jp">霰</div>
+    <p>暗い展示室の一灯の下で、<br>あなたの体が硝子の玉に覆われる。</p>
+    <button id="go">START</button>
+    <div id="err"></div>
+    <div class="ref">after Kohei Nawa, PixCell, 2002–</div>
+  </div>
+</div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const cv = $('cv'), vid = $('vid'), statusEl = $('status');
+const say = (t, ms) => { statusEl.textContent = t; clearTimeout(say.t); if (ms) say.t = setTimeout(() => { if (statusEl.textContent === t) statusEl.textContent = ''; }, ms); };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const smooth = (a, b, v) => { const t = clamp((v - a)/(b - a), 0, 1); return t*t*(3 - 2*t); };
+const ease = t => t < .5 ? 2*t*t : 1 - Math.pow(-2*t + 2, 2)/2;
+let seed0 = 12345; const rnd = () => (seed0 = (seed0*16807) % 2147483647)/2147483647;
+
+/* ---------------- three rooms ---------------- */
+const PAL = [
+  { id: 'AMBER', jp: '琥珀', css: { bg: '#0b0603', ink: '#ffe3bd' }, sw: 'radial-gradient(circle at 36% 30%,#fff3d6 0 10%,#e98a2c 30%,#4a1903 70%,#c1621a 100%)',
+    room: [.016, .008, .004], roomCam: .07, light: [1.0, .82, .58], person: { sat: .7, gain: 1.0, lift: .0, tint: [1.0, .9, .76] },
+    glass: [1.0, .64, .26], absorb: 1.05, ior: 1.54, disp: .02, env: .9, white: 0, spec: 1.0, caus: .75, shadow: .6,
+    cap: '#f0c48e' },
+  { id: 'CRYSTAL', jp: '水晶', css: { bg: '#050506', ink: '#f2efe8' }, sw: 'radial-gradient(circle at 36% 30%,#fff 0 10%,#9aa3a2 30%,#1a1c1c 70%,#6c7472 100%)',
+    room: [.012, .012, .014], roomCam: .06, light: [1.0, .975, .93], person: { sat: .55, gain: 1.0, lift: .0, tint: [1, .985, .96] },
+    glass: [.93, .985, .965], absorb: .25, ior: 1.52, disp: .022, env: 1.0, white: 0, spec: 1.0, caus: .55, shadow: .62,
+    cap: '#d9d5cd' },
+  { id: 'OBSIDIAN', jp: '黒曜', css: { bg: '#edece8', ink: '#141416' }, sw: 'radial-gradient(circle at 36% 30%,#fff 0 9%,#4a4c50 24%,#121315 60%,#3b3d41 100%)',
+    room: [.86, .855, .84], roomCam: .05, light: [1, 1, 1], person: { sat: .35, gain: 1.04, lift: .03, tint: [1, 1, 1] },
+    glass: [.16, .165, .18], absorb: 1.9, ior: 1.55, disp: .012, env: 1.0, white: 1, spec: 1.2, caus: .12, shadow: .42, noFace: 1,
+    cap: '#26262a' },
+];
+let pal = 0;
+const P = { size: 1, shed: 1, grow: 1, face: true, cap: true, snd: true, slow: 1 };
+
+/* ---------------- WebGL2 ---------------- */
+const gl = cv.getContext('webgl2', { alpha: false, antialias: false, depth: false, premultipliedAlpha: false, preserveDrawingBuffer: false });
+let glOK = !!gl, hdr = false;
+if (gl){ hdr = !!gl.getExtension('EXT_color_buffer_float'); gl.getExtension('OES_texture_float_linear'); }
+
+const VS_QUAD = `#version 300 es
+in vec2 aP; void main(){ gl_Position = vec4(aP, 0., 1.); }`;
+const COMMON = `
+precision highp float;
+uniform vec2 uRes; uniform vec4 uCrop; uniform float uMir;
+vec2 scr(){ return vec2(gl_FragCoord.x/uRes.x, 1. - gl_FragCoord.y/uRes.y); }
+vec2 cuv(vec2 s){ s.x = uMir > .5 ? 1. - s.x : s.x; return uCrop.xy + s*uCrop.zw; }
+float luma(vec3 c){ return dot(c, vec3(.299, .587, .114)); }
+`;
+// 1. the room and the sitter, before any glass
+const FS_BASE = `#version 300 es
+${COMMON}
+uniform sampler2D uCam, uMask; uniform float uFx, uT, uHasMask, uWhite, uRoomCam, uSat, uGain, uLift;
+uniform vec3 uRoom, uLight, uPTint; uniform vec2 uSpot; uniform float uSpotR;
+out vec4 o;
+vec3 lin(vec3 c){ return c*c*(.25 + .75*c); }
+void main(){
+  vec2 s = scr(); vec2 cu = cuv(s);
+  vec3 c = texture(uCam, cu).rgb;
+  float m = uHasMask > .5 ? texture(uMask, cu).r : 1.;
+  vec3 plain = c*c;
+  float l = luma(c), asp = uRes.x/uRes.y;
+  // one light from above: a soft pool centred on the sitter's head, falling off down the body and out to the sides
+  vec2 d = (s - uSpot)*vec2(asp, 1.); d.y = d.y > 0. ? d.y*.55 : d.y*1.2;
+  float pool = exp(-dot(d, d)/(uSpotR*uSpotR));
+  // the sitter: contrast up, colour down, lit by the pool
+  vec3 pc = mix(vec3(l), c, uSat);
+  pc = clamp((pc - .45)*1.22 + .45 + uLift, 0., 1.);
+  pc = lin(pc)*uPTint*uGain*(.16 + .98*pool);
+  // the room: almost nothing of it, a ghost in the pool of light
+  vec3 room;
+  if (uWhite > .5){
+    float wall = .9 + .1*pool - .05*s.y;
+    room = uRoom*wall + uRoomCam*(lin(vec3(l)) - .3)*pool;
+    pc = mix(pc, pc*.9 + .06, .3);
+  } else {
+    room = uRoom + uRoomCam*lin(vec3(l))*uLight*pool + uLight*.05*pool*pool;
+  }
+  vec3 eff = mix(room, pc, smoothstep(.12, .82, m));
+  // a floor line far below in the white room
+  o = vec4(mix(plain, eff, uFx), 1.);
+}`;
+// 2. shadows and the caustic spot under each bead
+const VS_SH = `#version 300 es
+in vec2 aP; in vec4 aA; in vec4 aB;
+uniform vec2 uRes; uniform float uSpread;
+out vec2 vL; out float vA; out float vR;
+void main(){
+  float r = aA.w; vec2 c = aA.xy + vec2(0., r*.32);
+  vec2 p = c + aP*r*uSpread;
+  vL = aP*uSpread; vA = aB.x*step(.5, r)*(1. - smoothstep(.3, .9, aB.y)); vR = r;
+  gl_Position = vec4(p.x/uRes.x*2. - 1., 1. - p.y/uRes.y*2., 0., 1.);
+}`;
+const FS_SH = `#version 300 es
+precision highp float;
+in vec2 vL; in float vA; in float vR;
+uniform float uShadow, uCaus; uniform vec3 uLight, uGlass;
+out vec4 o;
+void main(){
+  float d = length(vL);
+  float a = exp(-d*d*1.6)*uShadow*vA;
+  vec2 q = vL - vec2(0., .2);
+  float k = exp(-dot(q, q)*22.)*uCaus*vA;
+  o = vec4(uLight*uGlass*k, a);
+}`;
+// 3. the glass beads: real spheres, refracted twice
+const VS_B = `#version 300 es
+in vec2 aP; in vec4 aA; in vec4 aB;
+uniform vec2 uRes; uniform float uDepthS;
+out vec2 vL; out vec4 vA; out vec4 vB;
+void main(){
+  float r = max(aA.w, .01); vec2 p = aA.xy + aP*(r + 1.5);
+  vL = aP*(r + 1.5)/r; vA = aA; vB = aB;
+  gl_Position = vec4(p.x/uRes.x*2. - 1., 1. - p.y/uRes.y*2., .5 - aA.z/uDepthS, 1.);
+}`;
+const FS_B = `#version 300 es
+precision highp float;
+in vec2 vL; in vec4 vA; in vec4 vB;
+uniform sampler2D uBack; uniform vec2 uRes; uniform float uDepthS, uIor, uDisp, uAbsorb, uEnv, uSpec, uCaus, uWhite, uT;
+uniform vec3 uGlass, uLight;
+out vec4 o;
+vec3 env(vec3 R){
+  // the light: a tall soft window above and a little in front; a dim ceiling; the dark room or the white walls
+  vec3 Ls = normalize(vec3(-.12, -.82, .56));
+  float win = smoothstep(.36, .22, abs(R.x + .08)) * smoothstep(-.5, -.74, R.y) * step(0., R.z + .25);
+  float sun = pow(max(dot(R, Ls), 0.), 900.);
+  float ceil = smoothstep(.1, -.9, R.y)*.06;
+  float side = smoothstep(.93, .99, dot(R, normalize(vec3(.95, -.1, .3))))*.35;
+  vec3 c = uLight*(win*3.4 + sun*22.*uSpec + ceil + side);
+  if (uWhite > .5) c = c*.7 + vec3(.9)*(1. - .82*smoothstep(.35, .95, R.z))*(1. - win*.5);
+  return c*uEnv;
+}
+vec3 back(vec2 c, vec2 hit){ return texture(uBack, (c + hit)/uRes*vec2(1., -1.) + vec2(0., 1.)).rgb; }
+// trace a camera ray through the sphere and onto a plane behind it; returns the offset (px) on that plane, and the path length
+vec2 trace(vec3 N, float r, float eta, float zb, out float path, out float tir){
+  vec3 V = vec3(0., 0., -1.);
+  vec3 P1 = N*r;
+  vec3 d1 = refract(V, N, 1./eta);
+  float t = -2.*dot(P1, d1); vec3 P2 = P1 + d1*t; path = t;
+  vec3 n2 = normalize(P2);
+  vec3 d2 = refract(d1, -n2, eta);
+  tir = 0.;
+  if (dot(d2, d2) < 1e-4){ tir = 1.; d2 = reflect(d1, -n2); }
+  float s = (-zb - P2.z)/min(d2.z, -.05);
+  return P2.xy + d2.xy*s;
+}
+void main(){
+  float r = vA.w, d2 = dot(vL, vL);
+  float aa = 1.5/r;
+  float cov = 1. - smoothstep(1. - aa, 1. + aa*.5, sqrt(d2));
+  if (cov <= 0.) discard;
+  vec2 p = vL/max(1., sqrt(d2));
+  float nz = sqrt(max(1. - dot(p, p), 0.));
+  vec3 N = vec3(p, nz);
+  // how far behind the bead the surface is: on the body it sits on it, in the air it is far away
+  float zb = mix(r*1.05, r*4.5, vB.y*vB.y);
+  float path, tir, pg, tg, pb, tb;
+  vec2 hR = trace(N, r, uIor - uDisp, zb, path, tir);
+  vec2 hG = trace(N, r, uIor, zb, pg, tg);
+  vec2 hB = trace(N, r, uIor + uDisp, zb, pb, tb);
+  vec2 c = vA.xy;
+  vec3 col = vec3(back(c, hR).r, back(c, hG).g, back(c, hB).b);
+  // absorption along the path through the glass (Beer)
+  vec3 tr = pow(uGlass, vec3(uAbsorb*pg/r*.5 + .15));
+  col *= tr*mix(1.32, 1.05, vB.y);
+  // the light focused by the bead gathers low inside it, opposite the lamp
+  vec2 q = p - vec2(.06, .55);
+  float caus = exp(-dot(q*vec2(1.1, 2.1), q*vec2(1.1, 2.1))*4.)*uCaus*1.3;
+  col += uLight*uGlass*caus*(1. - tg*.7);
+  // reflection with Fresnel (Schlick)
+  vec3 R = reflect(vec3(0., 0., -1.), N);
+  float F = .04 + .96*pow(1. - nz, 5.);
+  F = max(F, tg*.85);
+  col = col*(1. - F) + env(R)*F;
+  // the dark band at the rim where the edge turns away
+  col *= mix(1., .55, smoothstep(.78, .99, 1. - nz*nz)*(1. - uWhite));
+  // a faint sparkle as it falls
+  col += uLight*vB.z*.0;
+  o = vec4(col, cov*vB.x);
+  gl_FragDepth = .5 - (vA.z + nz*r)/uDepthS;
+}`;
+// 4. glow
+const FS_BRIGHT = `#version 300 es
+${COMMON}
+uniform sampler2D uSrc; uniform float uThr; out vec4 o;
+void main(){
+  vec2 s = gl_FragCoord.xy/uRes; vec2 px = 1./uRes;
+  vec3 c = vec3(0.);
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) c += texture(uSrc, s + vec2(x, y)*px*.5).rgb;
+  c /= 9.; float l = max(c.r, max(c.g, c.b));
+  o = vec4(c*max(l - uThr, 0.)/max(l, 1e-3), 1.);
+}`;
+const FS_BLUR = `#version 300 es
+precision highp float;
+uniform sampler2D uSrc; uniform vec2 uRes, uDir; out vec4 o;
+void main(){
+  vec2 s = gl_FragCoord.xy/uRes;
+  vec3 c = texture(uSrc, s).rgb*.227;
+  c += (texture(uSrc, s + uDir*1.385/uRes).rgb + texture(uSrc, s - uDir*1.385/uRes).rgb)*.316;
+  c += (texture(uSrc, s + uDir*3.231/uRes).rgb + texture(uSrc, s - uDir*3.231/uRes).rgb)*.07;
+  o = vec4(c, 1.);
+}`;
+// 5. the print: glow, tone, grain, the label, the fades
+const FS_FINAL = `#version 300 es
+${COMMON}
+uniform sampler2D uScene, uB1, uB2, uCap; uniform float uT, uFade, uWhite, uCapA, uBloom, uFx;
+out vec4 o;
+float h(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233)))*43758.5453); }
+vec3 tone(vec3 x){ x *= 1.05; return clamp((x*(2.51*x + .03))/(x*(2.43*x + .59) + .14), 0., 1.); }
+void main(){
+  vec2 s = gl_FragCoord.xy/uRes;
+  vec3 c = texture(uScene, s).rgb;
+  vec3 b = texture(uB1, s).rgb*.9 + texture(uB2, s).rgb*1.1;
+  c += b*uBloom;
+  c = mix(sqrt(clamp(c, 0., 1.)), tone(c), uFx);
+  c = pow(c, vec3(mix(1., 1./1.18, uFx)));
+  // vignette, more in the dark rooms
+  vec2 v = (s - .5)*vec2(uRes.x/uRes.y, 1.);
+  c *= mix(1., 1. - .38*smoothstep(.35, 1.1, length(v))*(1. - uWhite*.6), uFx);
+  // film grain
+  float g = h(gl_FragCoord.xy + fract(uT*7.13)*100.) + h(gl_FragCoord.xy*1.7 + fract(uT*3.7)*50.) - 1.;
+  c += g*mix(.012, .03, uFx)*(1. - c*.5);
+  vec2 cs = vec2(s.x, 1. - s.y);
+  vec4 cap = texture(uCap, cs);
+  c = mix(c, cap.rgb, cap.a*uCapA);
+  o = vec4(c*uFade, 1.);
+}`;
+function sh(type, src){ const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) + '\n' + src.split('\n').slice(0, 4).join('\n')); return s; }
+function prog(vs, fs){ const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'aP'); gl.bindAttribLocation(p, 1, 'aA'); gl.bindAttribLocation(p, 2, 'aB');
+  gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++){ const a = gl.getActiveUniform(p, i); u[a.name] = gl.getUniformLocation(p, a.name); }
+  return { p, u }; }
+let PG = {}, quadVAO, beadVAO, beadBuf, texCam, texMask, texCap, fbA, fbS, fbB1, fbB2, fbB3, fbB4, depthRB;
+const MAXB = 2600, INST = new Float32Array(MAXB*8);
+function mkTex(w, h, fmt, filter){
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  const f = filter || gl.LINEAR;
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, f); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, f);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  if (w){
+    if (fmt === 'hdr') gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+    else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  }
+  return t;
+}
+function mkFB(w, h, depth){
+  const t = mkTex(w, h, hdr ? 'hdr' : 'ldr'); const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  let rb = null;
+  if (depth){ rb = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, rb); gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb); }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return { f, t, w, h, rb };
+}
+function freeFB(o){ if (!o) return; gl.deleteFramebuffer(o.f); gl.deleteTexture(o.t); if (o.rb) gl.deleteRenderbuffer(o.rb); }
+function initGL(){
+  PG.base = prog(VS_QUAD, FS_BASE); PG.sh = prog(VS_SH, FS_SH); PG.bead = prog(VS_B, FS_B);
+  PG.bright = prog(VS_QUAD, FS_BRIGHT); PG.blur = prog(VS_QUAD, FS_BLUR); PG.fin = prog(VS_QUAD, FS_FINAL);
+  quadVAO = gl.createVertexArray(); gl.bindVertexArray(quadVAO);
+  const qb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, qb); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  beadVAO = gl.createVertexArray(); gl.bindVertexArray(beadVAO);
+  const cb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, cb); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  beadBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, beadBuf); gl.bufferData(gl.ARRAY_BUFFER, INST.byteLength, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 0); gl.vertexAttribDivisor(1, 1);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 32, 16); gl.vertexAttribDivisor(2, 1);
+  gl.bindVertexArray(null);
+  texCam = mkTex(0, 0); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(16));
+  texMask = mkTex(0, 0); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(16));
+  texCap = mkTex(0, 0); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(16));
+}
+if (glOK){ try { initGL(); } catch (e) { console.error(e); glOK = false; } }
+
+/* ---------------- layout ---------------- */
+let W = 2, H = 2, S = 2, dpr = 1, cs = 8, gw = 8, gh = 8, gn = 64;
+let gridC, gctx, Lg, Lp, Mg, Mp, Fg, Hg, Dist, Mot, Tmp, fw = 2, fh = 2, FX, FY, FW, FX0, FY0, L1a, L1b;
+let mapKey = '';
+function resize(){
+  dpr = Math.min(devicePixelRatio || 1, 2);
+  W = Math.max(2, Math.round(innerWidth*dpr)); H = Math.max(2, Math.round(innerHeight*dpr)); S = Math.min(W, H);
+  cv.width = W; cv.height = H;
+  const G0 = Math.min(W, H)/dpr > 560 ? 104 : 92;
+  cs = S/G0; gw = Math.max(8, Math.round(W/cs)); gh = Math.max(8, Math.round(H/cs)); gn = gw*gh;
+  gridC = gridC || document.createElement('canvas'); gridC.width = gw; gridC.height = gh; gctx = gridC.getContext('2d', { willReadFrequently: true });
+  const F = () => new Float32Array(gn);
+  Lg = F(); Lp = F(); Mg = F(); Mp = F(); Fg = F(); Hg = F(); Dist = F(); Mot = F(); Tmp = F();
+  fw = Math.ceil(gw/4); fh = Math.ceil(gh/4); FX = new Float32Array(fw*fh); FY = new Float32Array(fw*fh); FW = new Float32Array(fw*fh); FX0 = new Float32Array(fw*fh); FY0 = new Float32Array(fw*fh);
+  L1a = new Float32Array((gw >> 1)*(gh >> 1)); L1b = new Float32Array((gw >> 1)*(gh >> 1));
+  mapKey = ''; hasPrev = false;
+  if (glOK){
+    [fbA, fbS, fbB1, fbB2, fbB3, fbB4].forEach(freeFB);
+    fbA = mkFB(W, H, false); fbS = mkFB(W, H, true);
+    const bw = Math.max(2, W >> 2), bh = Math.max(2, H >> 2), cw = Math.max(2, W >> 3), ch = Math.max(2, H >> 3);
+    fbB1 = mkFB(bw, bh); fbB2 = mkFB(bw, bh); fbB3 = mkFB(cw, ch); fbB4 = mkFB(cw, ch);
+    buildCaption();
+  }
+  // beads keep their place relative to the screen
+  for (const b of beads){ b.x = clamp(b.x, 0, W); b.y = clamp(b.y, 0, H); }
+}
+
+/* ---------------- the gallery label (drawn into the picture, so it is in saved images too) ---------------- */
+const capC = document.createElement('canvas');
+function buildCaption(){
+  if (!glOK) return;
+  capC.width = W; capC.height = H; const x = capC.getContext('2d'); x.clearRect(0, 0, W, H);
+  if (P.cap){
+    const pl = PAL[pal], u = S/390, m = 18*u;
+    const by = H - 104*u*(H > W ? 1 : .72);
+    x.fillStyle = pl.cap; x.globalAlpha = .9;
+    x.font = 'italic ' + Math.round(26*u) + 'px "Instrument Serif", serif'; x.textBaseline = 'alphabetic';
+    x.fillText('Arare', m, by);
+    x.globalAlpha = .62; x.font = '300 ' + Math.round(8.6*u) + 'px "Geist Mono", monospace';
+    const t = ['THE SITTER, ' + pl.id, 'GLASS BEADS, ONE LIGHT, ' + new Date().getFullYear()];
+    x.fillText(t[0].split('').join(String.fromCharCode(8202)), m, by + 15*u);
+    x.fillText(t[1].split('').join(String.fromCharCode(8202)), m, by + 27*u);
+    x.globalAlpha = .45; x.fillRect(m, by + 35*u, 18*u, Math.max(1, .8*u));
+  }
+  gl.bindTexture(gl.TEXTURE_2D, texCap);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, capC);
+}
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { if (glOK && W > 2) buildCaption(); });
+
+/* ---------------- camera ---------------- */
+let facing = 'user', stream = null, camOK = false;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true; mapKey = ''; hasPrev = false;
+}
+const mirrored = () => facing === 'user';
+let crop = { sx: 0, sy: 0, sw: 16, sh: 9, vw: 16, vh: 9 };
+function updateCrop(){
+  const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, sc = Math.max(W/vw, H/vh), sw = W/sc, sh = H/sc;
+  if (crop.vw !== vw || crop.vh !== vh || Math.abs(crop.sw - sw) > .01 || Math.abs(crop.sh - sh) > .01) mapKey = '';
+  crop = { sx: (vw - sw)/2, sy: (vh - sh)/2, sw, sh, vw, vh };
+}
+function drawCam(c, w, h){
+  c.save(); if (mirrored()){ c.translate(w, 0); c.scale(-1, 1); }
+  try { c.drawImage(vid, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, w, h); } catch (e) {}
+  c.restore();
+}
+
+/* ---------------- the sitter: MediaPipe segmentation (dynamic import) ---------------- */
+const VISION = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const SEG_MULTI = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite';
+const SEG_SELFIE = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
+let segmenter = null, segMulti = false, segFailed = false, lastTs = 0, lastVT = -1, external = false;
+const SEG = { w: 0, h: 0, per: null, face: null, hair: null, has: false, at: -1e9, multi: false, rgba: null, dirty: false };
+let colI = null, colF = null, rowI = null, rowF = null;
+async function initSeg(){
+  try {
+    const v = await import(VISION + '/vision_bundle.mjs');
+    const fs = await v.FilesetResolver.forVisionTasks(VISION + '/wasm');
+    const opts = (m, d) => ({ baseOptions: { modelAssetPath: m, delegate: d }, runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false });
+    const tries = [[SEG_MULTI, 'GPU', true], [SEG_MULTI, 'CPU', true], [SEG_SELFIE, 'GPU', false], [SEG_SELFIE, 'CPU', false]];
+    for (const [m, d, mu] of tries){ try { segmenter = await v.ImageSegmenter.createFromOptions(fs, opts(m, d)); segMulti = mu; break; } catch (e) { console.warn(e); } }
+    if (!segmenter) throw new Error('no segmenter');
+    if (!external) say('', 0);
+  } catch (e) {
+    console.warn(e); segFailed = true;
+    if (!external) say('人物の検出を読み込めませんでした（ネット接続を確認）。\n映るものすべてに玉を付けます。', 7000);
+  }
+}
+let segBusy = false;
+function segment(now){
+  if (!segmenter || external || !camOK || vid.readyState < 2 || segBusy) return;
+  const vt = vid.currentTime; if (vt === lastVT) return; lastVT = vt;
+  const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts;
+  segBusy = true;
+  try {
+    segmenter.segmentForVideo(vid, ts, r => {
+      const ms = r && r.confidenceMasks; if (!ms || !ms.length) return;
+      const w = ms[0].width, h = ms[0].height;
+      if (segMulti && ms.length >= 5){
+        // 0 background, 1 hair, 2 body skin, 3 face skin, 4 clothes, 5 others
+        const bg = ms[0].getAsFloat32Array(), hair = ms[1].getAsFloat32Array(), face = ms[3].getAsFloat32Array();
+        ingest({ bg, hair, face }, w, h);
+      } else ingest({ person: ms[ms.length - 1].getAsFloat32Array() }, w, h);
+    });
+  } catch (e) {}
+  segBusy = false;
+}
+// masks in camera space (not mirrored), values 0..1. {person} or {bg, hair, face}; bad input is ignored, never thrown
+function ingest(o, w, h){
+  w = w | 0; h = h | 0;
+  if (!o || !(w > 0) || !(h > 0) || w*h > 4e6) return false;
+  const n = w*h, ok = a => a && a.length >= n;
+  const multi = ok(o.bg) || (ok(o.person) && (ok(o.face) || ok(o.hair)));
+  if (!ok(o.person) && !ok(o.bg)) return false;
+  if (!SEG.per || SEG.per.length !== n){ SEG.per = new Float32Array(n); SEG.face = new Float32Array(n); SEG.hair = new Float32Array(n); SEG.rgba = new Uint8Array(n*4); }
+  const f = v => { v = +v; return v >= 0 ? (v > 1 ? 1 : v) : 0; };
+  let on = 0;
+  for (let i = 0; i < n; i++){
+    const p = ok(o.person) ? f(o.person[i]) : 1 - f(o.bg[i]);
+    const fa = ok(o.face) ? f(o.face[i]) : 0, ha = ok(o.hair) ? f(o.hair[i]) : 0;
+    SEG.per[i] = p; SEG.face[i] = fa; SEG.hair[i] = ha;
+    SEG.rgba[i*4] = p*255; SEG.rgba[i*4 + 1] = fa*255; SEG.rgba[i*4 + 2] = ha*255; SEG.rgba[i*4 + 3] = 255;
+    if (p > .5) on++;
+  }
+  if (SEG.w !== w || SEG.h !== h) mapKey = '';
+  SEG.w = w; SEG.h = h; SEG.has = true; SEG.at = performance.now(); SEG.multi = multi; SEG.dirty = true; SEG.cover = on/n;
+  return true;
+}
+function buildMap(){
+  const key = [gw, gh, SEG.w, SEG.h, crop.vw, crop.vh, crop.sx, crop.sy, mirrored()].join(',');
+  if (key === mapKey && colI) return; mapKey = key;
+  colI = new Int32Array(gw); colF = new Float32Array(gw); rowI = new Int32Array(gh); rowF = new Float32Array(gh);
+  for (let x = 0; x < gw; x++){
+    let u = (crop.sx + (x + .5)/gw*crop.sw)/crop.vw; if (mirrored()) u = 1 - u;
+    const mx = clamp(u*SEG.w - .5, 0, SEG.w - 1.001); colI[x] = mx | 0; colF[x] = mx - (mx | 0);
+  }
+  for (let y = 0; y < gh; y++){
+    const v = (crop.sy + (y + .5)/gh*crop.sh)/crop.vh;
+    const my = clamp(v*SEG.h - .5, 0, SEG.h - 1.001); rowI[y] = my | 0; rowF[y] = my - (my | 0);
+  }
+}
+
+/* ---------------- looking: the grid, the mask on it, the distance to its edge, and the flow of the picture ---------------- */
+let hasPrev = false, motion = 0, cover = 0, spot = [.5, .3], spotR = .5, faceStill = 0, headY = .3;
+function sampleTo(dst, src){
+  const mw = SEG.w;
+  for (let y = 0; y < gh; y++){
+    const r0 = rowI[y]*mw, r1 = r0 + (rowI[y] + 1 < SEG.h ? mw : 0), fy = rowF[y], o = y*gw;
+    for (let x = 0; x < gw; x++){
+      const c0 = colI[x], c1 = c0 + 1 < mw ? c0 + 1 : c0, fx = colF[x];
+      const a = src[r0 + c0] + (src[r0 + c1] - src[r0 + c0])*fx, b = src[r1 + c0] + (src[r1 + c1] - src[r1 + c0])*fx;
+      dst[o + x] = a + (b - a)*fy;
+    }
+  }
+}
+function analyse(dt, now){
+  // camera, small
+  gctx.setTransform(1, 0, 0, 1, 0, 0); drawCam(gctx, gw, gh);
+  const px = gctx.getImageData(0, 0, gw, gh).data;
+  const t0 = Lp; Lp = Lg; Lg = t0;
+  for (let i = 0, j = 0; i < gn; i++, j += 4) Lg[i] = (px[j]*.299 + px[j + 1]*.587 + px[j + 2]*.114)/255;
+  // mask
+  const t1 = Mp; Mp = Mg; Mg = t1;
+  const fresh = SEG.has && (external || now - SEG.at < 1500);
+  if (fresh){
+    buildMap(); sampleTo(Tmp, SEG.per);
+    for (let i = 0; i < gn; i++) Mg[i] = Tmp[i];
+    sampleTo(Tmp, SEG.face); for (let i = 0; i < gn; i++) Fg[i] = Fg[i]*.4 + Tmp[i]*.6;
+    sampleTo(Tmp, SEG.hair); for (let i = 0; i < gn; i++) Hg[i] = Hg[i]*.4 + Tmp[i]*.6;
+  } else {
+    // nobody seen for a while: without a model the whole picture carries beads; with one, the sitter has gone
+    const k = segFailed && !SEG.has ? .85 : 0, a = 1 - Math.exp(-dt*3);
+    for (let i = 0; i < gn; i++){ Mg[i] = Mp[i] + (k - Mp[i])*a; Fg[i] *= .9; Hg[i] *= .9; }
+  }
+  // distance to the edge of the sitter, in cells (two-pass chamfer)
+  const BIG = 60;
+  for (let i = 0; i < gn; i++) Dist[i] = Mg[i] > .5 ? BIG : 0;
+  for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++){
+    const i = y*gw + x; let d = Dist[i]; if (!d) continue;
+    if (x > 0) d = Math.min(d, Dist[i - 1] + 1); if (y > 0){ d = Math.min(d, Dist[i - gw] + 1); if (x > 0) d = Math.min(d, Dist[i - gw - 1] + 1.414); if (x < gw - 1) d = Math.min(d, Dist[i - gw + 1] + 1.414); }
+    Dist[i] = d;
+  }
+  for (let y = gh - 1; y >= 0; y--) for (let x = gw - 1; x >= 0; x--){
+    const i = y*gw + x; let d = Dist[i]; if (!d) continue;
+    if (x < gw - 1) d = Math.min(d, Dist[i + 1] + 1); if (y < gh - 1){ d = Math.min(d, Dist[i + gw] + 1); if (x < gw - 1) d = Math.min(d, Dist[i + gw + 1] + 1.414); if (x > 0) d = Math.min(d, Dist[i + gw - 1] + 1.414); }
+    Dist[i] = d;
+  }
+  // flow
+  if (hasPrev) flow(); else { FX.fill(0); FY.fill(0); FW.fill(0); }
+  hasPrev = true;
+  // motion per cell (flow speed + mask change), and where the light should sit (over the head)
+  const ik = 1/Math.max(dt, 1/120);
+  let mot = 0, cov = 0, sx = 0, sy = 0, sw = 0, top = gh, fs = 0, fc = 0;
+  for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++){
+    const i = y*gw + x, fu = flowAt(x + .5, y + .5);
+    const v = (Math.hypot(fu[0], fu[1]) + Math.abs(Mg[i] - Mp[i])*2.2)*ik/gw;    // screen widths per second, roughly
+    Mot[i] = Mot[i]*.55 + v*.45;
+    if (Mg[i] > .5){ cov++; mot += Mot[i]; if (y < top) top = y; sx += x; sw++; }
+    if (Fg[i] > .5){ fc++; fs += Mot[i]; }
+  }
+  cover = cov/gn;
+  motion += ((cov ? mot/cov : 0) - motion)*(1 - Math.exp(-dt*5));
+  const fm = fc > 6 ? fs/fc : 1;
+  faceStill = fm < .06 ? faceStill + dt : Math.max(0, faceStill - dt*3);
+  if (sw > 20){
+    // the head: the top of the figure, and the lamp centred a little below it
+    let hx = 0, hc = 0; const yl = Math.min(gh - 1, top + Math.round(gh*.08));
+    for (let y = top; y <= yl; y++) for (let x = 0; x < gw; x++) if (Mg[y*gw + x] > .5){ hx += x; hc++; }
+    const tx = hc ? (hx/hc + .5)/gw : (sx/sw + .5)/gw, ty = (top + .5)/gh;
+    const a = 1 - Math.exp(-dt*2.2);
+    spot[0] += (tx - spot[0])*a; spot[1] += (clamp(ty + .14*S/H, .1, .7) - spot[1])*a; headY = ty;
+  }
+}
+// pyramidal Lucas–Kanade on a lattice every 4 cells
+function flow(){
+  const w1 = gw >> 1, h1 = gh >> 1;
+  const half = (src, dst) => { for (let y = 0; y < h1; y++) for (let x = 0; x < w1; x++){ const i = (y*2)*gw + x*2; dst[y*w1 + x] = (src[i] + src[i + 1] + src[i + gw] + src[i + gw + 1])*.25; } };
+  half(Lp, L1a); half(Lg, L1b);
+  const samp = (I, w, h, x, y) => { x = clamp(x, 0, w - 1.001); y = clamp(y, 0, h - 1.001); const xi = x | 0, yi = y | 0, fx = x - xi, fy = y - yi, i = yi*w + xi;
+    const a = I[i] + (I[i + 1] - I[i])*fx, b = I[i + w] + (I[i + w + 1] - I[i + w])*fx; return a + (b - a)*fy; };
+  const lk = (I0, I1, w, h, cx, cy, u, v, R) => {
+    let gxx = 0, gxy = 0, gyy = 0, bx = 0, by = 0;
+    for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++){
+      const x = clamp(cx + dx, 1, w - 2), y = clamp(cy + dy, 1, h - 2), i = y*w + x;
+      const ix = (I0[i + 1] - I0[i - 1])*.5, iy = (I0[i + w] - I0[i - w])*.5;
+      const it = samp(I1, w, h, x + u, y + v) - I0[i];
+      gxx += ix*ix; gxy += ix*iy; gyy += iy*iy; bx += ix*it; by += iy*it;
+    }
+    const det = gxx*gyy - gxy*gxy, tr = gxx + gyy, mn = tr*.5 - Math.sqrt(Math.max(0, tr*tr*.25 - det));
+    // flat patches (a plain wall, a plain shirt) only hold sensor noise: no flow there
+    if (mn < .00045*(2*R + 1)*(2*R + 1) || Math.abs(det) < 1e-12) return null;
+    return [u + (-gyy*bx + gxy*by)/det, v + (gxy*bx - gxx*by)/det, mn];
+  };
+  for (let j = 0; j < fh; j++) for (let k = 0; k < fw; k++){
+    const x0 = Math.min(gw - 2, k*4 + 2), y0 = Math.min(gh - 2, j*4 + 2), o = j*fw + k;
+    let u = 0, v = 0, ok = true, wgt = 0;
+    for (let it = 0; it < 2 && ok; it++){ const r = lk(L1a, L1b, w1, h1, x0 >> 1, y0 >> 1, u, v, 2); if (!r){ ok = false; break; } u = clamp(r[0], -6, 6); v = clamp(r[1], -6, 6); }
+    if (ok){ u *= 2; v *= 2; for (let it = 0; it < 2; it++){ const r = lk(Lp, Lg, gw, gh, x0, y0, u, v, 3); if (!r) break; u = clamp(r[0], -14, 14); v = clamp(r[1], -14, 14); wgt = r[2]; } }
+    else { u = 0; v = 0; }
+    // trust only what moved with the sitter: outside the mask, and in flat patches, the flow is let go
+    const m = Math.max(Mg[y0*gw + x0], Mp[y0*gw + x0]);
+    if (Math.abs(u) + Math.abs(v) < .2){ u = 0; v = 0; }
+    FX[o] = u*m; FY[o] = v*m; FW[o] = ok ? Math.min(1, wgt*60)*m : 0;
+  }
+  // fill the untrusted lattice points from their neighbours (one weighted pass), then a light smooth
+  const tx = FTX.length === fw*fh ? FTX : (FTX = new Float32Array(fw*fh)), ty = FTY.length === fw*fh ? FTY : (FTY = new Float32Array(fw*fh));
+  for (let j = 0; j < fh; j++) for (let k = 0; k < fw; k++){
+    let sx = 0, sy = 0, sw = 0;
+    for (let dj = -1; dj <= 1; dj++) for (let dk = -1; dk <= 1; dk++){
+      const jj = j + dj, kk = k + dk; if (jj < 0 || kk < 0 || jj >= fh || kk >= fw) continue;
+      const o = jj*fw + kk, w = FW[o]*(dj || dk ? .6 : 1.5) + 1e-4; sx += FX[o]*w; sy += FY[o]*w; sw += w;
+    }
+    tx[j*fw + k] = sx/sw; ty[j*fw + k] = sy/sw;
+  }
+  // a little memory, so one noisy frame does not throw a bead
+  for (let i = 0; i < tx.length; i++){ FX[i] = FX0[i]*.3 + tx[i]*.7; FY[i] = FY0[i]*.3 + ty[i]*.7; }
+  FX0.set(FX); FY0.set(FY);
+}
+const FU = [0, 0];
+let FTX = new Float32Array(0), FTY = new Float32Array(0);
+function flowAt(gx, gy){   // grid-cell coordinates → flow in cells per frame
+  const fx = clamp((gx - 2)/4, 0, fw - 1.001), fy = clamp((gy - 2)/4, 0, fh - 1.001), xi = fx | 0, yi = fy | 0, ax = fx - xi, ay = fy - yi;
+  const i = yi*fw + xi, i1 = xi + 1 < fw ? i + 1 : i, i2 = yi + 1 < fh ? i + fw : i, i3 = yi + 1 < fh ? i1 + fw : i1;
+  FU[0] = (FX[i]*(1 - ax) + FX[i1]*ax)*(1 - ay) + (FX[i2]*(1 - ax) + FX[i3]*ax)*ay;
+  FU[1] = (FY[i]*(1 - ax) + FY[i1]*ax)*(1 - ay) + (FY[i2]*(1 - ax) + FY[i3]*ax)*ay;
+  return FU;
+}
+const cellOf = (x, y) => { const gx = clamp(x/cs | 0, 0, gw - 1), gy = clamp(y/cs | 0, 0, gh - 1); return gy*gw + gx; };
+function maskAt(x, y){
+  const gx = clamp(x/cs - .5, 0, gw - 1.001), gy = clamp(y/cs - .5, 0, gh - 1.001), xi = gx | 0, yi = gy | 0, ax = gx - xi, ay = gy - yi, i = yi*gw + xi;
+  const a = Mg[i] + (Mg[i + 1] - Mg[i])*ax, b = Mg[i + gw] + (Mg[i + gw + 1] - Mg[i + gw])*ax; return a + (b - a)*ay;
+}
+
+/* ---------------- the beads ---------------- */
+// state: 0 stuck to the sitter, 1 loose (flying, falling, lying at the bottom), 2 hail falling in during the change
+const beads = [];
+const MAXSTUCK = 1300, MAXLOOSE = 160;
+let nStuck = 0, nLoose = 0, suppress = 0;
+function radiusFor(cls){
+  const u = rnd(), k = P.size;
+  if (cls === 2) return S*(.0042 + .0058*Math.pow(u, 1.6))*Math.sqrt(k);          // face: fine beads, like crystals laid on the skin
+  if (cls === 1) return S*(.009 + .024*Math.pow(u, 1.7))*k;                         // hair
+  return S*(.011 + .05*Math.pow(u, 2.3))*k;                                         // clothes and body
+}
+// spatial hash over stuck beads (and separately over loose ones)
+let HC = 1, HW = 1, HH = 1, hHead = null, hNext = null;
+function buildHash(list, cell){
+  HC = cell; HW = Math.ceil(W/HC) + 1; HH = Math.ceil(H/HC) + 1;
+  if (!hHead || hHead.length < HW*HH) hHead = new Int32Array(HW*HH*2);
+  hHead.fill(-1, 0, HW*HH);
+  if (!hNext || hNext.length < list.length) hNext = new Int32Array(Math.max(256, list.length*2));
+  for (let i = 0; i < list.length; i++){
+    const b = list[i]; const c = clamp(b.y/HC | 0, 0, HH - 1)*HW + clamp(b.x/HC | 0, 0, HW - 1);
+    hNext[i] = hHead[c]; hHead[c] = i;
+  }
+}
+const stuck = [], loose = [];
+function fitRadius(x, y, want, skip){
+  // largest radius here that overlaps its neighbours by at most a quarter of theirs
+  let r = want; const R = Math.ceil((want + S*.07)/HC);
+  const cx = x/HC | 0, cy = y/HC | 0;
+  for (let gy = Math.max(0, cy - R); gy <= Math.min(HH - 1, cy + R); gy++) for (let gx = Math.max(0, cx - R); gx <= Math.min(HW - 1, cx + R); gx++){
+    for (let i = hHead[gy*HW + gx]; i >= 0; i = hNext[i]){
+      const b = stuck[i]; if (b === skip) continue;
+      const d = Math.hypot(b.x - x, b.y - y), lim = d - b.rT*.72;
+      if (lim < r){ r = lim; if (r <= 0) return 0; }
+    }
+  }
+  return r;
+}
+function addBead(o){
+  const b = Object.assign({ x: 0, y: 0, z: 0, r: 0, rT: 0, vx: 0, vy: 0, st: 0, a: 1, age: 0, out: 0, rest: 0, life: 0, cls: 0, sd: rnd(), air: 0, hit: 0 }, o);
+  beads.push(b); return b;
+}
+function spawn(dt, now){
+  if (suppress > 0 || mode !== 'on' && mode !== 'opening') return;
+  if (nStuck >= MAXSTUCK) return;
+  const tries = Math.round(clamp(40*P.grow*(mode === 'opening' ? 2.5 : 1)*(.5 + cover*4), 6, 140));
+  const still = .055/P.shed;
+  for (let t = 0; t < tries; t++){
+    const gx = rnd()*gw | 0, gy = rnd()*gh | 0, i = gy*gw + gx;
+    if (Mg[i] < .62 || Mot[i] > still*(1 + rnd())) continue;
+    let cls = 0;
+    if (Fg[i] > .5) cls = 2; else if (Hg[i] > .5) cls = 1;
+    if (cls === 2){ if (!P.face || PAL[pal].noFace || faceStill < .9) continue; }
+    const x = (gx + rnd())*cs, y = (gy + rnd())*cs;
+    const want = radiusFor(cls), edge = Dist[i]*cs;
+    let r = fitRadius(x, y, Math.min(want, edge*1.25 + S*.006), null);
+    if (cls === 2) r = Math.min(r, want);
+    const rmin = cls === 2 ? S*.0036 : S*.0075;
+    if (r < rmin) continue;
+    const b = addBead({ x, y, rT: r, r: 0, st: 0, cls, z: 0 });
+    stuck.push(b); nStuck++;
+    // keep the hash honest for the rest of this frame
+    const c = clamp(y/HC | 0, 0, HH - 1)*HW + clamp(x/HC | 0, 0, HW - 1);
+    if (stuck.length > hNext.length){ const nn = new Int32Array(stuck.length*2); nn.set(hNext); hNext = nn; }
+    hNext[stuck.length - 1] = hHead[c]; hHead[c] = stuck.length - 1;
+    if (nStuck >= MAXSTUCK) break;
+  }
+}
+function release(b, vx, vy){
+  if (b.st !== 0) return;
+  const sp = Math.hypot(vx, vy), mx = S*1.3; if (sp > mx){ vx *= mx/sp; vy *= mx/sp; }
+  b.st = 1; b.vx = vx; b.vy = vy; b.air = 1; b.rest = 0; b.life = 0; b.r = Math.max(b.r, b.rT*.6); b.rT = b.r;
+  b.z = S*(.18 + rnd()*.1);
+}
+function dropAll(soft){
+  let k = 0;
+  for (const b of beads) if (b.st === 0){
+    // from the top down, a ripple of letting go
+    b.delay = clamp(b.y/H, 0, 1)*.55 + rnd()*.18; b.st = 3; k++;
+  }
+  suppress = soft ? 1.2 : 2.4;
+  return k;
+}
+function dropAt(x, y){
+  const R = S*.09; let k = 0;
+  for (const b of beads) if (b.st === 0 && Math.hypot(b.x - x, b.y - y) < R + b.r){ release(b, (b.x - x)*1.2 + (rnd() - .5)*S*.1, -S*(.05 + rnd()*.15)); k++; }
+  suppress = Math.max(suppress, .35);
+  return k;
+}
+let hailLeft = 0, hailAcc = 0;
+function physics(dt, now){
+  const sub = clamp(Math.ceil(dt/.02), 1, 5), h = dt/sub, g = S*1.35, floor = H;
+  // 1. the stuck ones: ride the flow, grow, fall off when shaken or left in the air
+  stuck.length = 0; loose.length = 0;
+  for (const b of beads){ if (b.st === 0) stuck.push(b); else if (b.st === 1 || b.st === 2) loose.push(b); }
+  buildHash(stuck, S*.06);
+  const shed = P.shed, ik = 1/Math.max(dt/P.slow, 1/120);
+  for (let n = 0; n < stuck.length; n++){
+    const b = stuck[n];
+    const gx = b.x/cs, gy = b.y/cs; const f = flowAt(gx, gy);
+    const ux = f[0]*cs, uy = f[1]*cs;
+    b.x += ux; b.y += uy;
+    // speed in screen-short-edges per second; big beads let go first
+    const sp = Math.hypot(ux, uy)*ik/S;
+    const thr = .55*(.75 + b.sd*.7)*(1 + .5*S*.02/Math.max(b.r, S*.004))/shed;
+    const m = maskAt(b.x, b.y);
+    b.out = m < .32 ? b.out + dt : 0;
+    if (sp > thr && b.r > S*.004){ release(b, ux*ik*(.8 + rnd()*.5) + (rnd() - .5)*S*.15, uy*ik*(.8 + rnd()*.5) - S*(.05 + rnd()*.2)); continue; }
+    if (b.out > .14){ release(b, ux*ik*.6 + (rnd() - .5)*S*.04, uy*ik*.6); continue; }
+    // grow toward its size; the face's beads, and beads where the sitter moves, grow slower
+    const gk = (b.cls === 2 ? 2.2 : 2.8)*P.grow*(mode === 'opening' ? 2 : 1);
+    b.r += (b.rT - b.r)*(1 - Math.exp(-dt*gk));
+    b.z = (Dist[cellOf(b.x, b.y)]*cs*.35 + b.r*.25) + b.sd*S*.004;
+    b.age += dt;
+  }
+  // let overlapping stuck beads sort themselves out: push apart, and the smaller of a crowded pair goes
+  for (let n = 0; n < stuck.length; n++){
+    const b = stuck[n]; if (b.st !== 0) continue;
+    const cx = b.x/HC | 0, cy = b.y/HC | 0;
+    for (let gy = Math.max(0, cy - 1); gy <= Math.min(HH - 1, cy + 1); gy++) for (let gx = Math.max(0, cx - 1); gx <= Math.min(HW - 1, cx + 1); gx++){
+      for (let i = hHead[gy*HW + gx]; i >= 0; i = hNext[i]){
+        if (i <= n) continue; const c = stuck[i]; if (c.st !== 0) continue;
+        const dx = c.x - b.x, dy = c.y - b.y, d = Math.hypot(dx, dy) || .01, lim = (b.r + c.r) - Math.min(b.r, c.r)*.55;
+        if (d < lim){
+          if (d < Math.max(b.r, c.r)*.42){ const s = b.r < c.r ? b : c; release(s, (rnd() - .5)*S*.05, -S*.03); continue; }
+          const push = (lim - d)*.22, wb = c.r/(b.r + c.r);
+          b.x -= dx/d*push*wb; b.y -= dy/d*push*wb; c.x += dx/d*push*(1 - wb); c.y += dy/d*push*(1 - wb);
+        }
+      }
+    }
+  }
+  spawn(dt, now);
+  // 2. dropping-all: each bead lets go after its little delay
+  for (const b of beads) if (b.st === 3){ b.delay -= dt; if (b.delay <= 0){ b.st = 0; release(b, (rnd() - .5)*S*.06, S*(rnd()*.05)); } }
+  // 3. hail during the change: falls in from above and sticks where it lands on the sitter
+  if (hailLeft > 0){
+    hailAcc += dt*260; let k = hailAcc | 0; hailAcc -= k; k = Math.min(k, hailLeft); hailLeft -= k;
+    for (let i = 0; i < k; i++){
+      const x = spot[0]*W + (rnd() - .5)*Math.min(W, S*.95)*(rnd() < .8 ? .8 : 1.3), r = radiusFor(rnd() < .2 ? 1 : 0)*(.7 + rnd()*.3);
+      addBead({ x, y: -r - rnd()*S*.3, vx: (rnd() - .5)*S*.05, vy: S*(.9 + rnd()*.7), r, rT: r, st: 2, z: S*.2, air: 1 });
+    }
+  }
+  // 4. the loose ones: gravity, walls, the floor (the bottom of the picture), each other
+  loose.length = 0; for (const b of beads) if (b.st === 1 || b.st === 2) loose.push(b);
+  for (const b of loose) if (b.rest > 0 && b.y < floor - b.r - 1) b.rest = Math.max(0, b.rest - dt*.8);
+  for (let s = 0; s < sub; s++){
+    for (const b of loose){
+      if (b.rest > .5 && Math.abs(b.vx) + Math.abs(b.vy) < S*.02){ b.vx *= .8; b.vy = 0; continue; }
+      b.vy += g*h; b.vx *= 1 - .15*h; b.x += b.vx*h; b.y += b.vy*h;
+      if (b.x < b.r){ b.x = b.r; b.vx = Math.abs(b.vx)*.4; }
+      if (b.x > W - b.r){ b.x = W - b.r; b.vx = -Math.abs(b.vx)*.4; }
+      if (b.y > floor - b.r){
+        const iv = b.vy; b.y = floor - b.r;
+        if (iv > S*.08){ clink(b.r, iv/S, b.x/W, 1); b.vy = -iv*(.32 + b.sd*.12); b.vx *= .82; }
+        else { b.vy = 0; b.vx *= .9; b.rest += h; }
+        if (b.st === 2){ b.st = 1; }
+      }
+      // hail that lands on the sitter sticks there
+      if (b.st === 2 && b.y > 0){
+        const i = cellOf(b.x, b.y);
+        if (Mg[i] > .6 && Dist[i]*cs > b.r*.4 && nStuck < MAXSTUCK && rnd() < .7){
+          const r = fitRadius(b.x, b.y, b.r, null);
+          const fc = Fg[i] > .5 ? 2 : Hg[i] > .5 ? 1 : 0; if (fc){ b.r = Math.min(b.r, radiusFor(fc)); b.cls = fc; }
+          if (r > b.r*.7){ b.st = 0; b.rT = Math.min(r, b.r); b.r = Math.min(b.r, r); b.vx = b.vy = 0; b.air = 0; b.z = 0;
+            stuck.push(b); nStuck++; const c = clamp(b.y/HC | 0, 0, HH - 1)*HW + clamp(b.x/HC | 0, 0, HW - 1);
+            if (stuck.length > hNext.length){ const nn = new Int32Array(stuck.length*2); nn.set(hNext); hNext = nn; }
+            hNext[stuck.length - 1] = hHead[c]; hHead[c] = stuck.length - 1; if (rnd() < .35) clink(b.r, .25, b.x/W, .35); }
+        }
+      }
+    }
+    // beads at rest on each other: a cheap pairwise relaxation in a hash of loose beads
+    if (loose.length > 1){
+      const save = [hHead, hNext, HC, HW, HH]; hHead = null; hNext = null;
+      buildHash(loose, S*.07);
+      for (let n = 0; n < loose.length; n++){
+        const b = loose[n]; if (b.st === 0) continue; const cx = b.x/HC | 0, cy = b.y/HC | 0;
+        for (let gy = Math.max(0, cy - 1); gy <= Math.min(HH - 1, cy + 1); gy++) for (let gx = Math.max(0, cx - 1); gx <= Math.min(HW - 1, cx + 1); gx++){
+          for (let i = hHead[gy*HW + gx]; i >= 0; i = hNext[i]){
+            if (i <= n) continue; const c = loose[i]; if (c.st === 0) continue;
+            const dx = c.x - b.x, dy = c.y - b.y, d = Math.hypot(dx, dy) || .01, lim = b.r + c.r;
+            if (d < lim){
+              const push = (lim - d)*.5, mb = b.r*b.r, mc = c.r*c.r, wb = mc/(mb + mc);
+              b.x -= dx/d*push*wb; b.y -= dy/d*push*wb; c.x += dx/d*push*(1 - wb); c.y += dy/d*push*(1 - wb);
+              const rv = (c.vx - b.vx)*dx/d + (c.vy - b.vy)*dy/d;
+              if (rv < 0){ const j = rv*.6; b.vx += dx/d*j*wb; b.vy += dy/d*j*wb; c.vx -= dx/d*j*(1 - wb); c.vy -= dy/d*j*(1 - wb);
+                if (-rv > S*.35 && (b.air || c.air)) clink(Math.min(b.r, c.r), -rv/S*.5, b.x/W, .5); }
+              if (c.y > b.y && c.rest > 0) b.rest += h*1.3; else if (b.y > c.y && b.rest > 0) c.rest += h*1.3;
+            }
+          }
+        }
+      }
+      hHead = save[0]; hNext = save[1]; HC = save[2]; HW = save[3]; HH = save[4];
+    }
+  }
+  // 5. the sitter kicks the pile when they move through it fast
+  for (const b of loose){
+    if (b.st !== 1 || b.rest < .2) continue;
+    const i = cellOf(b.x, b.y);
+    if (Mg[i] > .5 && Mot[i] > .5){ const f = flowAt(b.x/cs, b.y/cs); b.vx += f[0]*cs*ik*.8; b.vy += Math.min(0, f[1]*cs*ik) - S*.3; b.rest = 0; b.air = 1; }
+  }
+  // 6. ageing: the floor holds only so much; old beads fade out, and everything goes if the picture is the plain camera
+  let nl = 0;
+  for (const b of beads) if (b.st === 1) nl++;
+  nLoose = nl;
+  const over = Math.max(0, nl - MAXLOOSE);
+  let cut = Math.min(over, Math.ceil(dt*(60 + over*.6)));
+  for (const b of beads){
+    if (b.st !== 1) continue;
+    b.life += dt; if (b.y > H*.2) b.air = Math.max(0, b.air - dt*.6);
+    const maxLife = mode === 'plain' || mode === 'closing' ? 2.2 : 6 + b.sd*6;
+    if (cut > 0 && b.rest > .3){ b.life = Math.max(b.life, maxLife); cut--; }
+    if (b.life > maxLife){ b.a -= dt*1.2; }
+    if (b.y > H + S || b.y < -S*2) b.a = 0;
+  }
+  for (let i = beads.length - 1; i >= 0; i--) if (beads[i].a <= 0) beads.splice(i, 1);
+  nStuck = 0; for (const b of beads) if (b.st === 0 || b.st === 3) nStuck++;
+}
+
+/* ---------------- sound: glass on glass ---------------- */
+let AC = null, master = null, recDest = null, clinkBudget = 0, clinkT = 0;
+function initAudio(){
+  if (AC) return; const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
+  AC = new C(); master = AC.createGain(); master.gain.value = .55;
+  const comp = AC.createDynamicsCompressor(); comp.threshold.value = -16; comp.ratio.value = 4; comp.attack.value = .002; comp.release.value = .2;
+  // a short, bright room for the clinks
+  const rev = AC.createConvolver(), len = AC.sampleRate*1.1 | 0, ir = AC.createBuffer(2, len, AC.sampleRate);
+  for (let c = 0; c < 2; c++){ const d = ir.getChannelData(c); for (let i = 0; i < len; i++) d[i] = (Math.random()*2 - 1)*Math.pow(1 - i/len, 3.2)*.5; }
+  rev.buffer = ir; const wet = AC.createGain(); wet.gain.value = .22;
+  master.connect(comp); master.connect(rev); rev.connect(wet); wet.connect(comp);
+  comp.connect(AC.destination);
+  try { recDest = AC.createMediaStreamDestination(); comp.connect(recDest); } catch (e) { recDest = null; }
+}
+function clink(r, speed, pan, gainK){
+  if (!AC || !P.snd || AC.state !== 'running') return;
+  const now = AC.currentTime;
+  if (now - clinkT > .05){ clinkT = now; clinkBudget = 7; }
+  if (clinkBudget <= 0) return; clinkBudget--;
+  const vol = clamp(speed*.55, .04, .5)*(gainK || 1);
+  const rr = clamp(r/S, .003, .07), f0 = clamp(1650*Math.pow(.03/rr, .42), 1100, 5600)*(.97 + Math.random()*.06);
+  const out = AC.createGain(); out.gain.value = vol;
+  const pn = AC.createStereoPanner ? AC.createStereoPanner() : null;
+  if (pn){ pn.pan.value = clamp(pan*2 - 1, -.9, .9); out.connect(pn); pn.connect(master); } else out.connect(master);
+  const parts = [[1, 1, .16], [2.71, .5, .07], [5.2, .28, .035], [8.9, .12, .02]];
+  const dec = .7 + rr*14;
+  for (const [m, a, d] of parts){
+    if (f0*m > AC.sampleRate*.45) continue;
+    const o = AC.createOscillator(), g = AC.createGain(); o.type = 'sine'; o.frequency.value = f0*m;
+    g.gain.setValueAtTime(0, now); g.gain.linearRampToValueAtTime(a, now + .0015); g.gain.exponentialRampToValueAtTime(.0001, now + d*dec + .01);
+    o.connect(g); g.connect(out); o.start(now); o.stop(now + d*dec + .05);
+  }
+  // the tick of the contact
+  const nb = AC.createBuffer(1, 128, AC.sampleRate), nd = nb.getChannelData(0); for (let i = 0; i < 128; i++) nd[i] = (Math.random()*2 - 1)*Math.pow(1 - i/128, 4);
+  const ns = AC.createBufferSource(), hp = AC.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 3500; ns.buffer = nb;
+  const ng = AC.createGain(); ng.gain.value = .5; ns.connect(hp); hp.connect(ng); ng.connect(out); ns.start(now);
+  setTimeout(() => { try { out.disconnect(); } catch (e) {} }, 1500);
+}
+// the whole coat letting go: a dry rush of glass under the clinks
+function rush(){
+  if (!AC || !P.snd || AC.state !== 'running') return;
+  const t = AC.currentTime, len = AC.sampleRate*1.4 | 0, b = AC.createBuffer(1, len, AC.sampleRate), d = b.getChannelData(0);
+  for (let i = 0; i < len; i++){ const e = Math.min(1, i/(AC.sampleRate*.05))*Math.pow(1 - i/len, 2); d[i] = (Math.random()*2 - 1)*e*(Math.random() < .02 ? 3 : .35); }
+  const s = AC.createBufferSource(), bp = AC.createBiquadFilter(), g = AC.createGain(); bp.type = 'bandpass'; bp.frequency.value = 4200; bp.Q.value = .7; g.gain.value = .22;
+  s.buffer = b; s.connect(bp); bp.connect(g); g.connect(master); s.start(t);
+}
+
+/* ---------------- clap to let go (microphone) ---------------- */
+let clapOn = false, micStream = null, an = null, abuf = null, aAvg = .01, clapAt = 0;
+async function toggleClap(force){
+  const b = $('clap');
+  if (clapOn && force !== true){ clapOn = false; if (micStream) micStream.getTracks().forEach(t => t.stop()); micStream = null; an = null; b.textContent = '拍手 切'; b.classList.remove('on'); return; }
+  if (clapOn) return;
+  try {
+    initAudio(); if (AC && AC.state === 'suspended') AC.resume().catch(() => {});
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: false }, video: false });
+    const src = AC.createMediaStreamSource(micStream); an = AC.createAnalyser(); an.fftSize = 1024; src.connect(an); abuf = new Float32Array(an.fftSize);
+    clapOn = true; b.textContent = '拍手 入'; b.classList.add('on');
+  } catch (e) { if (force !== true) say('マイクを使えませんでした：' + (e && (e.message || e.name) || e), 3500); }
+}
+function listenClap(){
+  if (!clapOn || !an) return;
+  an.getFloatTimeDomainData(abuf); let s = 0, pk = 0;
+  for (let i = 0; i < abuf.length; i++){ const v = abuf[i]; s += v*v; const a = v < 0 ? -v : v; if (a > pk) pk = a; }
+  const rms = Math.sqrt(s/abuf.length), now = performance.now();
+  // a clap: sudden, loud, peaky; our own clinks are too quiet, and nothing fires again for a while after
+  if (rms > .08 && pk > .4 && rms > aAvg*6 && now - clapAt > 2600 && mode === 'on' && nStuck > 30){ clapAt = now; letGo(); }
+  aAvg += (rms - aAvg)*.05;
+}
+function letGo(){ if (mode !== 'on') return 0; const k = dropAll(); if (k) rush(); return k; }
+
+/* ---------------- mode: the plain camera ⇄ the glass ---------------- */
+let mode = 'plain', modeT = 0, fx = 0;
+function setMode(on){
+  const now = performance.now();
+  if (on && (mode === 'plain' || mode === 'closing')){ mode = 'opening'; modeT = now; hailLeft = 0; }
+  else if (!on && (mode === 'on' || mode === 'opening')){ mode = 'closing'; modeT = now; hailLeft = 0; dropAll(true); rush(); }
+  $('mode').classList.toggle('on', on); $('drop').disabled = !on;
+  buildCaption();
+}
+
+/* ---------------- drawing ---------------- */
+function uploadCam(){
+  gl.bindTexture(gl.TEXTURE_2D, texCam);
+  try { if (vid.readyState >= 2) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, vid); } catch (e) {}
+  if (SEG.dirty && SEG.rgba){ SEG.dirty = false; gl.bindTexture(gl.TEXTURE_2D, texMask);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, SEG.w, SEG.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, SEG.rgba); }
+}
+function quad(){ gl.bindVertexArray(quadVAO); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); }
+function bindT(u, unit, t){ gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(u, unit); }
+let nInst = 0;
+function fillInst(){
+  const list = beads.filter(b => b.a > 0 && (b.r > .3 || b.st === 2));
+  list.sort((a, b) => a.z - b.z);
+  nInst = Math.min(list.length, MAXB);
+  for (let i = 0; i < nInst; i++){
+    const b = list[list.length - nInst + i], o = i*8;
+    INST[o] = b.x; INST[o + 1] = b.y; INST[o + 2] = b.z; INST[o + 3] = b.r;
+    INST[o + 4] = clamp(b.a, 0, 1); INST[o + 5] = b.st === 0 || b.st === 3 ? 0 : clamp(.45 + b.air*.55, 0, 1); INST[o + 6] = b.sd; INST[o + 7] = 0;
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, beadBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, INST, 0, nInst*8);
+}
+function setCommon(u){
+  gl.uniform2f(u.uRes, W, H);
+  if (u.uCrop) gl.uniform4f(u.uCrop, crop.sx/crop.vw, crop.sy/crop.vh, crop.sw/crop.vw, crop.sh/crop.vh);
+  if (u.uMir) gl.uniform1f(u.uMir, mirrored() ? 1 : 0);
+}
+function render(now){
+  const pl = PAL[pal], T = now/1000;
+  uploadCam();
+  // base
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbA.f); gl.viewport(0, 0, W, H); gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST);
+  let u = PG.base.u; gl.useProgram(PG.base.p); setCommon(u);
+  bindT(u.uCam, 0, texCam); bindT(u.uMask, 1, texMask);
+  gl.uniform1f(u.uFx, fx); gl.uniform1f(u.uT, T); gl.uniform1f(u.uHasMask, SEG.has ? 1 : 0); gl.uniform1f(u.uWhite, pl.white);
+  gl.uniform1f(u.uRoomCam, pl.roomCam); gl.uniform1f(u.uSat, pl.person.sat); gl.uniform1f(u.uGain, pl.person.gain); gl.uniform1f(u.uLift, pl.person.lift);
+  gl.uniform3fv(u.uRoom, pl.room); gl.uniform3fv(u.uLight, pl.light); gl.uniform3fv(u.uPTint, pl.person.tint);
+  gl.uniform2f(u.uSpot, spot[0], spot[1]); gl.uniform1f(u.uSpotR, spotR*(W > H ? .75 : 1));
+  quad();
+  // scene: copy of base, then shadows, then beads
+  fillInst();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbS.f); gl.viewport(0, 0, W, H);
+  gl.clearDepth(1); gl.clear(gl.DEPTH_BUFFER_BIT);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbA.f); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fbS.f);
+  gl.blitFramebuffer(0, 0, W, H, 0, 0, W, H, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbS.f);
+  if (nInst){
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    u = PG.sh.u; gl.useProgram(PG.sh.p); gl.uniform2f(u.uRes, W, H); gl.uniform1f(u.uSpread, 1.55);
+    gl.uniform1f(u.uShadow, pl.shadow); gl.uniform1f(u.uCaus, pl.caus*.9); gl.uniform3fv(u.uLight, pl.light); gl.uniform3fv(u.uGlass, pl.glass);
+    gl.bindVertexArray(beadVAO); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, nInst);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+    u = PG.bead.u; gl.useProgram(PG.bead.p); gl.uniform2f(u.uRes, W, H); gl.uniform1f(u.uDepthS, S*4);
+    bindT(u.uBack, 0, fbA.t);
+    gl.uniform1f(u.uIor, pl.ior); gl.uniform1f(u.uDisp, pl.disp); gl.uniform1f(u.uAbsorb, pl.absorb); gl.uniform1f(u.uEnv, pl.env);
+    gl.uniform1f(u.uSpec, pl.spec); gl.uniform1f(u.uCaus, pl.caus); gl.uniform1f(u.uWhite, pl.white); gl.uniform1f(u.uT, T);
+    gl.uniform3fv(u.uGlass, pl.glass); gl.uniform3fv(u.uLight, pl.light);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, nInst);
+    gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+  }
+  // glow
+  u = PG.bright.u; gl.useProgram(PG.bright.p);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbB1.f); gl.viewport(0, 0, fbB1.w, fbB1.h); gl.uniform2f(u.uRes, fbB1.w, fbB1.h);
+  bindT(u.uSrc, 0, fbS.t); gl.uniform1f(u.uThr, pl.white ? 1.05 : .55); quad();
+  u = PG.blur.u; gl.useProgram(PG.blur.p);
+  const blurPass = (src, dst, dx, dy) => { gl.bindFramebuffer(gl.FRAMEBUFFER, dst.f); gl.viewport(0, 0, dst.w, dst.h); gl.uniform2f(u.uRes, dst.w, dst.h); gl.uniform2f(u.uDir, dx, dy); bindT(u.uSrc, 0, src.t); quad(); };
+  blurPass(fbB1, fbB2, 1, 0); blurPass(fbB2, fbB1, 0, 1);
+  blurPass(fbB1, fbB3, 1, 0); blurPass(fbB3, fbB4, 0, 1); blurPass(fbB4, fbB3, 2, 0); blurPass(fbB3, fbB4, 0, 2);
+  // final
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H);
+  u = PG.fin.u; gl.useProgram(PG.fin.p); setCommon(u);
+  bindT(u.uScene, 0, fbS.t); bindT(u.uB1, 1, fbB1.t); bindT(u.uB2, 2, fbB4.t); bindT(u.uCap, 3, texCap);
+  gl.uniform1f(u.uT, T); gl.uniform1f(u.uWhite, pl.white); gl.uniform1f(u.uFx, fx); gl.uniform1f(u.uBloom, pl.white ? .45 : 1.15);
+  let capA = P.cap ? smooth(.6, 1, fx) : 0; gl.uniform1f(u.uCapA, capA);
+  gl.uniform1f(u.uFade, fade);
+  quad();
+}
+
+/* ---------------- the frame ---------------- */
+let lastT = performance.now(), shotReq = false, fps = 30, fade = 1;
+function frame(now){
+  requestAnimationFrame(frame);
+  let dt = (now - lastT)/1000; lastT = now; if (!(dt > 0)) dt = 1/60; const pdt = Math.min(dt, .12);
+  fps += (1/Math.max(dt, 1e-3) - fps)*.05;
+  if (!glOK || !camOK) return;
+  updateCrop(); segment(now); listenClap();
+  analyse(pdt, now);
+  // mode timeline
+  const t = (now - modeT)/1000;
+  if (mode === 'opening'){
+    // the room lights go down to one lamp; then the hail comes in from above
+    fx = ease(clamp(t/1.1, 0, 1));
+    if (t > .55 && t - pdt <= .55){ hailLeft = Math.round(clamp(cover, .08, .45)*700 + 90); }
+    if (t > 3.2) mode = 'on';
+  } else if (mode === 'closing'){
+    // the coat falls first, in the dark; then the lights come up
+    fx = 1 - ease(clamp((t - .75)/1.1, 0, 1));
+    if (t > 1.9){ mode = 'plain'; fx = 0; }
+  } else fx = mode === 'on' ? 1 : 0;
+  suppress = Math.max(0, suppress - pdt);
+  physics(pdt*P.slow, now);
+  render(now);
+  if (shotReq){ shotReq = false; saveShot(); }
+}
+
+/* ---------------- start plate: a sitter in glass beads, drawn once ---------------- */
+(function plate(){
+  const c = $('plate'); if (!c) return; const x = c.getContext('2d'), w = c.width, h = c.height;
+  x.fillStyle = '#0b0603'; x.fillRect(0, 0, w, h);
+  const pool = x.createRadialGradient(w*.5, h*.36, 10, w*.5, h*.5, h*.62); pool.addColorStop(0, 'rgba(255,200,130,.12)'); pool.addColorStop(1, 'rgba(255,200,130,0)');
+  x.fillStyle = pool; x.fillRect(0, 0, w, h);
+  // a head-and-shoulders silhouette
+  const inside = (px, py) => {
+    const hx = (px - w*.5)/(w*.14), hy = (py - h*.33)/(h*.15); if (hx*hx + hy*hy < 1) return 2;
+    if (py > h*.46 && Math.abs(px - w*.5) < w*.065) return 1;
+    const sy = h*.56, sx = Math.abs(px - w*.5);
+    if (py > sy - (1 - Math.min(1, sx/(w*.42)))*h*.06 && sx < w*.42 + (py - sy)*.18) return 1;
+    return 0;
+  };
+  let sd = 7; const r = () => (sd = (sd*16807) % 2147483647)/2147483647;
+  const list = [];
+  for (let k = 0; k < 9000 && list.length < 420; k++){
+    const px = r()*w, py = r()*h, cl = inside(px, py); if (!cl) continue;
+    let rad = cl === 2 ? 4 + r()*6 : 6 + Math.pow(r(), 2.2)*30;
+    for (const b of list){ const d = Math.hypot(b.x - px, b.y - py) - b.r*.75; if (d < rad) rad = d; }
+    if (rad < (cl === 2 ? 3.5 : 5)) continue;
+    list.push({ x: px, y: py, r: rad });
+  }
+  // the sitter beneath, dim
+  x.fillStyle = 'rgba(120,70,30,.4)';
+  for (let py = 0; py < h; py += 3) for (let px = 0; px < w; px += 3) if (inside(px, py)) x.fillRect(px, py, 3, 3);
+  for (const b of list){
+    // shadow
+    let g = x.createRadialGradient(b.x, b.y + b.r*.35, 0, b.x, b.y + b.r*.35, b.r*1.5); g.addColorStop(0, 'rgba(0,0,0,.55)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+    x.fillStyle = g; x.beginPath(); x.arc(b.x, b.y + b.r*.35, b.r*1.5, 0, 6.283); x.fill();
+  }
+  for (const b of list){
+    const g = x.createRadialGradient(b.x, b.y + b.r*.15, b.r*.1, b.x, b.y, b.r);
+    g.addColorStop(0, 'rgba(255,176,80,.95)'); g.addColorStop(.6, 'rgba(196,96,22,.95)'); g.addColorStop(.9, 'rgba(46,14,2,.97)'); g.addColorStop(1, 'rgba(255,190,110,.7)');
+    x.fillStyle = g; x.beginPath(); x.arc(b.x, b.y, b.r, 0, 6.283); x.fill();
+    // the low caustic
+    const c2 = x.createRadialGradient(b.x, b.y + b.r*.55, 0, b.x, b.y + b.r*.55, b.r*.45); c2.addColorStop(0, 'rgba(255,236,170,.85)'); c2.addColorStop(1, 'rgba(255,236,170,0)');
+    x.fillStyle = c2; x.beginPath(); x.arc(b.x, b.y, b.r*.98, 0, 6.283); x.fill();
+    // the window
+    x.fillStyle = 'rgba(255,246,228,.9)';
+    x.beginPath(); x.ellipse(b.x - b.r*.06, b.y - b.r*.58, b.r*.13, b.r*.2, 0, 0, 6.283); x.fill();
+  }
+})();
+
+/* ---------------- UI ---------------- */
+function setPal(i){
+  pal = i; if (PAL[i].noFace) for (const b of beads) if (b.st === 0 && b.cls === 2) release(b, (rnd() - .5)*S*.05, 0);
+  document.querySelectorAll('#pals .btn').forEach(x => x.classList.toggle('on', +x.dataset.p === i));
+  const pl = PAL[i]; const r = document.documentElement.style;
+  if (pl.white){ r.setProperty('--ink', '#141416'); r.setProperty('--dim', 'rgba(20,20,22,.6)'); r.setProperty('--line', 'rgba(20,20,22,.2)'); r.setProperty('--glass', 'rgba(237,236,232,.62)'); r.setProperty('--bg', '#edece8'); }
+  else { r.setProperty('--ink', pl.css.ink); r.setProperty('--dim', 'rgba(242,239,232,.56)'); r.setProperty('--line', 'rgba(242,239,232,.18)'); r.setProperty('--glass', 'rgba(12,12,14,.55)'); r.setProperty('--bg', pl.css.bg); }
+  if (glOK) buildCaption();
+}
+(function pals(){
+  const box = $('pals');
+  PAL.forEach((p, i) => {
+    const b = document.createElement('button'); b.className = 'btn'; b.dataset.p = i;
+    const sw = document.createElement('span'); sw.className = 'sw'; sw.style.background = p.sw;
+    const lb = document.createElement('span'); lb.textContent = p.id;
+    b.appendChild(sw); b.appendChild(lb); b.onclick = () => setPal(i); box.appendChild(b);
+  });
+  box.firstChild.classList.add('on');
+})();
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  if (!glOK){ $('err').textContent = 'この端末のブラウザでは WebGL2 が使えないため表示できません。'; $('go').disabled = false; return; }
+  try { initAudio(); if (AC && AC.state === 'suspended') AC.resume().catch(() => {}); } catch (e) { console.warn(e); }
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  say('明かりを落とします…', 1600);
+  setTimeout(() => setMode(true), 1100);
+  if (!segmenter && !segFailed && !external) initSeg();
+  // the clap is the one big moment; ask for the microphone, but carry on quietly without it
+  setTimeout(() => toggleClap(true), 2600);
+};
+$('mode').onclick = () => setMode(!(mode === 'on' || mode === 'opening'));
+$('drop').onclick = () => letGo();
+cv.addEventListener('pointerdown', e => {
+  if (!$('panel').classList.contains('hide')){ $('panel').classList.add('hide'); return; }
+  if (mode !== 'on') return;
+  const k = dropAt(e.clientX*dpr, e.clientY*dpr); if (k) clink(S*.02, .5, e.clientX/innerWidth, .6);
+});
+addEventListener('keydown', e => { if (e.code === 'Space'){ e.preventDefault(); letGo(); } });
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  lastVT = -1; SEG.has = false; Mg.fill(0); Mp.fill(0); if (mode === 'on') dropAll(true);
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+$('size').oninput = e => P.size = +e.target.value;
+$('shed').oninput = e => P.shed = +e.target.value;
+$('grow').oninput = e => P.grow = +e.target.value;
+$('face').onclick = e => { P.face = !P.face; e.currentTarget.textContent = P.face ? '顔にも 付ける' : '顔には 付けない';
+  if (!P.face) for (const b of beads) if (b.st === 0 && b.cls === 2) release(b, 0, 0); };
+$('clap').onclick = () => toggleClap();
+$('cap').onclick = e => { P.cap = !P.cap; e.currentTarget.textContent = P.cap ? '作品札 あり' : '作品札 なし'; buildCaption(); };
+$('slow').onclick = e => { P.slow = P.slow < 1 ? 1 : .35; e.currentTarget.textContent = P.slow < 1 ? 'スロー 入' : 'スロー 切'; e.currentTarget.classList.toggle('on', P.slow < 1); };
+$('snd').onclick = e => { P.snd = !P.snd; e.currentTarget.textContent = P.snd ? '音 あり' : '音 なし'; };
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'arare_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording'){ mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder){ say('このブラウザでは録画できません', 3000); return; }
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracks), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err){ say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'arare_' + Date.now() + '.' + ext;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+addEventListener('resize', () => { if (glOK) resize(); });
+
+/* test hook: feed masks as the segmenter would, read the state */
+window.__arare = {
+  mask: (o, w, h) => { external = true; try { return ingest(o, w, h); } catch (e) { return false; } },
+  state: () => {
+    let st = 0, lo = 0, fl = 0, fc = 0, sx = 0, sy = 0, cover2 = 0;
+    for (const b of beads){ if (b.st === 0){ st++; sx += b.x; sy += b.y; if (b.cls === 2) fc++; cover2 += b.r*b.r*Math.PI; } else if (b.st === 1){ lo++; if (b.rest > .2) fl++; } }
+    return { mode, pal: PAL[pal].id, stuck: st, loose: lo, floor: fl, face: fc, cx: st ? sx/st/W : null, cy: st ? sy/st/H : null,
+      coat: +(cover2/(W*H)).toFixed(3), cover: +cover.toFixed(3), motion: +motion.toFixed(3), faceStill: +faceStill.toFixed(2),
+      seg: !!segmenter, segFailed, multi: SEG.multi, gl: glOK, hdr, fps: +fps.toFixed(1), W, H };
+  },
+  setMode, setPal, letGo, dropAt, set: (k, v) => { P[k] = v; if (k === 'cap') buildCaption(); },
+  oldStuck: (age) => beads.filter(b => b.st === 0 && b.age > age).length,
+  beadsNear: (x, y, r) => beads.filter(b => b.st === 0 && Math.hypot(b.x/W - x, b.y/H - y) < r).length,
+};
+if (glOK) resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
