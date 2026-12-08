@@ -1,0 +1,1205 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#030304">
+<title>KEIKOU ─ 蛍光灯で自分を照らす</title>
+<meta name="description" content="明かりの落ちた部屋で、両手に蛍光灯をにぎる。桃と緑の光があなたの顔と体を両側から彫り出し、壁には色の付いた影が落ちる。振れば光が尾を引き、手を離すと灯りはその場に残る。">
+<!--
+  ══════════════════════════════════════════════════════════════════════════
+  KEIKOU 蛍光 ─ 蛍光灯で自分を照らす                          ART DIRECTION SHEET
+  ══════════════════════════════════════════════════════════════════════════
+  REFERENCE  ダン・フレイヴィンの蛍光灯の作品（「untitled (to the "innovator" of Wheeling
+             Peachblow)」1966–68 の桃と緑と昼光色、「the nominal three」1963、Dia:Beacon と
+             ミラノ Chiesa Rossa の部屋）。既製品の蛍光管を壁に一本立てるだけで、
+             部屋じゅうが二色の光と、二色が混ざらない影に塗り分けられる。
+             もうひとつ、ニコラス・ウィンディング・レフン「ネオン・デーモン」（2016）と
+             ファッション撮影の「ハンドヘルドのチューブライト」── 暗いスタジオで
+             モデルが自分で LED 管を持ち、顔の片側だけを色で彫る、あの一枚。
+  ONE FRAME  闇の中、両手ににぎった二本の蛍光管 ── 左は桃、右は緑 ── があなたの顔を
+             両側から彫り出し、頬と鼻筋で二色が出会う。背後の壁には二色の光と、
+             色の付いたあなたの影が二つ落ちている。
+  PALETTE    FLAVIN  闇 #030304 ／ 桃 #ff4a8c ／ 緑 #5cff8a ／ 昼光 #f3f1ff（最初はこれ）
+             NOIR    闇 #020203 ／ 赤 #ff2030 ／ 青 #2e5bff
+             SODIUM  闇 #050302 ／ 琥珀 #ff9a2a ／ 青緑 #22c8ff
+             SILVER  闇 #000000 ／ 冷白 #ffffff（白黒の写真になる）
+  TYPE       Hanken Grotesk 200（題字・作品札、字間を広く）／ Azeret Mono 300（作品札の記載・ボタン）／
+             Zen Kaku Gothic New 300（日本語）。美術館の壁のラベルのように小さく。
+  MOTION     灯りは手にぴたりとついてくる。止まれば静かな肖像、振れば光の帯が尾を引き、
+             強く振ると管が接触不良のように一瞬またたく。それ以外は何も勝手に動かない。
+  LAYERS     1 主役：手ににぎった蛍光管があなたを照らす。顔は正準顔メッシュの法線、体はぼかした
+               人物マスクのふくらみと服のしわの凹凸で受け、肌には管の形の細長いハイライトが入る
+             2 壁と影：部屋の壁にも光がこぼれ、管ごとに体の影が落ちる。二色の光の影は
+               もう一方の色に染まる（フレイヴィンの部屋の、混ざらない影）
+             3 置いていく：手を離すと管はその場の空中に残る。画面をタップすると壁に新しい管が立ち
+               （うしろから縁を照らす逆光になる）、管をタップすると消える。最大 6 本
+             4 振る：速く振ると管の光が長時間露光のように帯を引き、強く振ると管がまたたく
+             5 四つの灯り：FLAVIN（桃と緑）／NOIR（赤と青）／SODIUM（琥珀と青緑）／SILVER（白、白黒写真）
+             6 切り替え：素のカメラ → 部屋の明かりがばちんと落ち、闇の中で管の両端が赤く灯り、
+               二度三度またたいてから点く。戻すと管が消え、天井の灯りがまたたいて戻る
+             7 音：安定器の低いうなり（点いている管の数だけ重なる）、点灯管のチッという音、
+               管を置く・消すときの小さな音（録画に入る）
+             8 仕上げ：ブルームとハレーション、フィルムの粒子、作品札
+  TECH       WebGL2。MediaPipe Tasks Vision（動的 import）の HandLandmarker（4 手）・
+             FaceLandmarker（2 人）・ImageSegmenter（selfie）。手の付け根の線（人差し指と小指の
+             付け根）を管の向きに、掌の大きさを管の長さと手前への距離にする。照明は 1 画素ずつ、
+             管を 5 点の光源に分けて拡散（巻き込みつき）を足し、鏡面は管上の代表点で。壁の影は
+             壁から管へ向かう光線が人の面を通る点の、ぼかしたマスクを引く。
+  ══════════════════════════════════════════════════════════════════════════
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@200;400&family=Azeret+Mono:wght@300;400&family=Zen+Kaku+Gothic+New:wght@300;400&display=swap">
+<style>
+  :root{--bg:#030304;--ink:#f3f1ff;--dim:rgba(243,241,255,.55);--line:rgba(243,241,255,.16);--glass:rgba(8,8,10,.55);--a:#ff4a8c;--b:#5cff8a}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);overflow:hidden;font-family:"Zen Kaku Gothic New","Hiragino Sans",sans-serif;font-weight:300;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #cv{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block;background:#030304}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  #status{position:fixed;left:50%;transform:translateX(-50%);top:calc(env(safe-area-inset-top) + 18px);font-size:12px;color:var(--ink);
+    background:var(--glass);padding:7px 15px;pointer-events:none;white-space:pre-line;line-height:1.8;text-align:center;letter-spacing:.06em;
+    max-width:calc(100vw - 140px);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}
+  #status:empty{display:none}
+  .btn{appearance:none;font-family:"Azeret Mono",ui-monospace,monospace;font-weight:300;font-size:10.5px;letter-spacing:.16em;color:var(--ink);background:var(--glass);
+    border:1px solid var(--line);border-radius:0;height:38px;min-width:38px;padding:0 13px;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);cursor:pointer}
+  .btn .jp{font-family:"Zen Kaku Gothic New",sans-serif;letter-spacing:.2em;font-size:11.5px}
+  .btn:active{opacity:.7}
+  .btn.on{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+  .btn:disabled{opacity:.35}
+  #rec.on{background:#b3261e;border-color:#b3261e;color:#fff}
+  .tb{position:fixed;right:calc(env(safe-area-inset-right) + 16px);z-index:3;display:none}
+  .live .tb{display:block}
+  #gear{top:calc(env(safe-area-inset-top) + 16px);padding:0;font-size:15px;font-family:serif}
+  #flip{top:calc(env(safe-area-inset-top) + 62px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:7px;align-items:center;z-index:3;
+    padding:14px 16px calc(env(safe-area-inset-bottom) + 18px);pointer-events:none}
+  .live #bar{display:flex}
+  #bar .btn{pointer-events:auto}
+  #mode{position:relative;padding-left:30px}
+  #mode::before{content:"";position:absolute;left:12px;top:50%;width:10px;height:2px;margin-top:-1px;background:var(--dim);box-shadow:none}
+  #mode.on::before{background:var(--a);box-shadow:0 0 6px var(--a),0 0 12px var(--a)}
+  #shot{width:44px;height:44px;padding:0;position:relative;border-radius:50%}
+  #shot::after{content:"";position:absolute;inset:10px;border-radius:50%;border:1px solid var(--ink)}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 16px);top:calc(env(safe-area-inset-top) + 108px);z-index:3;width:min(292px,calc(100vw - 32px));
+    padding:16px;border:1px solid var(--line);background:rgba(6,6,8,.84);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);
+    display:flex;flex-direction:column;gap:12px;transition:opacity .25s;max-height:calc(100dvh - 220px);overflow:auto}
+  #panel.hide{opacity:0;pointer-events:none}
+  #pals{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+  #pals .btn{height:60px;padding:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;font-size:8.5px;letter-spacing:.1em}
+  #pals .sw{width:26px;height:16px;display:flex;gap:4px;justify-content:center}
+  #pals .sw i{display:block;width:3px;height:16px;border-radius:2px}
+  .sl{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px;color:var(--dim);letter-spacing:.08em}
+  .sl input{width:140px;accent-color:#d8d6e4}
+  #panel .row{display:flex;gap:6px}
+  #panel .row .btn{flex:1;height:32px;font-size:11px;padding:0;font-family:"Zen Kaku Gothic New",sans-serif;letter-spacing:.1em}
+  #panel .note{font-size:10.5px;line-height:2;color:var(--dim);letter-spacing:.04em}
+  #start{position:fixed;inset:0;z-index:5;display:flex;align-items:center;justify-content:center;padding:24px;background:#030304;overflow:auto}
+  #start .card{display:flex;flex-direction:column;align-items:flex-start;gap:14px;max-width:340px;width:100%}
+  #start .plate{position:relative;width:100%;aspect-ratio:4/5;max-height:46vh;overflow:hidden;background:#030304}
+  #start .plate canvas{position:absolute;inset:0;width:100%;height:100%}
+  #start h1{margin:6px 0 0;font-family:"Hanken Grotesk",sans-serif;font-weight:200;font-size:clamp(44px,13vw,62px);line-height:.9;letter-spacing:.2em;color:var(--ink)}
+  #start .jp{font-size:12px;letter-spacing:.8em;color:var(--dim)}
+  #start p{margin:0;font-size:13px;line-height:2.05;letter-spacing:.04em}
+  #go{appearance:none;font-family:"Azeret Mono",monospace;font-weight:400;font-size:12px;letter-spacing:.46em;padding:12px 28px 12px 34px;border:1px solid var(--ink);border-radius:0;background:var(--ink);color:#030304;cursor:pointer}
+  #go:disabled{opacity:.5}
+  #err{color:#ff8a8a;font-size:12px;line-height:1.8;white-space:pre-line;min-height:1em}
+  #start .ref{font-family:"Azeret Mono",monospace;font-size:10px;color:var(--dim);letter-spacing:.12em;line-height:1.9}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<div id="status"></div>
+
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<div id="bar">
+  <button class="btn" id="mode"><span class="jp">点灯</span></button>
+  <button class="btn" id="tidy"><span class="jp">片付ける</span></button>
+  <button class="btn" id="rec">● REC</button>
+  <button class="btn" id="shot" aria-label="いまの画面を保存"></button>
+</div>
+<div id="panel" class="hide">
+  <div id="pals"></div>
+  <label class="sl">明るさ<input id="bright" type="range" min="0.4" max="2" step="0.05" value="1"></label>
+  <label class="sl">部屋の明かり<input id="amb" type="range" min="0" max="0.16" step="0.005" value="0.02"></label>
+  <label class="sl">管の長さ<input id="len" type="range" min="0.6" max="1.5" step="0.05" value="1"></label>
+  <label class="sl">光の尾<input id="trail" type="range" min="0" max="1" step="0.05" value="0.6"></label>
+  <div class="row"><button class="btn" id="snd">音 あり</button><button class="btn" id="cap">作品札 あり</button></div>
+  <div class="note">手を画面に入れると、いちばん近い蛍光灯がその手に来る。手を離すと灯りはその場に残る。画面をタップすると壁に灯りを立て、灯りをタップすると消せる。</div>
+</div>
+
+<div id="start">
+  <div class="card">
+    <div class="plate"><canvas id="plate" width="560" height="700"></canvas></div>
+    <h1>KEIKOU</h1>
+    <div class="jp">蛍光</div>
+    <p>明かりの落ちた部屋で、<br>蛍光灯をにぎって自分を照らす。</p>
+    <button id="go">START</button>
+    <div id="err"></div>
+    <div class="ref">after Dan Flavin, untitled, 1966–68</div>
+  </div>
+</div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const cv = $('cv'), vid = $('vid'), statusEl = $('status');
+const say = (t, ms) => { statusEl.textContent = t; clearTimeout(say.t); if (ms) say.t = setTimeout(() => { if (statusEl.textContent === t) statusEl.textContent = ''; }, ms); };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const smooth = (a, b, v) => { const t = clamp((v - a)/(b - a), 0, 1); return t*t*(3 - 2*t); };
+const ease = t => t < .5 ? 2*t*t : 1 - Math.pow(-2*t + 2, 2)/2;
+const fin = v => typeof v === 'number' && isFinite(v);
+const hash = n => { const s = Math.sin(n*127.1 + 311.7)*43758.5453; return s - Math.floor(s); };
+
+/* ---------------- four lights ---------------- */
+const PAL = [
+  { id: 'FLAVIN', cols: [[1.0, .22, .52], [.30, 1.0, .46], [.92, .92, 1.0]], css: ['#ff4a8c', '#5cff8a', '#f3f1ff'], ink: '#f3f1ff', bg: '#030304',
+    name: ['PINK', 'GREEN', 'DAYLIGHT'], sat: .55, mono: 0, wall: [.9, .9, .95] },
+  { id: 'NOIR', cols: [[1.0, .09, .13], [.16, .32, 1.0], [.72, .2, 1.0]], css: ['#ff2030', '#2e5bff', '#b84dff'], ink: '#f2eef0', bg: '#020203',
+    name: ['RED', 'BLUE', 'VIOLET'], sat: .45, mono: 0, wall: [.85, .85, .9] },
+  { id: 'SODIUM', cols: [[1.0, .52, .12], [.1, .7, 1.0], [1.0, .82, .55]], css: ['#ff9a2a', '#22c8ff', '#ffd9a0'], ink: '#fff0de', bg: '#050302',
+    name: ['AMBER', 'BLUE', 'WARM WHITE'], sat: .5, mono: 0, wall: [.92, .88, .82] },
+  { id: 'SILVER', cols: [[1, 1, 1], [1, 1, 1], [1, 1, 1]], css: ['#ffffff', '#cfcfd6', '#8c8c94'], ink: '#ffffff', bg: '#000000',
+    name: ['COOL WHITE', 'COOL WHITE', 'COOL WHITE'], sat: 0, mono: 1, wall: [.9, .9, .9], halo: .38, core: .7 },
+];
+let pal = 0;
+const P = { bright: 1, amb: .02, len: 1, trail: .6, snd: true, cap: true };
+
+/* ---------------- WebGL2 ---------------- */
+const gl = cv.getContext('webgl2', { alpha: false, antialias: false, depth: false, premultipliedAlpha: false, preserveDrawingBuffer: false });
+let glOK = !!gl, hdr = false;
+if (gl){ hdr = !!gl.getExtension('EXT_color_buffer_float'); gl.getExtension('OES_texture_float_linear'); }
+
+const VS_QUAD = `#version 300 es
+in vec2 aP; void main(){ gl_Position = vec4(aP, 0., 1.); }`;
+const COMMON = `
+precision highp float;
+uniform vec2 uRes; uniform vec4 uCrop; uniform float uMir; uniform vec2 uSz;
+vec2 scr(){ return vec2(gl_FragCoord.x/uRes.x, 1. - gl_FragCoord.y/uRes.y); }
+vec2 cuv(vec2 s){ s.x = uMir > .5 ? 1. - s.x : s.x; return uCrop.xy + s*uCrop.zw; }
+vec2 fbu(vec2 s){ return vec2(s.x, 1. - s.y); }
+float luma(vec3 c){ return dot(c, vec3(.299, .587, .114)); }
+`;
+// 1. small copies of the sitter's mask and the brightness of the picture, in screen space
+const FS_LOW = `#version 300 es
+${COMMON}
+uniform sampler2D uCam, uMask; uniform float uHasMask; out vec4 o;
+void main(){
+  vec2 s = scr(), cu = cuv(s);
+  vec3 c = texture(uCam, cu).rgb;
+  float m = uHasMask > .5 ? texture(uMask, cu).r : 1.;
+  o = vec4(m, luma(c*c), 0., 1.);
+}`;
+const FS_BLUR = `#version 300 es
+precision highp float;
+uniform sampler2D uSrc; uniform vec2 uRes, uDir; out vec4 o;
+void main(){
+  vec2 s = gl_FragCoord.xy/uRes;
+  vec4 c = texture(uSrc, s)*.227;
+  c += (texture(uSrc, s + uDir*1.385/uRes) + texture(uSrc, s - uDir*1.385/uRes))*.316;
+  c += (texture(uSrc, s + uDir*3.231/uRes) + texture(uSrc, s - uDir*3.231/uRes))*.07;
+  o = c;
+}`;
+// 2. the face: normals of the face mesh, drawn into a screen-space buffer
+const VS_FACE = `#version 300 es
+in vec3 aP; in vec3 aN; in float aE;
+uniform vec2 uSz; out vec3 vN; out float vE;
+void main(){ vN = aN; vE = aE; gl_Position = vec4(aP.x/uSz.x*2. - 1., 1. - aP.y/uSz.y*2., clamp(.5 - aP.z, 0., 1.), 1.); }`;
+const FS_FACE = `#version 300 es
+precision highp float;
+in vec3 vN; in float vE; out vec4 o;
+void main(){ o = vec4(normalize(vN)*.5 + .5, smoothstep(0., .8, vE)); }`;
+// 3. the room, lit only by the tubes
+const FS_LIT = `#version 300 es
+${COMMON}
+uniform sampler2D uCam, uMask, uL1, uL2, uFace;
+uniform float uHasMask, uFx, uAmb, uWallD, uSat, uK, uBump, uSpec;
+uniform vec3 uWall;
+uniform int uN; uniform vec3 uA[6]; uniform vec3 uB[6]; uniform vec3 uC[6];
+out vec4 o;
+float hgt(vec2 s){ vec2 u = fbu(s); return .45*texture(uL1, u).r + .55*texture(uL2, u).r; }
+float lum(vec2 s){ vec3 c = texture(uCam, cuv(s)).rgb; return luma(c*c); }
+void main(){
+  vec2 s = scr(), cu = cuv(s);
+  vec3 c = texture(uCam, cu).rgb, lin = c*c;
+  float m = uHasMask > .5 ? texture(uMask, cu).r : 1.;
+  float mP = smoothstep(.3, .7, m);
+  vec4 L1 = texture(uL1, fbu(s)), L2 = texture(uL2, fbu(s));
+  // shape of the body: the blurred silhouette is a soft relief; the folds of the clothes come from the picture
+  float e = .012;
+  vec2 dx = vec2(e/uSz.x, 0.), dy = vec2(0., e/uSz.y);
+  float hx = (hgt(s + dx) - hgt(s - dx))/(2.*e), hy = (hgt(s + dy) - hgt(s - dy))/(2.*e);
+  vec2 px = 1.5/uRes;
+  float gx = lum(s + vec2(px.x, 0.)) - lum(s - vec2(px.x, 0.)), gy = lum(s + vec2(0., px.y)) - lum(s - vec2(0., px.y));
+  vec3 N = normalize(vec3(-hx*.11, -hy*.11, 1.));
+  vec4 F = texture(uFace, fbu(s));
+  float fa = F.a;
+  if (fa > .001) N = normalize(mix(N, normalize(F.rgb*2. - 1.), fa));
+  N = normalize(N + vec3(-gx, -gy, 0.)*uBump*(1. - .6*fa));
+  float h = .45*L1.r + .55*L2.r;
+  vec3 P = vec3(s*uSz, .1*h + .03*fa);
+  vec3 Pw = vec3(s*uSz, -uWallD);
+  // what the surfaces are made of: the picture with its own lighting taken out
+  float low = max(.55*L1.g + .45*L2.g, .02);
+  // keep dark cloth dark and pale skin pale; only take out some of the room's own light
+  vec3 flatP = lin*pow(.22/low, .5);
+  vec3 alb = mix(lin*1.3, flatP, .5);
+  alb = min(alb, vec3(1.1));
+  alb = mix(vec3(luma(alb)), alb, uSat);
+  vec3 albW = (mix(vec3(luma(lin)), lin, .3)*.75 + .05)*uWall;
+  vec3 dP = vec3(0.), sP = vec3(0.), dW = vec3(0.);
+  vec3 V = vec3(0., 0., 1.), R = reflect(-V, N);
+  float shin = mix(18., 46., fa);
+  for (int i = 0; i < 6; i++){
+    if (i >= uN) break;
+    vec3 A = uA[i], B = uB[i], C = uC[i];
+    if (dot(C, C) < 1e-7) continue;
+    vec3 AB = B - A; float len = length(AB), w = len/5.;
+    vec3 sumP = vec3(0.); float sumW = 0.;
+    for (int k = 0; k < 5; k++){
+      vec3 Q = A + AB*((float(k) + .5)/5.);
+      vec3 Lv = Q - P; float d2 = dot(Lv, Lv) + .0025; vec3 L = Lv*inversesqrt(d2);
+      float nl = dot(N, L);
+      sumP += vec3(max((nl + .35)/1.35, 0.)/d2);
+      // a tube behind the sitter draws a thin bright line along the edge that faces it
+      if (Q.z < P.z - .04){
+        vec2 sd = Q.xy - P.xy; float sl = length(sd) + 1e-4;
+        sumP += vec3(pow(1. - N.z, 2.)*max(dot(normalize(N.xy + 1e-5), sd/sl), 0.)*.9/(d2 + .02));
+      }
+      // the wall: lit if nothing stands between it and this piece of the tube
+      vec3 Lw = Q - Pw; float dw2 = dot(Lw, Lw) + .0025;
+      float vis = 1.;
+      if (Q.z > .02){
+        float t = (0. - Pw.z)/(Q.z - Pw.z);
+        vec2 xy = Pw.xy + (Q.xy - Pw.xy)*t, su = xy/uSz;
+        // off the picture there is nobody to cast a shadow; fade that out instead of cutting it
+        vec2 ou = max(max(-su, su - 1.), 0.);
+        float inside = 1. - smoothstep(0., .04, max(ou.x*uSz.x, ou.y*uSz.y));
+        float oc = texture(uL1, fbu(clamp(su, 0., 1.))).r*inside;
+        vis = 1. - .94*smoothstep(.25, .75, oc);
+      }
+      sumW += max(Lw.z*inversesqrt(dw2), 0.)*vis/dw2;
+    }
+    dP += C*sumP*w; dW += C*sumW*w;
+    // a long highlight on the skin: the point of the tube closest to the reflected ray
+    vec3 L0 = A - P, Ld = AB;
+    float rl = dot(R, Ld), den = dot(Ld, Ld) - rl*rl;
+    float t = den > 1e-6 ? clamp((dot(R, L0)*rl - dot(L0, Ld))/den, 0., 1.) : .5;
+    vec3 Lr = L0 + Ld*t; float dr2 = dot(Lr, Lr) + .002;
+    vec3 Hh = normalize(Lr*inversesqrt(dr2) + V);
+    float nh = max(dot(N, Hh), 0.);
+    sP += C*pow(nh, shin)*(shin + 2.)/8.*min(len, .6)/dr2*.06;
+  }
+  vec3 amb = vec3(uAmb)*(.55 + .45*N.z);
+  vec3 person = alb*(amb + dP*uK) + sP*uSpec*mix(.45, 1., fa)*uK;
+  vec3 wall = albW*(amb*.8 + dW*uK);
+  vec3 lit = mix(wall, person, mP);
+  o = vec4(mix(lin, lit, uFx), 1.);
+}`;
+// 4. a tube: glass, phosphor, the dark cathode bands, the metal caps, and its glow
+const FS_TUBE = `#version 300 es
+${COMMON}
+uniform sampler2D uMask; uniform float uHasMask;
+uniform vec4 uSeg; uniform vec3 uCol; uniform float uBr, uBehind, uGrip, uGripH, uFil, uR, uHalo;
+out vec4 o;
+void main(){
+  vec2 s = scr(); vec2 p = s*uSz;
+  vec2 a = uSeg.xy, b = uSeg.zw, ab = b - a;
+  float L = max(length(ab), 1e-4);
+  float t = clamp(dot(p - a, ab)/(L*L), 0., 1.);
+  float d = length(p - (a + ab*t));
+  float along = t*L, fromEnd = min(along, L - along);
+  float m = uHasMask > .5 ? smoothstep(.3, .7, texture(uMask, cuv(s)).r) : 0.;
+  float r = uR;
+  // the glow ends well inside the quad it is drawn on, so it never shows an edge
+  float halo = (.6*exp(-d*d/(.022*.022)) + .2*exp(-d/.065))*uHalo*(1. - smoothstep(.18, .36, d));
+  float core = 1. - smoothstep(r*.72, r*1.08, d);
+  float q = clamp(d/r, 0., 1.), prof = sqrt(max(1. - q*q, 0.));
+  float cap = 1. - smoothstep(.011, .015, fromEnd);
+  float cath = smoothstep(.013, .018, fromEnd)*(1. - smoothstep(.022, .04, fromEnd));
+  vec3 glass = mix(uCol, vec3(1.), .72 - .4*q)*(.55 + .45*prof)*5.*uBr*(1. - .65*cath);
+  glass += vec3(1., .42, .12)*uFil*cath*2.2*(.5 + .5*prof);
+  glass += uCol*uFil*.15*prof;
+  vec3 metal = vec3(.05) + vec3(.55)*pow(prof, 6.)*(.2 + uBr*.8) + uCol*uBr*.25;
+  vec3 body = mix(glass, metal, cap);
+  float hide = max(uBehind*m, uGrip*(1. - smoothstep(uGripH*.55, uGripH, abs(along - L*.5)))*smoothstep(.15, .5, m));
+  vec3 col = body*core*(1. - hide) + uCol*uBr*halo*(1. - uBehind*m*.65);
+  o = vec4(col, 0.);
+}`;
+const VS_TUBE = `#version 300 es
+in vec2 aP; uniform vec4 uBox; uniform vec2 uSz;
+void main(){ vec2 p = mix(uBox.xy, uBox.zw, aP*.5 + .5); gl_Position = vec4(p.x/uSz.x*2. - 1., 1. - p.y/uSz.y*2., 0., 1.); }`;
+// 5. the long exposure of a swung tube: the tube drawn again at every in-between position, as thin lines of light
+const FS_LINE = `#version 300 es
+${COMMON}
+uniform vec4 uSeg; uniform vec3 uCol; out vec4 o;
+void main(){
+  vec2 p = scr()*uSz, a = uSeg.xy, ab = uSeg.zw - uSeg.xy;
+  float t = clamp(dot(p - a, ab)/max(dot(ab, ab), 1e-6), 0., 1.), d = length(p - a - ab*t);
+  float end = smoothstep(0., .04, t)*smoothstep(1., .96, t);
+  o = vec4((mix(uCol, vec3(dot(uCol, vec3(.33))), .35)*exp(-d*d/(.0045*.0045)) + uCol*.14*exp(-d*d/(.022*.022)))*(.4 + .6*end), 0.);
+}`;
+// a hand in front of the face: wipe the face normals under its bones
+const FS_CAP = `#version 300 es
+${COMMON}
+uniform vec4 uSeg; uniform float uR; out vec4 o;
+void main(){
+  vec2 p = scr()*uSz, a = uSeg.xy, ab = uSeg.zw - uSeg.xy;
+  float t = clamp(dot(p - a, ab)/max(dot(ab, ab), 1e-6), 0., 1.);
+  if (length(p - a - ab*t) > uR) discard;
+  o = vec4(.5, .5, 1., 0.);
+}`;
+const FS_FILL = `#version 300 es
+precision highp float;
+uniform vec4 uC; out vec4 o; void main(){ o = uC; }`;
+const FS_ADD = `#version 300 es
+precision highp float;
+uniform sampler2D uSrc; uniform vec2 uRes; uniform float uGain; out vec4 o;
+void main(){ o = vec4(texture(uSrc, gl_FragCoord.xy/uRes).rgb*uGain, 0.); }`;
+// 6. glow
+const FS_BRIGHT = `#version 300 es
+precision highp float;
+uniform sampler2D uSrc; uniform vec2 uRes; uniform float uThr; out vec4 o;
+void main(){
+  vec2 s = gl_FragCoord.xy/uRes; vec2 px = 1./uRes;
+  vec3 c = vec3(0.);
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) c += texture(uSrc, s + vec2(x, y)*px*.5).rgb;
+  c /= 9.; float l = max(c.r, max(c.g, c.b));
+  o = vec4(min(c*max(l - uThr, 0.)/max(l, 1e-3), vec3(40.)), 1.);
+}`;
+// 7. the print
+const FS_FINAL = `#version 300 es
+${COMMON}
+uniform sampler2D uScene, uB1, uB2, uCap; uniform float uT, uFade, uCapA, uFx, uMono;
+out vec4 o;
+float h(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233)))*43758.5453); }
+vec3 tone(vec3 x){ return clamp((x*(2.51*x + .03))/(x*(2.43*x + .59) + .14), 0., 1.); }
+void main(){
+  vec2 s = gl_FragCoord.xy/uRes;
+  vec3 c = texture(uScene, s).rgb;
+  vec3 b1 = texture(uB1, s).rgb, b2 = texture(uB2, s).rgb;
+  // glow, and a warm halation around the brightest parts as on film
+  c += (b1*.55 + b2*.85)*uFx;
+  c += b2*vec3(.42, .12, .06)*uFx;
+  c = mix(sqrt(clamp(c, 0., 1.)), pow(tone(c*1.1), vec3(1./1.9)), uFx);
+  c = mix(c, vec3(dot(c, vec3(.3, .59, .11))), uMono*uFx);
+  if (uMono > .5) c = mix(c, smoothstep(.02, .98, c), uFx);
+  vec2 v = (s - .5)*vec2(uRes.x/uRes.y, 1.);
+  c *= mix(1., 1. - .45*smoothstep(.35, 1.15, length(v)), uFx);
+  float g = h(gl_FragCoord.xy + fract(uT*7.13)*100.) + h(gl_FragCoord.xy*1.7 + fract(uT*3.7)*50.) - 1.;
+  c += g*mix(.012, .028, uFx)*(1. - c*.6);
+  vec4 cap = texture(uCap, vec2(s.x, 1. - s.y));
+  c = mix(c, cap.rgb, cap.a*uCapA);
+  o = vec4(c*uFade, 1.);
+}`;
+function sh(type, src){ const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) + '\n' + src.split('\n').slice(0, 4).join('\n')); return s; }
+function prog(vs, fs){ const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'aP'); gl.bindAttribLocation(p, 1, 'aN'); gl.bindAttribLocation(p, 2, 'aE');
+  gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++){ const a = gl.getActiveUniform(p, i); u[a.name.replace(/\[0\]$/, '')] = gl.getUniformLocation(p, a.name); }
+  return { p, u }; }
+let PG = {}, quadVAO, faceVAO, faceBuf, faceIdxBuf, texCam, texMask, texCap;
+let fbS, fbL1, fbL1b, fbL2, fbL2b, fbF, fbT, fbB1, fbB2, fbB3, fbB4;
+function mkTex(filter){
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  const f = filter || gl.LINEAR;
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, f); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, f);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+function mkFB(w, h, opt){
+  opt = opt || {};
+  const t = mkTex();
+  if (opt.ldr || !hdr) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+  const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  let rb = null;
+  if (opt.depth){ rb = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, rb); gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb); }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return { f, t, w, h, rb };
+}
+function freeFB(o){ if (!o) return; gl.deleteFramebuffer(o.f); gl.deleteTexture(o.t); if (o.rb) gl.deleteRenderbuffer(o.rb); }
+
+/* ---------------- the face mesh (MediaPipe canonical face model, Apache-2.0) ---------------- */
+const TRI = new Uint16Array([173,155,133,246,33,7,382,398,362,263,466,249,308,415,324,78,95,191,356,389,264,127,34,162,368,264,389,139,162,34,267,0,302,37,72,0,11,302,0,11,0,72,349,451,350,120,121,231,452,350,451,232,231,121,267,302,269,37,39,72,303,269,302,73,72,39,357,343,350,128,121,114,277,350,343,47,114,121,350,452,357,121,128,232,453,357,452,233,232,128,299,333,297,69,67,104,332,297,333,103,104,67,175,152,396,175,171,152,377,396,152,148,152,171,381,384,382,154,155,157,398,382,384,173,157,155,280,347,330,50,101,118,348,330,347,119,118,101,269,303,270,39,40,73,304,270,303,74,73,40,9,336,151,9,151,107,337,151,336,108,107,151,344,278,360,115,131,48,279,360,278,49,48,131,262,431,418,32,194,211,424,418,431,204,211,194,304,408,270,74,40,184,409,270,408,185,184,40,272,310,407,42,183,80,415,407,310,191,80,183,322,270,410,92,186,40,409,410,270,185,40,186,347,449,348,118,119,229,450,348,449,230,229,119,434,432,430,214,210,212,422,430,432,202,212,210,313,314,18,83,18,84,17,18,314,17,84,18,307,375,306,77,76,146,291,306,375,61,146,76,259,387,260,29,30,160,388,260,387,161,160,30,286,414,384,56,157,190,398,384,414,173,190,157,418,424,406,194,182,204,335,406,424,106,204,182,367,416,364,138,135,192,434,364,416,214,192,135,391,423,327,165,98,203,358,327,423,129,203,98,298,301,284,68,54,71,251,284,301,21,71,54,4,275,5,4,5,45,281,5,275,51,45,5,254,373,253,24,23,144,374,253,373,145,144,23,320,321,307,90,77,91,375,307,321,146,91,77,280,425,411,50,187,205,427,411,425,207,205,187,421,313,200,201,200,83,18,200,313,18,83,200,335,321,406,106,182,91,405,406,321,181,91,182,405,321,404,181,180,91,320,404,321,90,91,180,17,314,16,17,16,84,315,16,314,85,84,16,425,266,426,205,206,36,423,426,266,203,36,206,369,396,400,140,176,171,377,400,396,148,171,176,391,269,322,165,92,39,270,322,269,40,39,92,417,465,413,193,189,245,464,413,465,244,245,189,257,258,386,27,159,28,385,386,258,158,28,159,260,388,467,30,247,161,466,467,388,246,161,247,248,456,419,3,196,236,399,419,456,174,236,196,333,298,332,104,103,68,284,332,298,54,68,103,285,8,417,55,193,8,168,417,8,168,8,193,340,261,346,111,117,31,448,346,261,228,31,117,285,417,441,55,221,193,413,441,417,189,193,221,327,460,326,98,97,240,328,326,460,99,240,97,277,355,329,47,100,126,371,329,355,142,126,100,309,392,438,79,218,166,439,438,392,219,166,218,381,382,256,154,26,155,341,256,382,112,155,26,360,279,420,131,198,49,429,420,279,209,49,198,365,364,379,136,150,135,394,379,364,169,135,150,355,277,437,126,217,47,343,437,277,114,47,217,443,444,282,223,52,224,283,282,444,53,224,52,281,275,363,51,134,45,440,363,275,220,45,134,431,262,395,211,170,32,369,395,262,140,32,170,337,299,338,108,109,69,297,338,299,67,69,109,335,273,321,106,91,43,375,321,273,146,43,91,348,450,349,119,120,230,451,349,450,231,230,120,467,359,342,247,113,130,446,342,359,226,130,113,282,283,334,52,105,53,293,334,283,63,53,105,250,458,462,20,242,238,461,462,458,241,238,242,276,353,300,46,70,124,383,300,353,156,124,70,325,292,324,96,95,62,308,324,292,78,62,95,283,276,293,53,63,46,300,293,276,70,46,63,447,264,345,227,116,34,372,345,264,143,34,116,352,345,346,123,117,116,340,346,345,111,116,117,1,19,274,1,44,19,354,274,19,125,19,44,248,281,456,3,236,51,363,456,281,134,51,236,425,426,427,205,207,206,436,427,426,216,206,207,380,381,252,153,22,154,256,252,381,26,154,22,391,393,269,165,39,167,267,269,393,37,167,39,199,428,200,199,200,208,421,200,428,201,208,200,330,329,266,101,36,100,371,266,329,142,100,36,422,432,273,202,43,212,287,273,432,57,212,43,290,250,328,60,99,20,462,328,250,242,20,99,258,286,385,28,158,56,384,385,286,157,56,158,342,446,353,113,124,226,265,353,446,35,226,124,257,386,259,27,29,159,387,259,386,160,159,29,430,422,431,210,211,202,424,431,422,204,202,211,445,342,276,225,46,113,353,276,342,124,113,46,424,422,335,204,106,202,273,335,422,43,202,106,306,292,307,76,77,62,325,307,292,96,62,77,366,447,352,137,123,227,345,352,447,116,227,123,302,268,303,72,73,38,271,303,268,41,38,73,371,358,266,142,36,129,423,266,358,203,129,36,327,294,460,98,240,64,455,460,294,235,64,240,294,331,278,64,48,102,279,278,331,49,102,48,303,271,304,73,74,41,272,304,271,42,41,74,427,436,434,207,214,216,432,434,436,212,216,214,304,272,408,74,184,42,407,408,272,183,42,184,394,430,395,169,170,210,431,395,430,211,210,170,395,369,378,170,149,140,400,378,369,176,140,149,296,334,299,66,69,105,333,299,334,104,105,69,417,168,351,193,122,168,6,351,168,6,168,122,280,411,352,50,123,187,376,352,411,147,187,123,319,320,325,89,96,90,307,325,320,77,90,96,285,295,336,55,107,65,296,336,295,66,65,107,404,320,403,180,179,90,319,403,320,89,90,179,330,348,329,101,100,119,349,329,348,120,119,100,334,293,333,105,104,63,298,333,293,68,63,104,323,454,366,93,137,234,447,366,454,227,234,137,16,315,15,16,15,85,316,15,315,86,85,15,429,279,358,209,129,49,331,358,279,102,49,129,15,316,14,15,14,86,317,14,316,87,86,14,8,285,9,8,9,55,336,9,285,107,55,9,329,349,277,100,47,120,350,277,349,121,120,47,252,253,380,22,153,23,374,380,253,145,23,153,402,403,318,178,88,179,319,318,403,89,179,88,351,6,419,122,196,6,197,419,6,197,6,196,324,318,325,95,96,88,319,325,318,89,88,96,397,367,365,172,136,138,364,365,367,135,138,136,288,435,397,58,172,215,367,397,435,138,215,172,438,439,344,218,115,219,278,344,439,48,219,115,271,311,272,41,42,81,310,272,311,80,81,42,5,281,195,5,195,51,248,195,281,3,51,195,273,287,375,43,146,57,291,375,287,61,57,146,396,428,175,171,175,208,199,175,428,199,208,175,268,312,271,38,41,82,311,271,312,81,82,41,444,445,283,224,53,225,276,283,445,46,225,53,254,339,373,24,144,110,390,373,339,163,110,144,295,282,296,65,66,52,334,296,282,105,52,66,346,448,347,117,118,228,449,347,448,229,228,118,454,356,447,234,227,127,264,447,356,34,127,227,336,296,337,107,108,66,299,337,296,69,66,108,151,337,10,151,10,108,338,10,337,109,108,10,278,439,294,48,64,219,455,294,439,235,219,64,407,415,292,183,62,191,308,292,415,78,191,62,358,371,429,129,209,142,355,429,371,126,142,209,345,372,340,116,111,143,265,340,372,35,143,111,388,390,466,161,246,163,249,466,390,7,163,246,352,346,280,123,50,117,347,280,346,118,117,50,295,442,282,65,52,222,443,282,442,223,222,52,19,94,354,19,125,94,370,354,94,141,94,125,295,285,442,65,222,55,441,442,285,221,55,222,419,197,248,196,3,197,195,248,197,195,197,3,359,263,255,130,25,33,249,255,263,7,33,25,275,274,440,45,220,44,457,440,274,237,44,220,300,383,301,70,71,156,368,301,383,139,156,71,417,351,465,193,245,122,412,465,351,188,122,245,466,263,467,246,247,33,359,467,263,130,33,247,389,251,368,162,139,21,301,368,251,71,21,139,374,386,380,145,153,159,385,380,386,158,159,153,379,394,378,150,149,169,395,378,394,170,169,149,351,419,412,122,188,196,399,412,419,174,196,188,426,322,436,206,216,92,410,436,322,186,92,216,387,373,388,160,161,144,390,388,373,163,144,161,393,326,164,167,164,97,2,164,326,2,97,164,354,370,461,125,241,141,462,461,370,242,141,241,0,267,164,0,164,37,393,164,267,167,37,164,11,12,302,11,72,12,268,302,12,38,12,72,386,374,387,159,160,145,373,387,374,144,145,160,12,13,268,12,38,13,312,268,13,82,13,38,293,300,298,63,68,70,301,298,300,71,70,68,340,265,261,111,31,35,446,261,265,226,35,31,380,385,381,153,154,158,384,381,385,157,158,154,280,330,425,50,205,101,266,425,330,36,101,205,423,391,426,203,206,165,322,426,391,92,165,206,429,355,420,209,198,126,437,420,355,217,126,198,391,327,393,165,167,98,326,393,327,97,98,167,457,438,440,237,220,218,344,440,438,115,218,220,382,362,341,155,112,133,463,341,362,243,133,112,457,461,459,237,239,241,458,459,461,238,241,239,434,430,364,214,135,210,394,364,430,169,210,135,414,463,398,190,173,243,362,398,463,133,243,173,262,428,369,32,140,208,396,369,428,171,208,140,457,274,461,237,241,44,354,461,274,125,44,241,316,403,317,86,87,179,402,317,403,178,179,87,315,404,316,85,86,180,403,316,404,179,180,86,314,405,315,84,85,181,404,315,405,180,181,85,313,406,314,83,84,182,405,314,406,181,182,84,418,406,421,194,201,182,313,421,406,83,182,201,366,401,323,137,93,177,361,323,401,132,177,93,408,407,306,184,76,183,292,306,407,62,183,76,408,306,409,184,185,76,291,409,306,61,76,185,410,409,287,186,57,185,291,287,409,61,185,57,436,410,432,216,212,186,287,432,410,57,186,212,434,416,427,214,207,192,411,427,416,187,192,207,264,368,372,34,143,139,383,372,368,156,139,143,457,459,438,237,218,239,309,438,459,79,239,218,352,376,366,123,137,147,401,366,376,177,147,137,4,1,275,4,45,1,274,275,1,44,1,45,428,262,421,208,201,32,418,421,262,194,32,201,327,358,294,98,64,129,331,294,358,102,129,64,367,435,416,138,192,215,433,416,435,213,215,192,455,439,289,235,59,219,392,289,439,166,219,59,328,462,326,99,97,242,370,326,462,141,242,97,326,370,2,97,2,141,94,2,370,94,141,2,460,455,305,240,75,235,289,305,455,59,235,75,448,339,449,228,229,110,254,449,339,24,110,229,261,446,255,31,25,226,359,255,446,130,226,25,449,254,450,229,230,24,253,450,254,23,24,230,450,253,451,230,231,23,252,451,253,22,23,231,451,252,452,231,232,22,256,452,252,26,22,232,256,341,452,26,232,112,453,452,341,233,112,232,413,464,414,189,190,244,463,414,464,243,244,190,441,413,286,221,56,189,414,286,413,190,189,56,441,286,442,221,222,56,258,442,286,28,56,222,442,258,443,222,223,28,257,443,258,27,28,223,444,443,259,224,29,223,257,259,443,27,223,29,259,260,444,29,224,30,445,444,260,225,30,224,260,467,445,30,225,247,342,445,467,113,247,225,250,309,458,20,238,79,459,458,309,239,79,238,290,305,392,60,166,75,289,392,305,59,75,166,460,305,328,240,99,75,290,328,305,60,75,99,376,433,401,147,177,213,435,401,433,215,213,177,250,290,309,20,79,60,392,309,290,166,60,79,411,416,376,187,147,192,433,376,416,213,192,147,341,463,453,112,233,243,464,453,463,244,243,233,453,464,357,233,128,244,465,357,464,245,244,128,412,343,465,188,245,114,357,465,343,128,114,245,437,343,399,217,174,114,412,399,343,188,114,174,363,440,360,134,131,220,344,360,440,115,220,131,456,420,399,236,174,198,437,399,420,217,198,174,456,363,420,236,198,134,360,420,363,131,134,198,361,401,288,132,58,177,435,288,401,215,177,58,353,265,383,124,156,35,372,383,265,143,35,156,255,249,339,25,110,7,390,339,249,163,7,110,261,255,448,31,228,25,339,448,255,110,25,228,14,317,13,14,13,87,312,13,317,82,87,13,317,402,312,87,82,178,311,312,402,81,178,82,402,318,311,178,81,88,310,311,318,80,88,81,318,324,310,88,80,95,415,310,324,191,95,80]);
+const NL = 468;
+const OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
+// the eyes and the mouth are holes in the mesh; close them with fans so the light falls on them too
+const HOLES = (() => {
+  const rings = [[33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246], [263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466],
+    [78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308, 415, 310, 311, 312, 13, 82, 81, 80, 191]], out = [];
+  for (const r of rings) for (let i = 1; i < r.length - 1; i++) out.push(r[0], r[i], r[i + 1]);
+  return out;
+})();
+const FIDX = new Uint16Array([...TRI, ...HOLES]);
+const FIDX2 = new Uint16Array(FIDX.length*2); FIDX2.set(FIDX); for (let i = 0; i < FIDX.length; i++) FIDX2[FIDX.length + i] = FIDX[i] + NL;
+const FVERT = new Float32Array(NL*2*7);   // per vertex: x y z (S units), nx ny nz, edge
+const FN = new Float32Array(NL*3), FV = new Float32Array(NL*3);
+const EDGE = new Float32Array(NL).fill(1); for (const i of OVAL) EDGE[i] = 0;
+
+function initGL(){
+  PG.low = prog(VS_QUAD, FS_LOW); PG.blur = prog(VS_QUAD, FS_BLUR); PG.face = prog(VS_FACE, FS_FACE); PG.lit = prog(VS_QUAD, FS_LIT);
+  PG.tube = prog(VS_TUBE, FS_TUBE); PG.line = prog(VS_TUBE, FS_LINE); PG.cap = prog(VS_TUBE, FS_CAP); PG.fill = prog(VS_QUAD, FS_FILL); PG.add = prog(VS_QUAD, FS_ADD);
+  PG.bright = prog(VS_QUAD, FS_BRIGHT); PG.fin = prog(VS_QUAD, FS_FINAL);
+  quadVAO = gl.createVertexArray(); gl.bindVertexArray(quadVAO);
+  const qb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, qb); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  faceVAO = gl.createVertexArray(); gl.bindVertexArray(faceVAO);
+  faceBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, faceBuf); gl.bufferData(gl.ARRAY_BUFFER, FVERT.byteLength, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 28, 12);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 28, 24);
+  faceIdxBuf = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, faceIdxBuf); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, FIDX2, gl.STATIC_DRAW);
+  gl.bindVertexArray(null);
+  texCam = mkTex(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(16));
+  texMask = mkTex(); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 2, 2, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(4));
+  texCap = mkTex(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(16));
+}
+if (glOK){ try { initGL(); } catch (e) { console.error(e); glOK = false; } }
+
+/* ---------------- layout: everything in "S units" (the short edge is 1) ---------------- */
+let W = 2, H = 2, S = 2, dpr = 1, SW = 1, SH = 1;
+function resize(){
+  dpr = Math.min(devicePixelRatio || 1, 2);
+  let w = innerWidth*dpr, h = innerHeight*dpr; const cap = 1.7e6;
+  if (w*h > cap){ const k = Math.sqrt(cap/(w*h)); w *= k; h *= k; dpr *= k; }
+  W = Math.max(2, Math.round(w)); H = Math.max(2, Math.round(h)); S = Math.min(W, H); SW = W/S; SH = H/S;
+  cv.width = W; cv.height = H;
+  if (glOK){
+    [fbS, fbL1, fbL1b, fbL2, fbL2b, fbF, fbT, fbB1, fbB2, fbB3, fbB4].forEach(freeFB);
+    fbS = mkFB(W, H);
+    const lw = Math.max(2, W >> 2), lh = Math.max(2, H >> 2), l2w = Math.max(2, W >> 3), l2h = Math.max(2, H >> 3);
+    fbL1 = mkFB(lw, lh); fbL1b = mkFB(lw, lh); fbL2 = mkFB(l2w, l2h); fbL2b = mkFB(l2w, l2h);
+    fbF = mkFB(Math.max(2, W >> 1), Math.max(2, H >> 1), { ldr: true, depth: true });
+    fbT = mkFB(Math.max(2, W >> 1), Math.max(2, H >> 1));
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbT.f); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    const bw = Math.max(2, W >> 2), bh = Math.max(2, H >> 2), cw = Math.max(2, W >> 3), ch = Math.max(2, H >> 3);
+    fbB1 = mkFB(bw, bh); fbB2 = mkFB(bw, bh); fbB3 = mkFB(cw, ch); fbB4 = mkFB(cw, ch);
+    buildCaption();
+  }
+  layoutHomes();
+}
+
+/* ---------------- the wall label (drawn into the picture, so it is in saved images too) ---------------- */
+const capC = document.createElement('canvas');
+let capKey = '';
+function buildCaption(force){
+  if (!glOK) return;
+  const pl = PAL[pal], lit = tubes.filter(t => t.state !== 'dead').length;
+  const key = [W, H, pal, lit, P.cap].join(',');
+  if (key === capKey && !force) return; capKey = key;
+  capC.width = W; capC.height = H; const x = capC.getContext('2d'); x.clearRect(0, 0, W, H);
+  if (P.cap){
+    const u = S/390, m = 18*u;
+    const by = H - 108*u*(H > W ? 1 : .74);
+    x.fillStyle = pl.ink; x.globalAlpha = .88; x.textBaseline = 'alphabetic';
+    x.font = '200 ' + Math.round(19*u) + 'px "Hanken Grotesk", sans-serif';
+    x.fillText('KEIKOU'.split('').join(String.fromCharCode(8202, 8202)), m, by);
+    x.globalAlpha = .6; x.font = '300 ' + Math.round(8.2*u) + 'px "Azeret Mono", monospace';
+    const used = [...new Set(tubes.filter(t => t.state !== 'dead').map(t => pl.name[t.col % 3]))];
+    const names = used.length ? used.join(' AND ') : 'NO';
+    const t = ['untitled (to the sitter)', (names + ' fluorescent light').toUpperCase(), lit + (lit === 1 ? ' TUBE, ' : ' TUBES, ') + new Date().getFullYear()];
+    x.fillText(t[0], m, by + 16*u); x.fillText(t[1], m, by + 28*u); x.fillText(t[2], m, by + 40*u);
+    x.globalAlpha = .5; x.fillRect(m, by + 48*u, 16*u, Math.max(1, .8*u));
+  }
+  gl.bindTexture(gl.TEXTURE_2D, texCap);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, capC);
+}
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { if (glOK && W > 2) buildCaption(true); });
+
+/* ---------------- camera ---------------- */
+let facing = 'user', stream = null, camOK = false;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+const mirrored = () => facing === 'user';
+let crop = { sx: 0, sy: 0, sw: 16, sh: 9, vw: 16, vh: 9 };
+function updateCrop(){
+  const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, sc = Math.max(W/vw, H/vh), sw = W/sc, sh = H/sc;
+  crop = { sx: (vw - sw)/2, sy: (vh - sh)/2, sw, sh, vw, vh };
+}
+// camera-normalized (0..1, not mirrored) -> screen, in S units
+function toS(x, y, out){
+  let sx = (x*crop.vw - crop.sx)/crop.sw, sy = (y*crop.vh - crop.sy)/crop.sh;
+  if (mirrored()) sx = 1 - sx;
+  out[0] = sx*SW; out[1] = sy*SH; return out;
+}
+const zScale = () => crop.vw/crop.sw*SW;   // MediaPipe z is in units of the image width
+
+/* ---------------- seeing: MediaPipe, loaded with a dynamic import ---------------- */
+const VISION = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const M_HAND = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const M_FACE = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+const M_SEG = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
+let handLM = null, faceLM = null, segmenter = null, visionFailed = false, external = false, visionTried = false;
+const TS = { h: 0, f: 0, s: 0 }; let lastVT = -1, frameN = 0;
+async function initVision(){
+  if (visionTried) return; visionTried = true;
+  try {
+    const v = await import(VISION + '/vision_bundle.mjs');
+    const fs = await v.FilesetResolver.forVisionTasks(VISION + '/wasm');
+    const mk = async (C, o) => { try { return await C.createFromOptions(fs, Object.assign({}, o, { baseOptions: { modelAssetPath: o.m, delegate: 'GPU' } })); }
+      catch (e) { return await C.createFromOptions(fs, Object.assign({}, o, { baseOptions: { modelAssetPath: o.m, delegate: 'CPU' } })); } };
+    try { handLM = await mk(v.HandLandmarker, { m: M_HAND, runningMode: 'VIDEO', numHands: 4, minHandDetectionConfidence: .5, minHandPresenceConfidence: .5, minTrackingConfidence: .5 }); } catch (e) { console.warn(e); }
+    try { segmenter = await mk(v.ImageSegmenter, { m: M_SEG, runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false }); } catch (e) { console.warn(e); }
+    try { faceLM = await mk(v.FaceLandmarker, { m: M_FACE, runningMode: 'VIDEO', numFaces: 2 }); } catch (e) { console.warn(e); }
+    if (!handLM && !segmenter && !faceLM) throw new Error('no models');
+    if (!handLM && !external) say('手の検出を読み込めませんでした。\n画面をタップして灯りを置けます。', 6000);
+  } catch (e) {
+    console.warn(e); visionFailed = true;
+    if (!external) say('手と人の検出を読み込めませんでした（ネット接続を確認）。\n画面をタップすると灯りを置けます。', 7000);
+  }
+}
+function look(now){
+  if (external || !camOK || vid.readyState < 2) return;
+  const vt = vid.currentTime; if (vt === lastVT) return; lastVT = vt; frameN++;
+  const ts = k => (TS[k] = Math.max(TS[k] + 1, Math.round(now)));
+  if (handLM){ try { const r = handLM.detectForVideo(vid, ts('h')); onHands(r && r.landmarks, performance.now()); } catch (e) {} }
+  if (segmenter){ try { segmenter.segmentForVideo(vid, ts('s'), r => { const ms = r && r.confidenceMasks; if (ms && ms.length){ const m = ms[ms.length - 1]; ingest(m.getAsFloat32Array(), m.width, m.height); } }); } catch (e) {} }
+  if (faceLM && (frameN & 1)){ try { const r = faceLM.detectForVideo(vid, ts('f')); onFaces(r && r.faceLandmarks, performance.now()); } catch (e) {} }
+}
+
+/* ---------------- the sitter's mask ---------------- */
+const SEG = { w: 0, h: 0, a: null, has: false, at: -1e9, dirty: false };
+function ingest(arr, w, h){
+  w = w | 0; h = h | 0;
+  if (!arr || !(w > 0) || !(h > 0) || w*h > 4e6 || !(arr.length >= w*h)) return false;
+  const n = w*h;
+  if (!SEG.a || SEG.a.length !== n) SEG.a = new Uint8Array(n);
+  for (let i = 0; i < n; i++){ const v = +arr[i]; SEG.a[i] = v > 0 ? (v < 1 ? v*255 : 255) : 0; }
+  SEG.w = w; SEG.h = h; SEG.has = true; SEG.at = performance.now(); SEG.dirty = true;
+  return true;
+}
+
+/* ---------------- faces: landmarks -> mesh with normals ---------------- */
+let nFaces = 0, faceAt = -1e9;
+const tmp2 = [0, 0];
+function okPt(p){ return p && fin(p.x) && fin(p.y) && Math.abs(p.x) < 10 && Math.abs(p.y) < 10; }
+function onFaces(list, t){
+  if (!Array.isArray(list)) return;
+  let k = 0; const zs = zScale();
+  for (const f of list){
+    if (k >= 2) break;
+    if (!Array.isArray(f) || f.length < NL) continue;
+    let bad = false;
+    for (let i = 0; i < NL; i++) if (!okPt(f[i])){ bad = true; break; }
+    if (bad) continue;
+    for (let i = 0; i < NL; i++){
+      toS(f[i].x, f[i].y, tmp2); const z = fin(f[i].z) ? f[i].z : 0;
+      FV[i*3] = tmp2[0]; FV[i*3 + 1] = tmp2[1]; FV[i*3 + 2] = -z*zs;
+    }
+    // normals: area-weighted sum over the triangles, then turned to face the camera
+    FN.fill(0);
+    for (let j = 0; j < TRI.length; j += 3){
+      const a = TRI[j]*3, b = TRI[j + 1]*3, c = TRI[j + 2]*3;
+      const ux = FV[b] - FV[a], uy = FV[b + 1] - FV[a + 1], uz = FV[b + 2] - FV[a + 2];
+      const vx = FV[c] - FV[a], vy = FV[c + 1] - FV[a + 1], vz = FV[c + 2] - FV[a + 2];
+      const nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx;
+      for (const q of [a, b, c]){ FN[q] += nx; FN[q + 1] += ny; FN[q + 2] += nz; }
+    }
+    let sz = 0; for (let i = 0; i < NL; i++) sz += FN[i*3 + 2];
+    const sg = sz < 0 ? -1 : 1, o = k*NL*7;
+    for (let i = 0; i < NL; i++){
+      let nx = FN[i*3]*sg, ny = FN[i*3 + 1]*sg, nz = FN[i*3 + 2]*sg; const l = Math.hypot(nx, ny, nz) || 1;
+      const q = o + i*7;
+      FVERT[q] = FV[i*3]; FVERT[q + 1] = FV[i*3 + 1]; FVERT[q + 2] = FV[i*3 + 2];
+      FVERT[q + 3] = nx/l; FVERT[q + 4] = ny/l; FVERT[q + 5] = nz/l; FVERT[q + 6] = EDGE[i];
+    }
+    k++;
+  }
+  nFaces = k; if (k) faceAt = t;
+}
+
+/* ---------------- hands: tracks that hold the tubes ---------------- */
+let tracks = [], trackId = 1;
+const HAND_LOST = .45;
+const BONES = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12], [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [0, 17], [17, 18], [18, 19], [19, 20], [0, 9], [0, 13], [5, 17], [1, 5]];   // seconds without a sighting before a hand lets go
+function onHands(list, t){
+  if (!Array.isArray(list)) list = [];
+  const seen = [];
+  for (const h of list){
+    if (!Array.isArray(h) || h.length < 21) continue;
+    let bad = false; for (let i = 0; i < 21; i++) if (!okPt(h[i])){ bad = true; break; }
+    if (bad) continue;
+    const p = i => { toS(h[i].x, h[i].y, tmp2); return [tmp2[0], tmp2[1]]; };
+    const w0 = p(0), m5 = p(5), m9 = p(9), m13 = p(13), m17 = p(17);
+    const kx = (m5[0] + m9[0] + m13[0] + m17[0])/4, ky = (m5[1] + m9[1] + m13[1] + m17[1])/4;
+    const gx = kx*.72 + w0[0]*.28, gy = ky*.72 + w0[1]*.28;
+    const palm = Math.hypot(m9[0] - w0[0], m9[1] - w0[1]);
+    let dx = m5[0] - m17[0], dy = m5[1] - m17[1]; const dl = Math.hypot(dx, dy);
+    if (!(palm > .01) || !(dl > .005) || !fin(gx) || !fin(gy)) continue;
+    const pts = new Float32Array(42); for (let i = 0; i < 21; i++){ const q = p(i); pts[i*2] = q[0]; pts[i*2 + 1] = q[1]; }
+    seen.push({ gx, gy, palm, ang: Math.atan2(dy, dx), pts });
+  }
+  // match to the tracks we have, nearest first
+  const used = new Set();
+  for (const s of seen){
+    // a hand can travel about 3 short-edges a second, so the reach grows with the time since it was last seen
+    let best = null, bd = 1e9;
+    for (const tr of tracks){ if (used.has(tr)) continue; const d = Math.hypot(tr.gx - s.gx, tr.gy - s.gy), reach = Math.min(.8, .16 + 3*(t - tr.t)/1000);
+      if (d < reach && d < bd){ bd = d; best = tr; } }
+    if (best){
+      used.add(best);
+      const dt = Math.max(1e-3, (t - best.t)/1000);
+      best.vx = (s.gx - best.gx)/dt; best.vy = (s.gy - best.gy)/dt;
+      Object.assign(best, s, { t, n: best.n + 1 });
+    } else {
+      const tr = Object.assign({ id: trackId++, t, t0: t, n: 1, vx: 0, vy: 0, tube: null }, s); tracks.push(tr); used.add(tr);
+    }
+  }
+}
+function pruneTracks(now){
+  for (const tr of tracks) if ((now - tr.t)/1000 > HAND_LOST){ if (tr.tube) letGo(tr.tube); tr.tube = null; tr.dead = true; }
+  tracks = tracks.filter(tr => !tr.dead);
+}
+
+/* ---------------- the tubes ---------------- */
+let tubes = [], tubeId = 1, homes = [];
+const MAXT = 6, WALLD = .62;
+function layoutHomes(){
+  const cx = SW/2, cy = SH/2, port = SH > SW;
+  const dxh = port ? .4 : Math.min(.56, SW*.3), L = port ? .66 : .78;
+  homes = [{ x: cx - dxh, y: cy + (port ? .04 : .02), ang: Math.PI/2, len: L, z: .16 }, { x: cx + dxh, y: cy + (port ? .04 : .02), ang: Math.PI/2, len: L, z: .16 }];
+  for (const t of tubes) if (t.home != null && t.holder == null){ const hm = homes[t.home]; if (hm && t.atHome){ t.x = hm.x; t.y = hm.y; t.ang = hm.ang; t.len = hm.len; t.z = hm.z; } }
+}
+function newTube(o){
+  const t = Object.assign({ id: tubeId++, x: SW/2, y: SH/2, ang: Math.PI/2, len: .6, z: .16, col: 0, home: null, atHome: false, holder: null,
+    state: 'off', st: 0, seed: Math.random()*100, br: 0, fil: 0, stut: 0, stutT: 0, catchT: 1, from: null, wall: false,
+    vx: 0, vy: 0, va: 0, pv: 0, hist: null, lenK: 1 }, o);
+  tubes.push(t); return t;
+}
+function strike(t, delay){ t.state = 'strike'; t.st = -(delay || 0); t.br = 0; }
+function letGo(t){
+  if (!t) return; t.holder = null; t.atHome = false; t.goalZ = t.wall ? -WALLD*.7 : .1;
+  if (t._tr) t._tr.tube = null; t._tr = null;
+}
+function setupTubes(){
+  tubes = []; layoutHomes();
+  homes.forEach((hm, i) => newTube({ x: hm.x, y: hm.y, ang: hm.ang, len: hm.len, z: hm.z, col: i, home: i, atHome: true }));
+}
+function tidy(){
+  // everything placed goes out; the two stands come back to the sides
+  for (const t of tubes){ if (t.home == null){ t.state = 'dying'; t.st = 0; } else { if (t._tr){ t._tr.tube = null; t._tr = null; } t.holder = null; t.from = pose(t); t.catchT = 0; t.atHome = true; t.goHome = true; if (t.state === 'dead' || t.state === 'dying') strike(t, .2); } }
+  click(.5);
+}
+const pose = t => ({ x: t.x, y: t.y, ang: t.ang, len: t.len, z: t.z, lenK: t.lenK || 1 });
+const angWrap = a => { while (a > Math.PI/2) a -= Math.PI; while (a < -Math.PI/2) a += Math.PI; return a; };
+function tubeEnds(t){ const k = t.lenK || 1, c = Math.cos(t.ang)*t.len*.5*k, s = Math.sin(t.ang)*t.len*.5*k; return [t.x - c, t.y - s, t.x + c, t.y + s]; }
+function segDist(px, py, t){
+  const [ax, ay, bx, by] = tubeEnds(t), abx = bx - ax, aby = by - ay, l2 = abx*abx + aby*aby || 1e-6;
+  const k = clamp(((px - ax)*abx + (py - ay)*aby)/l2, 0, 1); return Math.hypot(px - ax - abx*k, py - ay - aby*k);
+}
+let jolts = 0;
+function updateTubes(dt, now, rdt){
+  // dt: smoothing of motion (capped); rdt: real time for the starter, the stutter and the flights
+  // hands pick up the nearest free tube (a hand must be seen a few times first, so a false sighting does nothing)
+  for (const tr of tracks){
+    if (tr.tube || tr.n < 3 || (mode !== 'on')) continue;
+    let best = null, bd = 1e9;
+    for (const t of tubes){ if (t.holder != null || t.state === 'dying' || t.state === 'dead') continue; const d = Math.hypot(t.x - tr.gx, t.y - tr.gy); if (d < bd){ bd = d; best = t; } }
+    if (best){ best.holder = tr.id; best._tr = tr; tr.tube = best; best.from = pose(best); best.catchT = 0; best.atHome = false; best.goHome = false; best.wall = false; best.held0 = now; grabSound(best); }
+  }
+  for (const t of tubes){
+    const px = t.x, py = t.y, pa = t.ang;
+    // where it wants to be
+    let g = null;
+    if (t.holder != null && t._tr){
+      const tr = t._tr, palm = tr.palm;
+      g = { x: tr.gx, y: tr.gy, ang: tr.ang, len: clamp(palm*4.4, .3, .82)*P.len, z: clamp(.2 + (palm - .12)*1.1, .12, .42) };
+    } else if (t.goHome && t.home != null){ const hm = homes[t.home]; g = { x: hm.x, y: hm.y, ang: hm.ang, len: hm.len*P.len, z: hm.z }; }
+    if (g){
+      if (t.catchT < 1){
+        // flying into the hand (or home): ease from where it was
+        t.catchT = Math.min(1, t.catchT + rdt/(t.holder != null ? .32 : .7)); const k = ease(t.catchT), f = t.from;
+        t.x = f.x + (g.x - f.x)*k; t.y = f.y + (g.y - f.y)*k; t.len = f.len + (g.len - f.len)*k; t.z = f.z + (g.z - f.z)*k;
+        t.ang = f.ang + angWrap(g.ang - f.ang)*k;
+        if (t.catchT >= 1 && t.goHome){ t.goHome = false; t.atHome = true; }
+      } else {
+        const k = 1 - Math.exp(-dt*34);
+        t.x += (g.x - t.x)*k; t.y += (g.y - t.y)*k; t.len += (g.len - t.len)*k; t.z += (g.z - t.z)*k;
+        t.ang += angWrap(g.ang - t.ang)*k;
+      }
+    } else if (t.goalZ != null){ t.z += (t.goalZ - t.z)*(1 - Math.exp(-dt*4)); }
+    t.ang = angWrap(t.ang);
+    // speed, and the hard flick that makes the tube stutter
+    const vx = (t.x - px)/dt, vy = (t.y - py)/dt, va = angWrap(t.ang - pa)/dt, v = Math.hypot(vx, vy) + Math.abs(va)*t.len*.5;
+    t.vx = vx; t.vy = vy; t.va = va;
+    // a fast swing that stops dead jars the tube: it stutters like a loose contact (measured on speed, not on frames)
+    const held = t.holder != null && t.catchT >= 1 && (now - t.held0) > 400;
+    t.peak = held ? Math.max((t.peak || 0)*Math.exp(-rdt*3), v) : 0;
+    if (held && t.state === 'on' && now > t.stutT && t.peak > 1.6 && v < t.peak*.3){ t.peak = 0; t.stut = .5; t.stutT = now + 1600; jolts++; stutterSound(t); }
+    t.stut = Math.max(0, t.stut - rdt);
+    // the starter: the ends glow, two or three blinks, then on
+    t.st += rdt;
+    if (t.state === 'strike'){
+      const s = t.st, j = .85 + hash(t.seed)*.4;
+      t.fil = s > 0 ? Math.min(1, s/.25) : 0;
+      let b = 0;
+      if (s > .38*j && s < .43*j) b = 1; else if (s > .64*j && s < .69*j) b = .9; else if (s > .82*j && s < .86*j) b = .3;
+      else if (s > .95*j){ b = 1; t.state = 'on'; t.st = 0; t.fil = 0; }
+      if (b > 0 && t.br === 0) tick(.6);
+      t.br = b;
+    } else if (t.state === 'on'){
+      t.fil = Math.max(0, t.fil - dt*3);
+      t.br = 1 - .05*Math.exp(-t.st*3)*Math.sin(t.st*40);
+      if (t.stut > 0) t.br = hash(Math.floor(t.st*19) + t.seed) > .5 ? 1 : .05;
+    } else if (t.state === 'dying'){
+      t.br = t.st < .18 ? (hash(Math.floor(t.st*40) + t.seed) > .5 ? .8 : .1) : 0; t.fil = 0;
+      if (t.st > .22){ t.state = 'dead'; }
+    } else if (t.state === 'off'){ t.br = 0; t.fil = 0; }
+  }
+  tubes = tubes.filter(t => t.state !== 'dead' || t.home != null);
+  for (const t of tubes) if (t.state === 'dead' && t.home != null){ /* a stand switched off by closing: stays dark */ }
+}
+function addWallTube(x, y){
+  const live = tubes.filter(t => t.state !== 'dead');
+  if (live.length >= MAXT) return null;
+  const cols = live.map(t => t.col); let c = 0; const cnt = [0, 0, 0]; for (const k of cols) cnt[k % 3]++;
+  c = cnt[0] <= cnt[1] ? (cnt[0] <= cnt[2] ? 0 : 2) : (cnt[1] <= cnt[2] ? 1 : 2);
+  const t = newTube({ x, y, ang: Math.PI/2, len: .5*P.len, z: -WALLD*.7, goalZ: -WALLD*.7, col: c, wall: true });
+  strike(t, 0); placeSound(); return t;
+}
+
+/* ---------------- sound: the ballast hum, the starter, the room switch ---------------- */
+let AC = null, master = null, recDest = null, humG = null;
+function initAudio(){
+  if (AC) return;
+  const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
+  AC = new C(); master = AC.createGain(); master.gain.value = .8; master.connect(AC.destination);
+  try { recDest = AC.createMediaStreamDestination(); master.connect(recDest); } catch (e) { recDest = null; }
+  // mains hum: a buzz at twice the line frequency, with its harmonics, very low
+  humG = AC.createGain(); humG.gain.value = 0;
+  const o1 = AC.createOscillator(), o2 = AC.createOscillator(), lp = AC.createBiquadFilter();
+  o1.type = 'sawtooth'; o1.frequency.value = 100; o2.type = 'sine'; o2.frequency.value = 200;
+  lp.type = 'lowpass'; lp.frequency.value = 700; lp.Q.value = .7;
+  const g2 = AC.createGain(); g2.gain.value = .5;
+  o1.connect(lp); o2.connect(g2); g2.connect(lp); lp.connect(humG); humG.connect(master); o1.start(); o2.start();
+}
+function noiseBurst(dur, f, q, gain, when){
+  if (!AC || !P.snd || AC.state !== 'running') return;
+  const t = when || AC.currentTime, len = Math.max(1, AC.sampleRate*dur | 0), b = AC.createBuffer(1, len, AC.sampleRate), d = b.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = (Math.random()*2 - 1)*Math.pow(1 - i/len, 3);
+  const s = AC.createBufferSource(), bp = AC.createBiquadFilter(), g = AC.createGain(); bp.type = 'bandpass'; bp.frequency.value = f; bp.Q.value = q; g.gain.value = gain;
+  s.buffer = b; s.connect(bp); bp.connect(g); g.connect(master); s.start(t);
+}
+function tone(f, dur, gain, type){
+  if (!AC || !P.snd || AC.state !== 'running') return;
+  const t = AC.currentTime, o = AC.createOscillator(), g = AC.createGain(); o.type = type || 'sine'; o.frequency.value = f;
+  g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(gain, t + .004); g.gain.exponentialRampToValueAtTime(1e-4, t + dur);
+  o.connect(g); g.connect(master); o.start(t); o.stop(t + dur + .05);
+}
+const tick = v => { noiseBurst(.012, 5200, 1.5, .25*v); tone(3100 + Math.random()*400, .05, .015*v); };
+const click = v => { noiseBurst(.03, 1800, 1, .35*v); tone(140, .08, .08*v, 'triangle'); };
+function clack(){ noiseBurst(.05, 900, .8, .6); tone(90, .14, .12, 'triangle'); noiseBurst(.02, 3800, 2, .3); }
+function placeSound(){ tone(1180, .35, .03); tone(1771, .22, .018); noiseBurst(.02, 2400, 2, .12); }
+function grabSound(){ noiseBurst(.025, 1400, 1.2, .1); }
+function stutterSound(){ for (let i = 0; i < 4; i++) setTimeout(() => tick(.8), i*90 + Math.random()*40); noiseBurst(.4, 120, 2, .12); }
+function updateHum(dt){
+  if (!AC || !humG) return;
+  let s = 0; for (const t of tubes) s += t.br;
+  const target = P.snd && fx > .5 ? Math.min(.035, .011*Math.sqrt(s)) : 0;
+  humG.gain.setTargetAtTime(target, AC.currentTime, .08);
+}
+
+/* ---------------- mode: the plain camera ⇄ the dark room ---------------- */
+let mode = 'plain', modeT = 0, fx = 0;
+function setMode(on){
+  const now = performance.now();
+  if (on && (mode === 'plain' || mode === 'closing')){
+    mode = 'opening'; modeT = now; clack();
+    for (const tr of tracks) tr.tube = null; for (const t of tubes){ t.holder = null; t._tr = null; }
+    tubes = tubes.filter(t => t.home != null);
+    if (!tubes.length) setupTubes();
+    tubes.forEach((t, i) => { t.state = 'off'; t.br = 0; if (t.holder == null){ t.from = pose(t); t.catchT = 1; t.goHome = false; const hm = homes[t.home]; Object.assign(t, { x: hm.x, y: hm.y, ang: hm.ang, len: hm.len*P.len, z: hm.z, atHome: true }); } });
+  } else if (!on && (mode === 'on' || mode === 'opening')){
+    mode = 'closing'; modeT = now;
+    for (const t of tubes){ t.state = 'dying'; t.st = 0; }
+    tick(1);
+  }
+  $('mode').classList.toggle('on', on); $('mode').querySelector('.jp').textContent = on ? '消灯' : '点灯'; $('tidy').disabled = !on;
+}
+
+/* ---------------- drawing ---------------- */
+function uploadCam(){
+  gl.bindTexture(gl.TEXTURE_2D, texCam);
+  try { if (vid.readyState >= 2) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, vid); } catch (e) {}
+  if (SEG.dirty && SEG.a){ SEG.dirty = false; gl.bindTexture(gl.TEXTURE_2D, texMask);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, SEG.w, SEG.h, 0, gl.RED, gl.UNSIGNED_BYTE, SEG.a); }
+}
+function quad(){ gl.bindVertexArray(quadVAO); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); }
+function bindT(u, unit, t){ gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(u, unit); }
+function setCommon(u, w, h){
+  gl.uniform2f(u.uRes, w || W, h || H);
+  if (u.uCrop) gl.uniform4f(u.uCrop, crop.sx/crop.vw, crop.sy/crop.vh, crop.sw/crop.vw, crop.sh/crop.vh);
+  if (u.uMir) gl.uniform1f(u.uMir, mirrored() ? 1 : 0);
+  if (u.uSz) gl.uniform2f(u.uSz, SW, SH);
+}
+const UA = new Float32Array(18), UB = new Float32Array(18), UC = new Float32Array(18);
+const hasMask = () => SEG.has && (external || performance.now() - SEG.at < 2500);
+function render(now, dt){
+  const pl = PAL[pal], T = now/1000, mk = hasMask() ? 1 : 0;
+  uploadCam();
+  gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST);
+  // small copies: mask and brightness, blurred twice at two sizes
+  let u = PG.low.u; gl.useProgram(PG.low.p);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbL1.f); gl.viewport(0, 0, fbL1.w, fbL1.h); setCommon(u, fbL1.w, fbL1.h);
+  bindT(u.uCam, 0, texCam); bindT(u.uMask, 1, texMask); gl.uniform1f(u.uHasMask, mk); quad();
+  u = PG.blur.u; gl.useProgram(PG.blur.p);
+  const blurPass = (src, dst, dx, dy) => { gl.bindFramebuffer(gl.FRAMEBUFFER, dst.f); gl.viewport(0, 0, dst.w, dst.h); gl.uniform2f(u.uRes, dst.w, dst.h); gl.uniform2f(u.uDir, dx, dy); bindT(u.uSrc, 0, src.t); quad(); };
+  const r1 = S/4/260;   // blur radius follows the short edge
+  blurPass(fbL1, fbL1b, r1*1.6, 0); blurPass(fbL1b, fbL1, 0, r1*1.6);
+  blurPass(fbL1, fbL2, r1, 0); blurPass(fbL2, fbL2b, 0, r1*1.2);
+  blurPass(fbL2b, fbL2, r1*2.6, 0); blurPass(fbL2, fbL2b, 0, r1*2.6); blurPass(fbL2b, fbL2, r1*1.4, 0); blurPass(fbL2, fbL2b, 0, r1*1.4);
+  // the faces
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbF.f); gl.viewport(0, 0, fbF.w, fbF.h); gl.clearColor(0, 0, 0, 0); gl.clearDepth(1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  const faceFresh = nFaces > 0 && (external || now - faceAt < 600);
+  if (faceFresh){
+    gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+    u = PG.face.u; gl.useProgram(PG.face.p); gl.uniform2f(u.uSz, SW, SH);
+    gl.bindVertexArray(faceVAO); gl.bindBuffer(gl.ARRAY_BUFFER, faceBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, FVERT, 0, nFaces*NL*7);
+    gl.drawElements(gl.TRIANGLES, FIDX.length*nFaces, gl.UNSIGNED_SHORT, 0);
+    gl.bindVertexArray(null); gl.disable(gl.DEPTH_TEST);
+    u = PG.cap.u; gl.useProgram(PG.cap.p); setCommon(u, fbF.w, fbF.h);
+    for (const tr of tracks){
+      if (!tr.pts || (now - tr.t) > 300) continue;
+      const q = tr.pts, r = clamp(tr.palm*.24, .012, .08); gl.uniform1f(u.uR, r);
+      for (const [i, j] of BONES){
+        const ax = q[i*2], ay = q[i*2 + 1], bx = q[j*2], by = q[j*2 + 1];
+        gl.uniform4f(u.uSeg, ax, ay, bx, by);
+        gl.uniform4f(u.uBox, Math.min(ax, bx) - r, Math.min(ay, by) - r, Math.max(ax, bx) + r, Math.max(ay, by) + r); quad();
+      }
+    }
+  }
+  // the light of every tube
+  let n = 0;
+  for (const t of tubes){
+    if (n >= 6) break; if (!(t.br > .001)) continue;
+    const [ax, ay, bx, by] = tubeEnds(t), c = pl.cols[t.col % 3], b = t.br*P.bright;
+    UA.set([ax, ay, t.z], n*3); UB.set([bx, by, t.z], n*3); UC.set([c[0]*b, c[1]*b, c[2]*b], n*3); n++;
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbS.f); gl.viewport(0, 0, W, H);
+  u = PG.lit.u; gl.useProgram(PG.lit.p); setCommon(u);
+  bindT(u.uCam, 0, texCam); bindT(u.uMask, 1, texMask); bindT(u.uL1, 2, fbL1.t); bindT(u.uL2, 3, fbL2b.t); bindT(u.uFace, 4, fbF.t);
+  gl.uniform1f(u.uHasMask, mk); gl.uniform1f(u.uFx, fx); gl.uniform1f(u.uAmb, P.amb + (1 - fx)*.0); gl.uniform1f(u.uWallD, WALLD);
+  gl.uniform1f(u.uSat, pl.sat); gl.uniform1f(u.uK, .1); gl.uniform1f(u.uBump, 1.4); gl.uniform1f(u.uSpec, 1); gl.uniform3fv(u.uWall, pl.wall);
+  gl.uniform1i(u.uN, n); gl.uniform3fv(u.uA, UA); gl.uniform3fv(u.uB, UB); gl.uniform3fv(u.uC, UC);
+  quad();
+  // long exposure of swung tubes: fade what was there, add the area each tube swept since the last frame
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbT.f); gl.viewport(0, 0, fbT.w, fbT.h);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ZERO, gl.ONE_MINUS_SRC_ALPHA);
+  u = PG.fill.u; gl.useProgram(PG.fill.p); gl.uniform4f(u.uC, 0, 0, 0, 1 - Math.exp(-dt*(P.trail > 0 ? 1.5/P.trail : 60))); quad();
+  gl.blendFunc(gl.ONE, gl.ONE);
+  u = PG.line.u; gl.useProgram(PG.line.p); setCommon(u, fbT.w, fbT.h);
+  for (const t of tubes){
+    const now2 = pose(t);
+    if (t.hist && t.br > .05 && P.trail > 0 && fx > .5){
+      const h = t.hist, e0 = tubeEnds(h), e1 = tubeEnds(now2);
+      const mv = Math.max(Math.hypot(e1[0] - e0[0], e1[1] - e0[1]), Math.hypot(e1[2] - e0[2], e1[3] - e0[3]));
+      if (mv > .01 && mv < 1.2){
+        const K = Math.min(26, Math.ceil(mv/.011)), c = pl.cols[t.col % 3], g = t.br*P.bright*.7, da = angWrap(now2.ang - h.ang);
+        gl.uniform3f(u.uCol, c[0]*g, c[1]*g, c[2]*g);
+        for (let k = 1; k <= K; k++){
+          const f = k/K, q = { x: h.x + (now2.x - h.x)*f, y: h.y + (now2.y - h.y)*f, ang: h.ang + da*f, len: h.len + (now2.len - h.len)*f, lenK: t.lenK };
+          const e = tubeEnds(q);
+          gl.uniform4f(u.uSeg, e[0], e[1], e[2], e[3]);
+          gl.uniform4f(u.uBox, Math.min(e[0], e[2]) - .07, Math.min(e[1], e[3]) - .07, Math.max(e[0], e[2]) + .07, Math.max(e[1], e[3]) + .07);
+          quad();
+        }
+      }
+    }
+    t.hist = now2;
+  }
+  // add the trails and draw the tubes themselves
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbS.f); gl.viewport(0, 0, W, H);
+  u = PG.add.u; gl.useProgram(PG.add.p); gl.uniform2f(u.uRes, W, H); bindT(u.uSrc, 0, fbT.t); gl.uniform1f(u.uGain, fx*P.trail*.9); quad();
+  u = PG.tube.u; gl.useProgram(PG.tube.p); setCommon(u); bindT(u.uMask, 0, texMask); gl.uniform1f(u.uHasMask, mk);
+  for (const t of tubes){
+    if (t.state === 'dead' || (t.br < .001 && t.fil < .001 && t.state === 'off' && fx < .5)) continue;
+    const e = tubeEnds(t), c = pl.cols[t.col % 3], R = .4;
+    gl.uniform4f(u.uSeg, e[0], e[1], e[2], e[3]);
+    gl.uniform4f(u.uBox, Math.min(e[0], e[2]) - R, Math.min(e[1], e[3]) - R, Math.max(e[0], e[2]) + R, Math.max(e[1], e[3]) + R);
+    gl.uniform3f(u.uCol, c[0], c[1], c[2]); gl.uniform1f(u.uBr, t.br*P.bright*fx*(pl.core || 1)); gl.uniform1f(u.uFil, t.fil*fx);
+    gl.uniform1f(u.uBehind, t.z < 0 ? 1 : 0); gl.uniform1f(u.uGrip, t.holder != null ? smooth(.5, 1, t.catchT) : 0);
+    gl.uniform1f(u.uGripH, t._tr ? clamp(t._tr.palm*.62, .03, .12) : .05);
+    gl.uniform1f(u.uR, .0068*clamp(t.len/.6, .8, 1.3)); gl.uniform1f(u.uHalo, (t.z < 0 ? .8 : 1)*(pl.halo || 1));
+    quad();
+  }
+  gl.disable(gl.BLEND);
+  // glow
+  u = PG.bright.u; gl.useProgram(PG.bright.p);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbB1.f); gl.viewport(0, 0, fbB1.w, fbB1.h); gl.uniform2f(u.uRes, fbB1.w, fbB1.h);
+  bindT(u.uSrc, 0, fbS.t); gl.uniform1f(u.uThr, .8); quad();
+  u = PG.blur.u; gl.useProgram(PG.blur.p);
+  const bs = S/4/300;
+  blurPass(fbB1, fbB2, bs, 0); blurPass(fbB2, fbB1, 0, bs);
+  blurPass(fbB1, fbB3, bs, 0); blurPass(fbB3, fbB4, 0, bs); blurPass(fbB4, fbB3, bs*2.2, 0); blurPass(fbB3, fbB4, 0, bs*2.2);
+  blurPass(fbB4, fbB3, bs*4, 0); blurPass(fbB3, fbB4, 0, bs*4);
+  // the print
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H);
+  u = PG.fin.u; gl.useProgram(PG.fin.p); setCommon(u);
+  bindT(u.uScene, 0, fbS.t); bindT(u.uB1, 1, fbB1.t); bindT(u.uB2, 2, fbB4.t); bindT(u.uCap, 3, texCap);
+  gl.uniform1f(u.uT, T); gl.uniform1f(u.uFx, fx); gl.uniform1f(u.uMono, pl.mono);
+  gl.uniform1f(u.uCapA, P.cap ? smooth(.6, 1, fx)*(mode === 'on' ? 1 : .0) : 0);
+  gl.uniform1f(u.uFade, 1);
+  quad();
+}
+
+/* ---------------- the frame ---------------- */
+let lastT = performance.now(), shotReq = false, fps = 30, sawHands = false, hintAt = 0;
+function frame(now){
+  requestAnimationFrame(frame);
+  let dt = (now - lastT)/1000; lastT = now; if (!(dt > 0)) dt = 1/60; const pdt = Math.min(dt, .1);
+  fps += (1/Math.max(dt, 1e-3) - fps)*.05;
+  if (!glOK || !camOK) return;
+  updateCrop(); look(now); pruneTracks(now);
+  if (tracks.length) sawHands = true;
+  // mode timeline (real time)
+  const t = (now - modeT)/1000;
+  if (mode === 'opening'){
+    // the room lights snap off; in the dark the tubes strike one after the other
+    fx = clamp(t/.12, 0, 1);
+    tubes.forEach((tb, i) => { if (tb.state === 'off' && t > .55 + i*.38) strike(tb, 0); });
+    if (t > 2.6){ mode = 'on'; hintAt = now; }
+  } else if (mode === 'closing'){
+    // the tubes go out; a beat of dark; the ceiling lights flicker back on
+    const f = t < .7 ? 1 : t < .78 ? .35 : t < .9 ? 1 : t < .96 ? .2 : t < 1.05 ? .85 : 1 - ease(clamp((t - 1.05)/.35, 0, 1));
+    fx = f;
+    if (t > .7 && t - pdt <= .7) clack();
+    if (t > 1.45){ mode = 'plain'; fx = 0; for (const tb of tubes){ tb.state = 'off'; tb.br = 0; } tubes = tubes.filter(tb => tb.home != null); }
+  } else fx = mode === 'on' ? 1 : 0;
+  updateTubes(pdt, now, Math.min(dt, .5));
+  updateHum(pdt);
+  if (mode === 'on' && !sawHands && hintAt && now - hintAt > 4500){ hintAt = 0; say('手を画面に入れると、蛍光灯がその手に来ます', 4500); }
+  buildCaption();
+  render(now, pdt);
+  if (shotReq){ shotReq = false; saveShot(); }
+}
+
+/* ---------------- start plate: the piece before you walk in ── two tubes on a dark wall, drawn once ---------------- */
+(function plate(){
+  const c = $('plate'); if (!c) return; const x = c.getContext('2d'), w = c.width, h = c.height;
+  x.fillStyle = '#050407'; x.fillRect(0, 0, w, h);
+  const A = '255,74,140', B = '92,255,138', la = w*.36, lb = w*.64, t0 = h*.2, t1 = h*.74, fl = h*.8;
+  x.globalCompositeOperation = 'lighter';
+  // the wash each tube throws on the wall and the floor
+  for (const [lx, col] of [[la, A], [lb, B]]){
+    const g = x.createRadialGradient(lx, h*.47, 4, lx, h*.47, w*.62); g.addColorStop(0, `rgba(${col},.42)`); g.addColorStop(.45, `rgba(${col},.12)`); g.addColorStop(1, `rgba(${col},0)`);
+    x.fillStyle = g; x.fillRect(0, 0, w, fl);
+    const f = x.createRadialGradient(lx, fl, 2, lx, fl, w*.5); f.addColorStop(0, `rgba(${col},.32)`); f.addColorStop(1, `rgba(${col},0)`);
+    x.fillStyle = f; x.fillRect(0, fl, w, h - fl);
+  }
+  // the tubes
+  for (const [lx, col] of [[la, A], [lb, B]]){
+    for (const [lw, a] of [[30, .05], [14, .12], [6, .4], [2.6, 1]]){ x.strokeStyle = lw < 3 ? '#fff' : `rgba(${col},${a})`; x.lineWidth = lw; x.lineCap = 'butt'; x.beginPath(); x.moveTo(lx, t0); x.lineTo(lx, t1); x.stroke(); }
+    // its reflection on the floor
+    const r = x.createLinearGradient(0, fl, 0, fl + h*.12); r.addColorStop(0, `rgba(${col},.5)`); r.addColorStop(1, `rgba(${col},0)`);
+    x.fillStyle = r; x.fillRect(lx - 2, fl + 2, 4, h*.12);
+  }
+  x.globalCompositeOperation = 'source-over';
+  for (const lx of [la, lb]){ x.fillStyle = '#3a393e'; x.fillRect(lx - 2.5, t0 - 6, 5, 6); x.fillRect(lx - 2.5, t1, 5, 6); }
+  // the corner of the floor
+  x.fillStyle = 'rgba(0,0,0,.35)'; x.fillRect(0, fl, w, h - fl);
+  x.fillStyle = 'rgba(255,255,255,.05)'; x.fillRect(0, fl, w, 1);
+})();
+
+/* ---------------- UI ---------------- */
+function setPal(i){
+  pal = clamp(i | 0, 0, PAL.length - 1);
+  document.querySelectorAll('#pals .btn').forEach(x => x.classList.toggle('on', +x.dataset.p === pal));
+  const pl = PAL[pal], r = document.documentElement.style;
+  r.setProperty('--ink', pl.ink); r.setProperty('--bg', pl.bg); r.setProperty('--a', pl.css[0]); r.setProperty('--b', pl.css[1]);
+  buildCaption(true);
+}
+(function pals(){
+  const box = $('pals');
+  PAL.forEach((p, i) => {
+    const b = document.createElement('button'); b.className = 'btn'; b.dataset.p = i;
+    const sw = document.createElement('span'); sw.className = 'sw';
+    for (let k = 0; k < 2; k++){ const s = document.createElement('i'); s.style.background = p.css[k]; s.style.boxShadow = '0 0 6px ' + p.css[k]; sw.appendChild(s); }
+    const lb = document.createElement('span'); lb.textContent = p.id;
+    b.appendChild(sw); b.appendChild(lb); b.onclick = () => setPal(i); box.appendChild(b);
+  });
+  box.firstChild.classList.add('on');
+})();
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  if (!glOK){ $('err').textContent = 'この端末のブラウザでは WebGL2 が使えないため表示できません。'; $('go').disabled = false; return; }
+  try { initAudio(); if (AC && AC.state === 'suspended') AC.resume().catch(() => {}); } catch (e) { console.warn(e); }
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  setupTubes();
+  say('明かりを落とします…', 1400);
+  setTimeout(() => setMode(true), 1000);
+  if (!external) initVision();
+};
+$('mode').onclick = () => setMode(!(mode === 'on' || mode === 'opening'));
+$('tidy').onclick = () => { if (mode === 'on') tidy(); };
+function tapAt(px, py){
+  // px, py in S units. A tube under the finger goes out; anywhere else, a new one stands on the wall
+  if (mode !== 'on') return 'none';
+  let best = null, bd = .045;
+  for (const t of tubes){ if (t.state === 'dead' || t.state === 'dying' || t.holder != null) continue; const d = segDist(px, py, t); if (d < bd){ bd = d; best = t; } }
+  if (best){ best.state = 'dying'; best.st = 0; click(.6); if (best.home != null){ /* a stand can be switched off too */ } return 'off'; }
+  return addWallTube(px, py) ? 'add' : 'full';
+}
+cv.addEventListener('pointerdown', e => {
+  if (!$('panel').classList.contains('hide')){ $('panel').classList.add('hide'); return; }
+  tapAt(e.clientX*dpr/S, e.clientY*dpr/S);
+});
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  lastVT = -1; SEG.has = false; nFaces = 0; for (const tr of tracks){ if (tr.tube) letGo(tr.tube); } tracks = [];
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+$('bright').oninput = e => P.bright = +e.target.value;
+$('amb').oninput = e => P.amb = +e.target.value;
+$('len').oninput = e => { const k = +e.target.value/P.len; P.len = +e.target.value; for (const t of tubes) if (t.holder == null) t.len *= k; };
+$('trail').oninput = e => P.trail = +e.target.value;
+$('snd').onclick = e => { P.snd = !P.snd; e.currentTarget.textContent = P.snd ? '音 あり' : '音 なし'; };
+$('cap').onclick = e => { P.cap = !P.cap; e.currentTarget.textContent = P.cap ? '作品札 あり' : '作品札 なし'; buildCaption(true); };
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'keikou_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording'){ mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder){ say('このブラウザでは録画できません', 3000); return; }
+  const tracksV = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracksV.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracksV), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err){ say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'keikou_' + Date.now() + '.' + ext;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+addEventListener('resize', () => { if (glOK) resize(); });
+
+/* test hook: feed what MediaPipe would give (camera-normalized landmarks, a confidence mask), read the state */
+window.__keikou = {
+  mask: (a, w, h) => { external = true; try { return ingest(a, w, h); } catch (e) { return false; } },
+  hands: list => { external = true; try { onHands(list, performance.now()); return true; } catch (e) { return false; } },
+  faces: list => { external = true; try { onFaces(list, performance.now()); return true; } catch (e) { return false; } },
+  state: () => ({ mode, fx: +fx.toFixed(3), pal: PAL[pal].id, tracks: tracks.length, jolts, nFaces, fps: +fps.toFixed(1), W, H, SW: +SW.toFixed(3), SH: +SH.toFixed(3), gl: glOK, hdr,
+    tubes: tubes.map(t => ({ id: t.id, x: +t.x.toFixed(3), y: +t.y.toFixed(3), ang: +t.ang.toFixed(3), len: +t.len.toFixed(3), z: +t.z.toFixed(3), state: t.state, br: +t.br.toFixed(2), held: t.holder != null, wall: !!t.wall, home: t.home })) }),
+  setMode, setPal, tap: (nx, ny) => tapAt(nx*SW, ny*SH), tidy, set: (k, v) => { P[k] = v; buildCaption(true); },
+};
+if (glOK) resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
