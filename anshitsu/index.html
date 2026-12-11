@@ -1,0 +1,760 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<title>ANSHITSU ─ 暗室のソラリゼーション</title>
+<meta name="description" content="ANSHITSU ─ 暗室のソラリゼーション。カメラに映ったあなたがマン・レイのソラリゼーションの銀の肖像になる。輪郭に黒い線が走り、背景は反転して夜の銀に沈む。動けば少し前のあなたが銀のネガになって流れ落ち、タップか拍手で二度目の露光が光る。">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<!--
+  ANSHITSU ─ 暗室のソラリゼーション（2026-12-12）
+
+  ONE LINE   黒に近い銀の地に、あなたの顔だけが白く浮き、その輪郭を一本の黒い線が切り取る。
+             動いたぶんだけ少し前のあなたが銀のネガになって輝き、現像液のようにゆっくり垂れていく。
+  REFERENCE  マン・レイのソラリゼーション（1929〜32 年、パリ。リー・ミラーの横顔、「物質の思考に対する優位」）。
+             現像の途中で暗室の灯りを一瞬つけると、明るいところが途中から反転し、明暗の境目に「マッキー線」と
+             呼ばれる細い線が残る。その画づくり ── 白い肌、灰に沈んだ地、境目を走る黒い線、輪郭の外の淡い光暈。
+  MAIN       映った人がソラリゼーションの銀塩プリントになる（明部の折り返し＋マッキー線＋光暈）。
+  LAYERS     1 マッキー線：体の輪郭は太く、目・口・髪の境は細く、黒い線で描き直される。線の外側に白い縁。
+             2 動いた跡＝露光：動いたところに少し前のあなたが反転した銀のネガで残り、黒い縁を連れて
+               現像液のように下へ垂れ、にじみながら消える。速く大きく動くほど画が銀で埋まる。
+             3 二度目の露光（タップ・スペース・拍手）：引き伸ばし機のスイッチが鳴り、一瞬だけ画面全体が
+               ネガに反転して、そのときの輪郭が白黒の線として紙に焼き残る。重ねるほど輪郭が波紋のように増える。
+             4 紙と銀：粒子、バライタ紙の繊維、引き伸ばしの周辺光量落ち、ほこりの白い点、うっすらハレーション。
+             5 三つの調色：GELATIN（銀・中性の黒）／ SELENIUM（セレン調色の赤紫の黒）／ SAFELIGHT（暗室灯の赤）。
+             6 切り替え：素のカメラ → 暗室灯が赤く落ち、白い印画紙の上に影の側から像が現像され、
+               液面がゆれ、最後に灯りが一瞬ついて反転が決まる。戻すときは部屋の灯りがついて紙が白く飛ぶ。
+             7 音：引き伸ばし機のスイッチと唸り、動いたときの現像液のさざめき（控えめ）。
+  PALETTE    GELATIN   #050506 / #3b3b3e / #a9a7a2 / #f1efe9
+             SELENIUM  #0d0709 / #4a2e33 / #b9a49a / #f2ebe1
+             SAFELIGHT #060000 / #4a0703 / #c4210c / #ff7a52
+  TYPE       Gruppo（題・欧文、細く横に広い 20 年代のモダン）／ Reddit Mono（小さな記載）／ Murecho（日本語）
+  MOTION     止まれば一枚の肖像として静かに締まり、動けば銀のネガが流れて画が大きく変わる。派手な一撃は二度目の露光だけ。
+  TECH       WebGL2。人は MediaPipe ImageSegmenter（selfie、動的 import）。短辺 400 画素前後の内部解像度で
+             明るさ・マスク・動き・残像を持ち、最終の合成だけ画面解像度。読めないときは映るものすべてを「人」として焼く。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Gruppo&family=Reddit+Mono:wght@300;400&family=Murecho:wght@200;300;400&display=swap">
+<style>
+  :root{--ink:#efece6;--dim:rgba(239,236,230,.56);--line:rgba(239,236,230,.18);--glass:rgba(8,8,9,.58);--acc:#efece6}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:#060607;color:var(--ink);overflow:hidden;font-family:"Murecho","Hiragino Sans",sans-serif;font-weight:300;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #cv{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block;background:#060607}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  .btn{appearance:none;border:1px solid var(--line);background:var(--glass);color:var(--ink);font:inherit;font-size:12px;letter-spacing:.12em;
+    height:36px;padding:0 14px;border-radius:2px;cursor:pointer;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);transition:border-color .3s,background .3s,color .3s}
+  .btn:hover{border-color:rgba(239,236,230,.45)}
+  .btn.on{border-color:var(--acc);color:var(--acc)}
+  .btn:disabled{opacity:.35;cursor:default}
+  .en{font-family:"Gruppo",sans-serif;letter-spacing:.32em;font-size:13px}
+  .mono{font-family:"Reddit Mono",ui-monospace,monospace;font-weight:300}
+  #head{position:fixed;left:calc(env(safe-area-inset-left) + 18px);top:calc(env(safe-area-inset-top) + 14px);z-index:3;pointer-events:none;display:none}
+  .live #head{display:block}
+  #head .t{font-family:"Gruppo",sans-serif;font-size:22px;letter-spacing:.5em;line-height:1}
+  #head .s{font-size:10px;letter-spacing:.3em;color:var(--dim);margin-top:7px}
+  .tb{position:fixed;top:calc(env(safe-area-inset-top) + 12px);z-index:3;display:none}
+  .live .tb{display:inline-flex;align-items:center}
+  #gear{right:calc(env(safe-area-inset-right) + 16px);width:38px;padding:0;justify-content:center;font-size:15px}
+  #flip{right:calc(env(safe-area-inset-right) + 62px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:7px;align-items:center;z-index:3;
+    padding:0 12px calc(env(safe-area-inset-bottom) + 16px);flex-wrap:wrap}
+  .live #bar{display:flex}
+  #rec.on{color:#ff6a4d;border-color:#ff6a4d}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 16px);top:calc(env(safe-area-inset-top) + 58px);z-index:3;width:min(292px,calc(100vw - 32px));
+    background:rgba(8,8,9,.8);border:1px solid var(--line);padding:16px 16px 12px;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+    transition:opacity .3s;max-height:calc(100dvh - 160px);overflow:auto}
+  #panel.hide{opacity:0;pointer-events:none}
+  #panel h4{margin:0 0 9px;font-weight:300;font-size:10px;letter-spacing:.3em;color:var(--dim)}
+  #panel label{display:block;font-size:11px;letter-spacing:.12em;margin:12px 0 2px;color:var(--dim)}
+  #panel input[type=range]{width:100%;accent-color:#d9d5cd}
+  #panel .row{display:flex;gap:6px;margin-top:6px}
+  #panel .row .btn{flex:1;height:34px;font-size:11px;padding:0 4px}
+  #tones .btn{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;height:50px}
+  #tones .sw{display:flex;width:44px;height:8px}
+  #tones .sw i{flex:1}
+  #tones .lb{font-family:"Gruppo",sans-serif;font-size:11px;letter-spacing:.22em}
+  #panel .note{font-size:10.5px;line-height:1.9;color:var(--dim);margin-top:12px}
+  #say{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:4;pointer-events:none;text-align:center;white-space:pre-line;
+    font-size:13px;letter-spacing:.18em;line-height:2;color:var(--ink);text-shadow:0 0 18px #000;opacity:0;transition:opacity .5s}
+  #say.show{opacity:1}
+  #start{position:fixed;inset:0;z-index:5;display:flex;align-items:center;justify-content:center;background:
+    radial-gradient(120% 90% at 50% 40%,#1a1a1c 0%,#09090a 60%,#040405 100%);padding:24px}
+  #start .in{max-width:560px;text-align:center}
+  #start h1{margin:0;font-family:"Gruppo",sans-serif;font-weight:400;font-size:clamp(28px,8.2vw,54px);letter-spacing:.34em;margin-right:-.34em;line-height:1;white-space:nowrap}
+  #start .sub{margin-top:14px;font-size:12px;letter-spacing:.42em;color:var(--dim)}
+  #start .rule{width:56px;height:1px;background:var(--ink);opacity:.5;margin:28px auto}
+  #start p{font-size:13px;line-height:2.1;letter-spacing:.08em;margin:0 0 6px}
+  #start .ref{font-size:11px;color:var(--dim);letter-spacing:.1em}
+  #go{margin-top:28px;height:46px;padding:0 36px;font-size:13px;letter-spacing:.4em}
+  #err{margin-top:18px;font-size:12px;line-height:1.9;color:#ff8a70;white-space:pre-line;min-height:1em}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<div id="head"><div class="t">ANSHITSU</div><div class="s">暗室のソラリゼーション</div></div>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<div id="bar">
+  <button class="btn" id="mode">素のカメラ</button>
+  <button class="btn" id="flash">✦ 露光</button>
+  <button class="btn mono" id="rec">● REC</button>
+  <button class="btn" id="shot">◉ 保存</button>
+</div>
+<div id="panel" class="hide">
+  <h4>調色</h4>
+  <div class="row" id="tones"></div>
+  <label for="rev">反転の深さ</label><input id="rev" type="range" min="0" max="1" step="0.01" value="0.6">
+  <label for="trail">残像の長さ</label><input id="trail" type="range" min="0" max="1" step="0.01" value="0.55">
+  <label for="lw">線の太さ</label><input id="lw" type="range" min="0" max="1" step="0.01" value="0.5">
+  <label for="grain">粒子</label><input id="grain" type="range" min="0" max="1" step="0.01" value="0.5">
+  <div class="row"><button class="btn" id="clap">拍手で露光 切</button><button class="btn" id="snd">音 あり</button></div>
+  <div class="note">画面をタップ（スペースキー）か拍手で、暗室の灯りが一瞬つき、二度目の露光でそのときの輪郭が焼き残ります。</div>
+</div>
+<div id="say"></div>
+<div id="start"><div class="in">
+  <h1>ANSHITSU</h1>
+  <div class="sub">暗 室 の ソ ラ リ ゼ ー シ ョ ン</div>
+  <div class="rule"></div>
+  <p>あなたが銀の肖像になる。<br>動けば、少し前のあなたが銀のネガになって流れ落ちる。</p>
+  <p class="ref">— Man Ray, Solarisation, Paris 1929</p>
+  <button class="btn en" id="go">START</button>
+  <div id="err"></div>
+</div></div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const cv = $('cv'), vid = $('vid');
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const smooth = (a, b, t) => { const x = clamp((t - a)/(b - a), 0, 1); return x*x*(3 - 2*x); };
+let sayT = 0;
+function say(s, ms){ const e = $('say'); clearTimeout(sayT); if (!s){ e.classList.remove('show'); return; } e.textContent = s; e.classList.add('show'); if (ms) sayT = setTimeout(() => e.classList.remove('show'), ms); }
+
+/* ---------------- tones ---------------- */
+const TONES = [
+  { id: 'GELATIN',   stops: ['#050506', '#3b3b3e', '#a9a7a2', '#f1efe9'], acc: '#efece6' },
+  { id: 'SELENIUM',  stops: ['#0d0709', '#4a2e33', '#b9a49a', '#f2ebe1'], acc: '#e9cfc4' },
+  { id: 'SAFELIGHT', stops: ['#060000', '#4a0703', '#c4210c', '#ff7a52'], acc: '#ff7a52' },
+];
+const SAFE = TONES[2];
+const hex = h => [parseInt(h.slice(1, 3), 16)/255, parseInt(h.slice(3, 5), 16)/255, parseInt(h.slice(5, 7), 16)/255];
+let tone = 0;
+const P = { rev: .6, trail: .55, lw: .5, grain: .5 };
+
+/* ---------------- GL ---------------- */
+const gl = cv.getContext('webgl2', { alpha: false, antialias: false, preserveDrawingBuffer: true, premultipliedAlpha: false });
+let W = 2, H = 2, S = 2, dpr = 1, gw = 8, gh = 8;
+const VS = `#version 300 es
+in vec2 p; void main(){ gl_Position = vec4(p, 0., 1.); }`;
+const HEAD = `#version 300 es
+precision highp float;
+uniform vec2 uRes;
+out vec4 o;
+vec2 UV(){ return vec2(gl_FragCoord.x/uRes.x, 1. - gl_FragCoord.y/uRes.y); }
+vec4 T(sampler2D t, vec2 uv){ return texture(t, vec2(uv.x, 1. - uv.y)); }
+float hash(vec2 p){ vec3 q = fract(vec3(p.xyx)*vec3(.1031, .1030, .0973)); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y)*q.z); }
+float vnoise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3. - 2.*f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y); }
+`;
+// 1. camera + mask -> sim grid: R luminance, G mask (smoothed in time), B motion
+const FS_PREP = HEAD + `
+uniform sampler2D uCam, uMask, uPrev; uniform vec4 uCrop; uniform float uMirror, uHasMask, uMaskK, uDt;
+void main(){
+  vec2 uv = UV(); float u = uMirror > .5 ? 1. - uv.x : uv.x;
+  vec2 cu = uCrop.xy + vec2(u, uv.y)*uCrop.zw;
+  vec3 c = texture(uCam, cu).rgb; float L = dot(c, vec3(.299, .587, .114));
+  float m = uHasMask > .5 ? texture(uMask, cu).r : 1.;
+  vec4 pv = T(uPrev, uv);
+  float M = mix(pv.g, m, uMaskK);
+  float mot = abs(M - pv.g)*9. + abs(L - pv.r)*4.*(.25 + .75*M);
+  mot = clamp((mot - .05)/max(uDt*30., .3), 0., 1.);
+  o = vec4(L, M, mot, 1.);
+}`;
+// 2. separable blur of R,G (B carried as max-ish average)
+const FS_BLUR = HEAD + `
+uniform sampler2D uSrc; uniform vec2 uDir;
+void main(){
+  vec2 uv = UV(); vec4 a = T(uSrc, uv)*.227027;
+  a += (T(uSrc, uv + uDir*1.3846) + T(uSrc, uv - uDir*1.3846))*.316216;
+  a += (T(uSrc, uv + uDir*3.2308) + T(uSrc, uv - uDir*3.2308))*.070270;
+  o = a;
+}`;
+// 3. the latent images on the paper: R ghost amount, G ghost tone (where you were), B burned outline from a flash
+const FS_GHOST = HEAD + `
+uniform sampler2D uOld, uPrep, uPrepPrev, uBlur; uniform float uDt, uDecay, uDrift, uTime, uFlashBurn, uFx, uLw;
+void main(){
+  vec2 uv = UV();
+  // developer drifts down and wanders a little
+  float n = vnoise(uv*vec2(7., 4.) + vec2(0., uTime*.25)) - .5;
+  vec2 su = uv - vec2(n*.0035, uDrift*uDt*(.6 + .8*(vnoise(vec2(uv.x*23., uTime*.1)))));
+  vec4 g = T(uOld, su);
+  vec4 gs = (T(uOld, su + vec2(1., 0.)/uRes) + T(uOld, su - vec2(1., 0.)/uRes) + T(uOld, su + vec2(0., 1.)/uRes) + T(uOld, su - vec2(0., 1.)/uRes))*.25;
+  g.rg = mix(g.rg, gs.rg, .14);
+  g.b = T(uOld, uv - vec2(0., uDrift*uDt*.35)).b;
+  g.r = max(0., g.r - uDt*uDecay - g.r*uDt*.15);
+  g.b = max(0., g.b - uDt*.06);
+  vec4 pr = T(uPrep, uv), pp = T(uPrepPrev, uv), bl = T(uBlur, uv);
+  // deposit: where the body was a moment ago and has now moved (or where it moved over)
+  float mot = bl.b;
+  float was = pp.g;
+  float dep = clamp(mot*1.6 - .08, 0., 1.)*smoothstep(.15, .6, max(was, pr.g))*uFx;
+  if (dep > g.r){ g.g = mix(g.g, pp.r, clamp((dep - g.r)*2.5, 0., 1.)); g.r = dep; }
+  // a flash burns the outline of this moment
+  if (uFlashBurn > 0.){
+    float mb = bl.g; vec2 e = 1./uRes;
+    float gx = T(uBlur, uv + vec2(e.x, 0.)).g - T(uBlur, uv - vec2(e.x, 0.)).g;
+    float gy = T(uBlur, uv + vec2(0., e.y)).g - T(uBlur, uv - vec2(0., e.y)).g;
+    float d = (mb - .5)/max(length(vec2(gx, gy))*.5, .004);
+    float line = exp(-d*d/(1.6 + 2.4*uLw));
+    g.b = max(g.b, line*uFlashBurn);
+  }
+  o = clamp(g, 0., 1.);
+}`;
+// 4. small stats target: luminance + mask for auto levels and global motion
+const FS_STAT = HEAD + `
+uniform sampler2D uSrc; void main(){ o = T(uSrc, UV()); }`;
+// 5. the print
+const FS_FINAL = HEAD + `
+uniform sampler2D uCam, uPrep, uBlur, uBlur2, uGhost; uniform vec4 uCrop; uniform vec2 uSim;
+uniform float uMirror, uFx, uLo, uHi, uRev, uFlash, uNeg, uTime, uGrain, uLw, uDev, uSafe, uRipple, uWhite, uSegOK, uMotion, uSc;
+uniform vec3 uC0, uC1, uC2, uC3, uS0, uS1, uS2, uS3;
+vec3 ramp(float t, vec3 a, vec3 b, vec3 c, vec3 d){
+  t = clamp(t, 0., 1.);
+  return t < .33 ? mix(a, b, t/.33) : t < .7 ? mix(b, c, (t - .33)/.37) : mix(c, d, (t - .7)/.3);
+}
+float lineOf(float f, vec2 grad, float w){ float d = (f - .5)/max(length(grad), .002); return exp(-d*d/(w*w)); }
+void main(){
+  vec2 uv = UV();
+  // liquid in the tray while the print develops / when you move
+  float rp = uRipple;
+  if (rp > 0.){ uv += rp*.006*vec2(sin(uv.y*38. + uTime*3.1) + .5*sin(uv.x*21. - uTime*2.3), cos(uv.x*31. - uTime*2.7)); }
+  float u = uMirror > .5 ? 1. - uv.x : uv.x;
+  vec3 cam = texture(uCam, uCrop.xy + vec2(u, uv.y)*uCrop.zw).rgb;
+  vec3 camv = cam*mix(vec3(1.), vec3(1., .16, .1)*.55, uSafe);
+  if (uFx <= 0.){ o = vec4(camv, 1.); return; }
+  vec2 e = 1./uSim;
+  vec4 pr = T(uPrep, uv), b1 = T(uBlur, uv), b2 = T(uBlur2, uv);
+  float L = mix(pr.r, b1.r, .25);
+  float M = uSegOK > .5 ? smoothstep(.2, .8, b1.g) : 1.;
+  float lv = clamp((L - uLo)/max(uHi - uLo, .08), 0., 1.);
+  // the first exposure: a portrait curve
+  float pos = pow(lv, .85);
+  // the second exposure: highlights fold back (Sabattier). The figure keeps its light, the ground falls to silver-black.
+  float t = .7 - .12*uRev;
+  float foldP = .25 + .55*uRev, peak = .97;
+  float fig = pos < t ? pow(pos/t, 1.25)*peak : peak - (pos - t)/(1. - t)*foldP;
+  float bgv = clamp((L - .05)/.9, 0., 1.);
+  float gnd = .27 - .12*bgv*(.5 + uRev) + .06*vnoise(uv*2.3 + 2.);
+  // halo just outside the figure (the adjacency glow of a solarised print)
+  float halo = uSegOK > .5 ? pow(smoothstep(.0, .5, b2.g), 1.6)*(1. - M) : 0.;
+  gnd += halo*(.42 + .14*uRev);
+  float tn = mix(gnd, fig, M);
+  // Mackie lines: the outline of the body (strong) ...
+  float lw = .7 + 1.5*uLw;
+  float lineB = 0.;
+  if (uSegOK > .5){
+    vec2 gB = vec2(T(uBlur, uv + vec2(e.x, 0.)).g - T(uBlur, uv - vec2(e.x, 0.)).g, T(uBlur, uv + vec2(0., e.y)).g - T(uBlur, uv - vec2(0., e.y)).g)*.5;
+    lineB = lineOf(b1.g, gB, lw)*smoothstep(.003, .03, length(gB));
+  }
+  // ... and the inner borders (eyes, lips, hairline): zero crossings of a difference of blurs, where the contrast is real
+  float dog = b1.r - b2.r;
+  vec2 gD = vec2((T(uBlur, uv + vec2(e.x, 0.)).r - T(uBlur2, uv + vec2(e.x, 0.)).r) - (T(uBlur, uv - vec2(e.x, 0.)).r - T(uBlur2, uv - vec2(e.x, 0.)).r),
+                 (T(uBlur, uv + vec2(0., e.y)).r - T(uBlur2, uv + vec2(0., e.y)).r) - (T(uBlur, uv - vec2(0., e.y)).r - T(uBlur2, uv - vec2(0., e.y)).r))*.5;
+  float dd = dog/max(length(gD), .0015);
+  float strength = smoothstep(.006, .03, length(gD))/(uHi - uLo + .1);
+  float lineI = exp(-dd*dd/(lw*lw*.45))*clamp(strength*.5, 0., 1.)*M*.85;
+  // the negatives of where you were: silver, with their own black edge
+  vec4 g = T(uGhost, uv);
+  float ga = g.r*(1. - M*.82);
+  float gt = .5 + .5*(1. - clamp((g.g - uLo)/max(uHi - uLo, .08), 0., 1.));
+  vec2 gG = vec2(T(uGhost, uv + vec2(e.x, 0.)).r - T(uGhost, uv - vec2(e.x, 0.)).r, T(uGhost, uv + vec2(0., e.y)).r - T(uGhost, uv - vec2(0., e.y)).r)*.5;
+  float gl0 = smoothstep(.0, .35, g.r);
+  tn = mix(tn, gt, smoothstep(.05, .55, ga)*.92);
+  float lineG = exp(-pow((g.r - .32)/max(length(gG), .003), 2.)/(lw*lw*.7))*smoothstep(.004, .03, length(gG))*(1. - M*.9)*gl0;
+  // flash-burned outlines stay as black lines with a pale rim
+  float burn = g.b*(1. - M*.6);
+  // compose the lines: black core, a pale rim just outside
+  float ink = max(max(lineB, lineI), lineG*.85);
+  tn = mix(tn, .025, ink);
+  tn = mix(tn, tn < .5 ? .88 : .04, burn*.85);
+  // the flash: for an instant the whole sheet reads as a negative
+  tn = mix(tn, 1. - tn, uNeg);
+  // paper and silver: fibre, grain, dust, the falloff of the enlarger lamp, a breath of halation
+  vec2 px = gl_FragCoord.xy/uSc;
+  float fib = vnoise(px*vec2(.06, .012)) - .5;
+  float gr = (hash(floor(px*.75) + floor(uTime*14.)*vec2(13.1, 7.7)) - .5) + (hash(floor(px*.37) + 3.3) - .5)*.6;
+  float mid = 1. - abs(tn*2. - 1.)*.7;
+  tn += gr*uGrain*.11*mid + fib*.025;
+  vec2 cc = (uv - .5)*vec2(uRes.x/min(uRes.x, uRes.y), uRes.y/min(uRes.x, uRes.y));
+  float vig = 1. - .38*smoothstep(.35, 1.05, length(cc));
+  tn *= vig;
+  vec2 dc = floor(px*.45);
+  float dust = step(.99985, hash(dc + 77.))*step(.3, hash(dc + 9.13));
+  tn = mix(tn, .96, dust*.8);
+  tn = clamp(tn, 0., 1.);
+  // develop: the print appears out of white, darkest first
+  float dv = smoothstep(1. - tn - .25, 1. - tn + .05, uDev*1.3 - .15);
+  float shown = mix(.97, tn, dv);
+  vec3 col = mix(ramp(shown, uC0, uC1, uC2, uC3), ramp(shown, uS0, uS1, uS2, uS3), uSafe);
+  // white of the room light (flash / closing)
+  col = mix(col, vec3(1.), uWhite);
+  col = mix(camv, col, uFx);
+  o = vec4(col, 1.);
+}`;
+function sh(type, src){ const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+function prog(fs){
+  const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'p'); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const U = {}, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++){ const a = gl.getActiveUniform(p, i); U[a.name] = gl.getUniformLocation(p, a.name); }
+  return { p, U };
+}
+let PR = null, texCam = null, texMask = null, quad = null;
+function tex(w, h, data, fmt){
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  if (fmt === 'r8') gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, data);
+  else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+  return t;
+}
+function fbo(w, h){ const t = tex(w, h, null); const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); return { t, f, w, h }; }
+let F = null; const STW = 48;
+function initGL(){
+  if (!gl) throw new Error('WebGL2 が使えません');
+  PR = { prep: prog(FS_PREP), blur: prog(FS_BLUR), ghost: prog(FS_GHOST), stat: prog(FS_STAT), fin: prog(FS_FINAL) };
+  quad = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  texCam = tex(2, 2, new Uint8Array(16)); texMask = tex(1, 1, new Uint8Array([0]), 'r8');
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+}
+function buildTargets(){
+  const del = o => { if (o){ gl.deleteTexture(o.t); gl.deleteFramebuffer(o.f); } };
+  if (F) Object.values(F).forEach(v => Array.isArray(v) ? v.forEach(del) : del(v));
+  const bw = Math.max(8, gw >> 1), bh = Math.max(8, gh >> 1), sth = Math.max(4, Math.round(STW*gh/gw));
+  F = { prep: [fbo(gw, gh), fbo(gw, gh)], tmp: fbo(gw, gh), b1: fbo(gw, gh), tmp2: fbo(bw, bh), b2: fbo(bw, bh), b2h: fbo(bw, bh),
+        ghost: [fbo(gw, gh), fbo(gw, gh)], stat: fbo(STW, sth) };
+  statBuf = new Uint8Array(STW*sth*4); pi = 0; gi = 0;
+}
+let statBuf = null, pi = 0, gi = 0;
+function resize(){
+  dpr = Math.min(devicePixelRatio || 1, 2);
+  let w = innerWidth*dpr, h = innerHeight*dpr; const k = Math.min(1, Math.sqrt(2.4e6/(w*h))); w = Math.round(w*k); h = Math.round(h*k);
+  W = Math.max(2, w); H = Math.max(2, h); S = Math.min(W, H); cv.width = W; cv.height = H;
+  const G = 400; gw = Math.max(8, Math.round(G*W/S)); gh = Math.max(8, Math.round(G*H/S));
+  if (gl && PR) buildTargets();
+}
+function use(pr, target){
+  gl.useProgram(pr.p);
+  if (target){ gl.bindFramebuffer(gl.FRAMEBUFFER, target.f); gl.viewport(0, 0, target.w, target.h); gl.uniform2f(pr.U.uRes, target.w, target.h); }
+  else { gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H); gl.uniform2f(pr.U.uRes, W, H); }
+}
+function bindT(pr, name, unit, t){ if (pr.U[name] == null) return; gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(pr.U[name], unit); }
+const draw = () => gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+function blurPass(src, tmp, dst, r){
+  const B = PR.blur;
+  use(B, tmp); bindT(B, 'uSrc', 0, src.t); gl.uniform2f(B.U.uDir, r/tmp.w, 0); draw();
+  use(B, dst); bindT(B, 'uSrc', 0, tmp.t); gl.uniform2f(B.U.uDir, 0, r/dst.h); draw();
+}
+
+/* ---------------- camera ---------------- */
+let facing = 'user', stream = null, camOK = false;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+const mirrored = () => facing === 'user';
+let crop = [0, 0, 1, 1];
+function updateCrop(){
+  const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, sc = Math.max(W/vw, H/vh), sw = W/sc/vw, shh = H/sc/vh;
+  crop = [(1 - sw)/2, (1 - shh)/2, sw, shh];
+}
+
+/* ---------------- the person: MediaPipe selfie segmentation (dynamic import) ---------------- */
+const VISION = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
+let segmenter = null, segFailed = false, lastTs = 0, lastVT = -1, external = false;
+const SEG = { buf: null, w: 0, h: 0, has: false, at: -1e9, dirty: false, cover: 0 };
+async function initSeg(){
+  try {
+    const v = await import(VISION + '/vision_bundle.mjs');
+    const fs = await v.FilesetResolver.forVisionTasks(VISION + '/wasm');
+    const opts = d => ({ baseOptions: { modelAssetPath: SEG_MODEL, delegate: d }, runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false });
+    try { segmenter = await v.ImageSegmenter.createFromOptions(fs, opts('GPU')); } catch (e) { segmenter = await v.ImageSegmenter.createFromOptions(fs, opts('CPU')); }
+  } catch (e) {
+    console.warn(e); segFailed = true;
+    if (!external) say('人物の検出を読み込めませんでした（ネット接続を確認）。\n映るものすべてを銀にします。', 7000);
+  }
+}
+function segment(now){
+  if (!segmenter || external || !camOK || vid.readyState < 2) return;
+  const vt = vid.currentTime; if (vt === lastVT) return; lastVT = vt;
+  const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts;
+  try {
+    segmenter.segmentForVideo(vid, ts, r => {
+      const ms = r && r.confidenceMasks; if (!ms || !ms.length) return;
+      const mk = ms[ms.length - 1]; ingestMask(mk.getAsFloat32Array(), mk.width, mk.height);
+    });
+  } catch (e) {}
+}
+// a mask in camera space (not mirrored), values 0..1; bad input is ignored, never thrown
+function ingestMask(data, w, h){
+  w = w | 0; h = h | 0;
+  if (!data || !(w > 0) || !(h > 0) || w*h > 4e6 || !(data.length >= w*h)) return false;
+  if (!SEG.buf || SEG.buf.length !== w*h) SEG.buf = new Uint8Array(w*h);
+  let on = 0;
+  for (let i = 0, N = w*h; i < N; i++){ let m = +data[i]; if (!(m >= 0)) m = 0; else if (m > 1) m = 1; SEG.buf[i] = m*255 + .5; if (m > .5) on++; }
+  SEG.w = w; SEG.h = h; SEG.has = true; SEG.at = performance.now(); SEG.dirty = true; SEG.cover = on/(w*h);
+  return true;
+}
+
+/* ---------------- audio: the enlarger switch, the hum, the developer ---------------- */
+let AC = null, bus = null, recDest = null, noiseBuf = null, slosh = null, sndOn = true;
+function initAudio(){
+  if (AC) return; const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
+  AC = new C(); bus = AC.createGain(); bus.gain.value = .6; bus.connect(AC.destination);
+  try { recDest = AC.createMediaStreamDestination(); bus.connect(recDest); } catch (e) { recDest = null; }
+  noiseBuf = AC.createBuffer(1, AC.sampleRate*2, AC.sampleRate); const d = noiseBuf.getChannelData(0);
+  let b = 0; for (let i = 0; i < d.length; i++){ const w = Math.random()*2 - 1; b = .97*b + w*.1; d[i] = b*2.2 + w*.15; }
+  // the developer: a quiet liquid whisper whose level follows your motion
+  const s = AC.createBufferSource(); s.buffer = noiseBuf; s.loop = true;
+  const f = AC.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 620; f.Q.value = .9;
+  const g = AC.createGain(); g.gain.value = 0; s.connect(f); f.connect(g); g.connect(bus); s.start();
+  slosh = { g, f };
+}
+function sndSwitch(){
+  if (!AC || !sndOn) return; const t = AC.currentTime;
+  // click of the switch
+  const s = AC.createBufferSource(); s.buffer = noiseBuf; const f = AC.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = 2400;
+  const g = AC.createGain(); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.5, t + .003); g.gain.exponentialRampToValueAtTime(.0001, t + .06);
+  s.connect(f); f.connect(g); g.connect(bus); s.start(t, Math.random()); s.stop(t + .1);
+  // the lamp hum, 50 Hz and its overtones, swelling then gone
+  const hg = AC.createGain(); hg.gain.setValueAtTime(.0001, t); hg.gain.exponentialRampToValueAtTime(.09, t + .05); hg.gain.exponentialRampToValueAtTime(.0001, t + 1.1);
+  const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 900; hg.connect(lp); lp.connect(bus);
+  [100, 150, 200, 300].forEach((fr, i) => { const o = AC.createOscillator(); o.type = i ? 'sine' : 'sawtooth'; o.frequency.value = fr;
+    const og = AC.createGain(); og.gain.value = [.5, .25, .3, .12][i]; o.connect(og); og.connect(hg); o.start(t); o.stop(t + 1.2); });
+}
+function sndRoom(){ // the room light: a heavier switch
+  if (!AC || !sndOn) return; const t = AC.currentTime;
+  const s = AC.createBufferSource(); s.buffer = noiseBuf; const f = AC.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 1500; f.Q.value = 1.4;
+  const g = AC.createGain(); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.6, t + .004); g.gain.exponentialRampToValueAtTime(.0001, t + .09);
+  s.connect(f); f.connect(g); g.connect(bus); s.start(t, Math.random()); s.stop(t + .12);
+}
+
+/* ---------------- modes, flash ---------------- */
+// plain → opening (safelight, develop, flash) → on → closing (room light) → plain
+let mode = 'plain', modeT = 0, flashT = -1e9, flashes = 0, devK = 1;
+function setMode(on){
+  const now = performance.now();
+  if (on && (mode === 'plain' || mode === 'closing')){ mode = 'opening'; modeT = now; clearPaper = true; sndRoom(); }
+  else if (!on && (mode === 'on' || mode === 'opening')){ mode = 'closing'; modeT = now; sndRoom(); }
+  $('mode').textContent = on ? '素のカメラ' : '暗室へ';
+  $('flash').disabled = !on;
+}
+let burnReq = 0, clearPaper = false;
+function flash(){
+  if (mode !== 'on') return false;
+  const now = performance.now(); if (now - flashT < 450) return false;
+  flashT = now; flashes++; burnReq = 1; sndSwitch(); return true;
+}
+
+/* ---------------- frame ---------------- */
+let lastT = performance.now(), tStart = performance.now(), fps = 30, frameNo = 0, shotReq = false;
+let lo = .12, hi = .85, motion = 0, cover = 0, statAt = 0;
+const tc = TONES.map(t => t.stops.map(hex));
+function frame(now){
+  requestAnimationFrame(frame);
+  let dt = (now - lastT)/1000; lastT = now; if (!(dt > 0)) dt = 1/60; const pdt = Math.min(dt, .1);
+  fps += (1/Math.max(dt, 1e-3) - fps)*.05; frameNo++;
+  if (!camOK || !PR){ return; }
+  updateCrop(); segment(now); listenClap();
+  // upload camera + mask
+  if (vid.readyState >= 2){ gl.bindTexture(gl.TEXTURE_2D, texCam); try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, vid); } catch (e) {} }
+  if (SEG.dirty){ SEG.dirty = false; gl.bindTexture(gl.TEXTURE_2D, texMask); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, SEG.w, SEG.h, 0, gl.RED, gl.UNSIGNED_BYTE, SEG.buf); }
+  const segOK = SEG.has && (external || now - SEG.at < 1500);
+  const T = (now - tStart)/1000;
+  // mode timeline
+  let fx = 0, safe = 0, dev = 1, white = 0, neg = 0, ripple = 0, burn = 0;
+  const mt = (now - modeT)/1000;
+  if (mode === 'opening'){
+    // 0–.7 s: the safelight falls; .7–2.6 s: the image develops out of the white paper; 2.6 s: the light flicks on
+    fx = smooth(.55, .8, mt); safe = smooth(0, .5, mt); dev = smooth(.75, 2.6, mt); ripple = fx*(1 - smooth(2.2, 2.8, mt))*1.2;
+    if (mt >= 2.6 && flashT < modeT){ flashT = now; burnReq = 1; sndSwitch(); }
+    if (mt >= 2.6) safe = 1 - smooth(2.6, 2.75, mt);
+    if (mt >= 3.4) mode = 'on';
+  } else if (mode === 'on'){ fx = 1; }
+  else if (mode === 'closing'){
+    fx = 1 - smooth(.25, .9, mt); white = Math.sin(clamp(mt/.9, 0, 1)*Math.PI)*.92;
+    if (mt >= .9) mode = 'plain';
+  }
+  if (tone === 2 && mode !== 'plain') safe = Math.max(safe, 1);
+  const ft = (now - flashT)/1000;
+  if (ft >= 0 && ft < 1.2 && (mode === 'on' || mode === 'opening')){
+    white = Math.max(white, ft < .05 ? .7 : .7*Math.exp(-(ft - .05)*14));
+    neg = ft < .14 ? .92 : Math.max(0, .92*Math.exp(-(ft - .14)*4.2));
+  }
+  ripple = Math.max(ripple, Math.min(1, motion*1.4)*.35);
+  if (burnReq){ burn = 1; burnReq = 0; }
+  // sound follows motion
+  if (slosh && AC){ const k = sndOn && mode !== 'plain' ? Math.min(.12, motion*.35) : 0; slosh.g.gain.setTargetAtTime(k, AC.currentTime, .15); }
+
+  if (mode !== 'plain'){
+    // 1. prep
+    const A = F.prep[pi], Bp = F.prep[pi ^ 1];
+    const pp = PR.prep; use(pp, A);
+    bindT(pp, 'uCam', 0, texCam); bindT(pp, 'uMask', 1, texMask); bindT(pp, 'uPrev', 2, Bp.t);
+    gl.uniform4f(pp.U.uCrop, crop[0], crop[1], crop[2], crop[3]); gl.uniform1f(pp.U.uMirror, mirrored() ? 1 : 0);
+    gl.uniform1f(pp.U.uHasMask, segOK ? 1 : 0); gl.uniform1f(pp.U.uMaskK, 1 - Math.exp(-pdt*14)); gl.uniform1f(pp.U.uDt, pdt);
+    draw();
+    // 2. blurs: small (edges), large (halo, inner lines)
+    blurPass(A, F.tmp, F.b1, Math.max(.6, gw/400*1.1));
+    blurPass(F.b1, F.tmp2, F.b2h, 1.4); blurPass(F.b2h, F.tmp2, F.b2, 2.6);
+    // 3. ghost / latent images
+    const g0 = F.ghost[gi], g1 = F.ghost[gi ^ 1], gp = PR.ghost; use(gp, g1);
+    if (clearPaper){ gl.clearColor(0, 0, 0, 1); gl.bindFramebuffer(gl.FRAMEBUFFER, g0.f); gl.clear(gl.COLOR_BUFFER_BIT); gl.bindFramebuffer(gl.FRAMEBUFFER, g1.f); clearPaper = false; }
+    bindT(gp, 'uOld', 0, g0.t); bindT(gp, 'uPrep', 1, A.t); bindT(gp, 'uPrepPrev', 2, Bp.t); bindT(gp, 'uBlur', 3, F.b1.t);
+    gl.uniform1f(gp.U.uDt, pdt); gl.uniform1f(gp.U.uDecay, .9 - .72*P.trail); gl.uniform1f(gp.U.uDrift, .028 + .03*P.trail);
+    gl.uniform1f(gp.U.uTime, T); gl.uniform1f(gp.U.uFlashBurn, burn); gl.uniform1f(gp.U.uFx, mode === 'on' ? 1 : dev*fx); gl.uniform1f(gp.U.uLw, P.lw);
+    draw(); gi ^= 1;
+    // 4. stats (auto levels on the person, overall motion) — read back a few times a second
+    if (now - statAt > 160){
+      statAt = now; use(PR.stat, F.stat); bindT(PR.stat, 'uSrc', 0, A.t); draw();
+      gl.readPixels(0, 0, F.stat.w, F.stat.h, gl.RGBA, gl.UNSIGNED_BYTE, statBuf); readStats(segOK);
+    }
+    pi ^= 1;
+  }
+  // 5. final
+  const fp = PR.fin; use(fp, null);
+  bindT(fp, 'uCam', 0, texCam); bindT(fp, 'uPrep', 1, F.prep[pi ^ 1].t); bindT(fp, 'uBlur', 2, F.b1.t); bindT(fp, 'uBlur2', 3, F.b2.t); bindT(fp, 'uGhost', 4, F.ghost[gi].t);
+  gl.uniform4f(fp.U.uCrop, crop[0], crop[1], crop[2], crop[3]); gl.uniform2f(fp.U.uSim, gw, gh);
+  gl.uniform1f(fp.U.uMirror, mirrored() ? 1 : 0); gl.uniform1f(fp.U.uFx, fx); gl.uniform1f(fp.U.uLo, lo); gl.uniform1f(fp.U.uHi, hi);
+  gl.uniform1f(fp.U.uRev, P.rev); gl.uniform1f(fp.U.uNeg, neg); gl.uniform1f(fp.U.uTime, T); gl.uniform1f(fp.U.uGrain, P.grain*2);
+  gl.uniform1f(fp.U.uLw, P.lw); gl.uniform1f(fp.U.uDev, mode === 'opening' ? dev : 1); gl.uniform1f(fp.U.uSafe, safe); gl.uniform1f(fp.U.uRipple, ripple);
+  gl.uniform1f(fp.U.uWhite, white); gl.uniform1f(fp.U.uSegOK, segOK ? 1 : 0); gl.uniform1f(fp.U.uMotion, motion); gl.uniform1f(fp.U.uSc, Math.max(1, S/900));
+  const c = tc[tone], s = tc[2];
+  ['uC0', 'uC1', 'uC2', 'uC3'].forEach((k, i) => gl.uniform3fv(fp.U[k], c[i]));
+  ['uS0', 'uS1', 'uS2', 'uS3'].forEach((k, i) => gl.uniform3fv(fp.U[k], s[i]));
+  draw();
+  if (shotReq){ shotReq = false; saveShot(); }
+}
+const hist = new Uint32Array(64);
+function readStats(segOK){
+  hist.fill(0); let cnt = 0, mot = 0, cov = 0; const N = statBuf.length >> 2;
+  for (let i = 0; i < N; i++){
+    const L = statBuf[i*4]/255, M = statBuf[i*4 + 1]/255; mot += statBuf[i*4 + 2]/255; cov += M;
+    if (!segOK || M > .5){ hist[Math.min(63, L*64 | 0)]++; cnt++; }
+  }
+  motion += (mot/N*5 - motion)*.35; cover = cov/N;
+  if (cnt > 12){
+    let acc = 0, l = 0, h = 63; const a = cnt*.03, b = cnt*.985;
+    for (let k = 0; k < 64; k++){ acc += hist[k]; if (acc < a) l = k; if (acc < b) h = k; }
+    let tl = l/64, th = (h + 1)/64; if (th - tl < .25){ const m = (tl + th)/2; tl = m - .125; th = m + .125; }
+    lo += (tl - lo)*.25; hi += (th - hi)*.25;
+  }
+}
+
+/* ---------------- clap to expose (optional, uses the microphone) ---------------- */
+let clapOn = false, micStream = null, an = null, abuf = null, aAvg = .01, clapAt = 0;
+async function toggleClap(){
+  const b = $('clap');
+  if (clapOn){ clapOn = false; if (micStream) micStream.getTracks().forEach(t => t.stop()); micStream = null; an = null; b.textContent = '拍手で露光 切'; b.classList.remove('on'); return; }
+  try {
+    initAudio(); if (AC && AC.state === 'suspended') AC.resume().catch(() => {});
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, video: false });
+    const src = AC.createMediaStreamSource(micStream); an = AC.createAnalyser(); an.fftSize = 1024; src.connect(an); abuf = new Float32Array(an.fftSize);
+    clapOn = true; b.textContent = '拍手で露光 入'; b.classList.add('on'); say('手を一度たたくと、灯りが一瞬つきます', 2500);
+  } catch (e) { say('マイクを使えませんでした：' + (e && (e.message || e.name) || e), 3500); }
+}
+function listenClap(){
+  if (!clapOn || !an) return;
+  an.getFloatTimeDomainData(abuf); let s = 0, pk = 0;
+  for (let i = 0; i < abuf.length; i++){ const v = abuf[i]; s += v*v; const a = v < 0 ? -v : v; if (a > pk) pk = a; }
+  const rms = Math.sqrt(s/abuf.length), now = performance.now();
+  if (rms > .08 && pk > .4 && rms > aAvg*6 && now - clapAt > 900){ clapAt = now; flash(); }
+  aAvg += (rms - aAvg)*.05;
+}
+
+/* ---------------- UI ---------------- */
+function setTone(i){
+  tone = clamp(i | 0, 0, TONES.length - 1);
+  document.querySelectorAll('#tones .btn').forEach(x => x.classList.toggle('on', +x.dataset.t === tone));
+  document.documentElement.style.setProperty('--acc', TONES[tone].acc);
+}
+(function tones(){
+  const box = $('tones');
+  TONES.forEach((t, i) => {
+    const b = document.createElement('button'); b.className = 'btn'; b.dataset.t = i;
+    const sw = document.createElement('span'); sw.className = 'sw';
+    t.stops.forEach(c => { const it = document.createElement('i'); it.style.background = c; sw.appendChild(it); });
+    const lb = document.createElement('span'); lb.className = 'lb'; lb.textContent = t.id;
+    b.appendChild(sw); b.appendChild(lb); b.onclick = () => setTone(i); box.appendChild(b);
+  });
+  setTone(0);
+})();
+$('go').onclick = async () => {
+  $('go').disabled = true; $('err').textContent = '';
+  try { initAudio(); if (AC && AC.state === 'suspended') AC.resume().catch(() => {}); } catch (e) { console.warn(e); }
+  try { if (!PR){ initGL(); resize(); } } catch (e) { $('err').textContent = 'この端末では描画できませんでした：' + (e && e.message || e); $('go').disabled = false; return; }
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  $('mode').textContent = '暗室へ'; $('flash').disabled = true;
+  say('暗室の灯りを落とします…', 1500);
+  setTimeout(() => setMode(true), 1100);
+  if (!segmenter && !segFailed) initSeg();
+};
+$('mode').onclick = () => setMode(!(mode === 'on' || mode === 'opening'));
+$('flash').onclick = () => flash();
+cv.addEventListener('pointerdown', () => { if (!$('panel').classList.contains('hide')){ $('panel').classList.add('hide'); return; } flash(); });
+addEventListener('keydown', e => { if (e.code === 'Space'){ e.preventDefault(); flash(); } });
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  lastVT = -1; SEG.has = false; clearPaper = true;
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+['rev', 'trail', 'lw', 'grain'].forEach(k => { $(k).oninput = e => { P[k] = +e.target.value; }; });
+$('clap').onclick = () => toggleClap();
+$('snd').onclick = e => { sndOn = !sndOn; e.currentTarget.textContent = sndOn ? '音 あり' : '音 なし'; };
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'anshitsu_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording'){ mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder){ say('このブラウザでは録画できません', 3000); return; }
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracks), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err){ say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'anshitsu_' + Date.now() + '.' + ext;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+addEventListener('resize', () => resize());
+if (gl) gl.canvas.addEventListener('webglcontextrestored', () => { PR = null; try { initGL(); resize(); } catch (e) {} });
+
+/* test hook: feed masks as the segmenter would, read state, sample the screen */
+window.__anshitsu = {
+  mask: (data, w, h) => { external = true; return ingestMask(data, w, h); },
+  state: () => ({ mode, mt: +((performance.now() - modeT)/1000).toFixed(2), tone: TONES[tone].id, flashes, motion: +motion.toFixed(3), cover: +cover.toFixed(3), lo: +lo.toFixed(3), hi: +hi.toFixed(3),
+    seg: !!segmenter, segFailed, external, fps: +fps.toFixed(1), sim: [gw, gh], canvas: [W, H] }),
+  sample: (x, y) => { const px = new Uint8Array(4); gl.readPixels(clamp(x*W | 0, 0, W - 1), clamp((1 - y)*H | 0, 0, H - 1), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); return [px[0], px[1], px[2]]; },
+  setMode, flash, setTone, set: (k, v) => { P[k] = v; },
+};
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
