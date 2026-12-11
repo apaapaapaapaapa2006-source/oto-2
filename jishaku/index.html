@@ -1,0 +1,906 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<title>JISHAKU ─ 磁石とテレビ</title>
+<meta name="description" content="JISHAKU ─ 磁石とテレビ。あなたが暗い部屋のブラウン管に映り、手を近づけると手が磁石になって映像がねじれ、光の帯の渦になる。磁石の跡には虹色の色むらが残り、タップか拍手で消磁すると画面がぶるんと震えて消える。">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<!--
+  JISHAKU ─ 磁石とテレビ（2026-12-12）
+
+  ONE LINE   黒い部屋に一台のブラウン管が光り、映ったあなたが手の磁石でねじられて光の帯の渦になる。
+             磁石を当てた跡には虹色の色むらが輪になって焼き残り、消磁の一撃で画面がぶるんと震えて澄む。
+  REFERENCE  ナム・ジュン・パイク「マグネット TV」（1965、ホイットニー美術館蔵）── 白黒テレビの上に馬蹄形の磁石を
+             置き、走査線をねじ曲げて抽象の光の帯にした作品。それと、カラーブラウン管に磁石を近づけたときに
+             出る本物の色むら（シャドウマスクの帯磁）と、電源を入れたときの「ボン」という消磁。
+  MAIN       手が磁石になり、ブラウン管の映像をねじる（磁石の真下ほど強く回る渦。左手が N、右手が S で逆回り）。
+  LAYERS     1 磁力：手が画面に近いほど強く、大きい磁石。両手を寄せると逆向きの渦がつながって S 字の帯になる。
+               画面を指でなぞっても磁石になる。速く振った手のまわりは走査線が裂けて横にずれる。
+             2 帯磁の色むら：磁石を当てたところのシャドウマスクが帯磁して、虹色の輪のむらが残りつづける。
+             3 消磁（タップ・拍手・「消磁」）：ボンという音とともに画面がぶるんと震え、虹が渦を巻いて流れて消える。
+             4 ブラウン管：走査線（明るいほど太くなるビーム）、アパーチャーグリル、ガラスのふくらみと丸い角、
+               にじみ、残光、ガラスに映る窓の光、信号のにじみと砂嵐。
+             5 三本の管：1965（白黒・青白い燐光、色むらの代わりに残光が長い）／ TRINITRON（カラー）／
+               SYNTH（パイク＝阿部のビデオシンセサイザーのような偽色）。
+             6 切り替え：素のカメラ → 暗転して中央に光の点、横一本の線、縦に開いて映像、同時に電源投入の消磁。
+               戻すときは映像が横一本に潰れ、点になって消える。
+             7 音：ブラウン管の唸り、磁力で太くなるうなり、裂けたときの砂嵐、消磁のボン、電源の音。
+  PALETTE    黒 #000 ／ ガラスの黒 #0b0d10 ／ 燐光 #dfe8ff ／ 色むらは虹（カラー管のときだけ）
+  TYPE       Anybody（題、幅を引き伸ばした細字）／ Kode Mono（小さな記載）／ BIZ UDGothic（日本語）
+  MOTION     静かに立てばただのテレビの中のあなた。手を出した瞬間に渦が巻き、動かすほど帯が伸びて色むらが増える。
+             一撃は消磁だけ。
+  TECH       WebGL2。手は MediaPipe HandLandmarker（2 手、動的 import）。読めないときは画面を指でなぞる。
+             帯磁の分布は CPU の小さな格子で持ち、毎フレーム小さなテクスチャで渡す。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anybody:wdth,wght@50..150,100..900&family=Kode+Mono:wght@400;500&family=BIZ+UDGothic&display=swap">
+<style>
+  :root{--ink:#e7ecf5;--dim:rgba(231,236,245,.55);--line:rgba(231,236,245,.17);--glass:rgba(6,7,9,.6);--acc:#dfe8ff}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:#000;color:var(--ink);overflow:hidden;font-family:"BIZ UDGothic","Hiragino Sans",sans-serif;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #cv{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block;background:#000}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  .btn{appearance:none;border:1px solid var(--line);background:var(--glass);color:var(--ink);font:inherit;font-size:12px;letter-spacing:.1em;
+    height:36px;padding:0 14px;border-radius:0;cursor:pointer;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);transition:border-color .3s,color .3s}
+  .btn:hover{border-color:rgba(231,236,245,.45)}
+  .btn.on{border-color:var(--acc);color:var(--acc)}
+  .btn:disabled{opacity:.35;cursor:default}
+  .mono{font-family:"Kode Mono",ui-monospace,monospace;letter-spacing:.08em}
+  #head{position:fixed;left:calc(env(safe-area-inset-left) + 18px);top:calc(env(safe-area-inset-top) + 14px);z-index:3;pointer-events:none;display:none;
+    mix-blend-mode:screen}
+  .live #head{display:block}
+  #head .t{font-family:"Anybody",sans-serif;font-weight:200;font-stretch:150%;font-variation-settings:"wdth" 150;font-size:20px;letter-spacing:.22em;line-height:1}
+  #head .s{font-family:"Kode Mono",monospace;font-size:10px;letter-spacing:.2em;color:var(--dim);margin-top:7px}
+  .tb{position:fixed;top:calc(env(safe-area-inset-top) + 12px);z-index:3;display:none}
+  .live .tb{display:inline-flex;align-items:center}
+  #gear{right:calc(env(safe-area-inset-right) + 16px);width:38px;padding:0;justify-content:center;font-size:15px}
+  #flip{right:calc(env(safe-area-inset-right) + 62px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:7px;align-items:center;z-index:3;
+    padding:0 12px calc(env(safe-area-inset-bottom) + 16px);flex-wrap:wrap}
+  .live #bar{display:flex}
+  #rec.on{color:#ff5a4a;border-color:#ff5a4a}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 16px);top:calc(env(safe-area-inset-top) + 58px);z-index:3;width:min(292px,calc(100vw - 32px));
+    background:rgba(5,6,8,.82);border:1px solid var(--line);padding:16px 16px 12px;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+    transition:opacity .3s;max-height:calc(100dvh - 160px);overflow:auto}
+  #panel.hide{opacity:0;pointer-events:none}
+  #panel h4{margin:0 0 9px;font-weight:400;font-size:10px;letter-spacing:.3em;color:var(--dim)}
+  #panel label{display:block;font-size:11px;letter-spacing:.12em;margin:12px 0 2px;color:var(--dim)}
+  #panel input[type=range]{width:100%;accent-color:#cfd8ea}
+  #panel .row{display:flex;gap:6px;margin-top:6px}
+  #panel .row .btn{flex:1;height:34px;font-size:11px;padding:0 4px}
+  #tubes .btn{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;height:52px}
+  #tubes .sw{display:flex;width:44px;height:8px}
+  #tubes .sw i{flex:1}
+  #tubes .lb{font-family:"Kode Mono",monospace;font-size:10px;letter-spacing:.06em}
+  #panel .note{font-size:10.5px;line-height:1.9;color:var(--dim);margin-top:12px}
+  #say{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:4;pointer-events:none;text-align:center;white-space:pre-line;
+    font-size:13px;letter-spacing:.16em;line-height:2;color:var(--ink);text-shadow:0 0 16px #000,0 0 4px #000;opacity:0;transition:opacity .5s}
+  #say.show{opacity:1}
+  #start{position:fixed;inset:0;z-index:5;display:flex;align-items:center;justify-content:center;padding:24px;
+    background:radial-gradient(80% 60% at 50% 45%,#11151c 0%,#050608 62%,#000 100%)}
+  #start .in{max-width:560px;text-align:center}
+  #start h1{margin:0;font-family:"Anybody",sans-serif;font-weight:150;font-stretch:150%;font-variation-settings:"wdth" 150;
+    font-size:clamp(34px,10vw,72px);letter-spacing:.14em;margin-right:-.14em;line-height:1;white-space:nowrap;text-shadow:0 0 22px rgba(190,210,255,.35)}
+  #start .sub{margin-top:16px;font-family:"Kode Mono",monospace;font-size:11px;letter-spacing:.5em;color:var(--dim)}
+  #start .rule{width:56px;height:1px;background:var(--ink);opacity:.45;margin:28px auto}
+  #start p{font-size:13px;line-height:2.1;letter-spacing:.06em;margin:0 0 6px}
+  #start .ref{font-family:"Kode Mono",monospace;font-size:11px;color:var(--dim);letter-spacing:.06em;margin-top:10px}
+  #go{margin-top:28px;height:46px;padding:0 36px;font-family:"Kode Mono",monospace;font-size:13px;letter-spacing:.4em}
+  #err{margin-top:18px;font-size:12px;line-height:1.9;color:#ff8a70;white-space:pre-line;min-height:1em}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<div id="head"><div class="t">JISHAKU</div><div class="s">MAGNET · TV</div></div>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<div id="bar">
+  <button class="btn" id="mode">素のカメラ</button>
+  <button class="btn" id="degauss">消磁</button>
+  <button class="btn mono" id="rec">● REC</button>
+  <button class="btn" id="shot">◉ 保存</button>
+</div>
+<div id="panel" class="hide">
+  <h4>ブラウン管</h4>
+  <div class="row" id="tubes"></div>
+  <label for="mag">磁力</label><input id="mag" type="range" min="0" max="1" step="0.01" value="0.6">
+  <label for="lines">走査線</label><input id="lines" type="range" min="0" max="1" step="0.01" value="0.5">
+  <label for="glow">残光</label><input id="glow" type="range" min="0" max="1" step="0.01" value="0.45">
+  <label for="stain">色むら</label><input id="stain" type="range" min="0" max="1" step="0.01" value="0.6">
+  <label for="room">部屋の明るさ</label><input id="room" type="range" min="0" max="1" step="0.01" value="0.25">
+  <div class="row"><button class="btn" id="clap">拍手で消磁 切</button><button class="btn" id="snd">音 あり</button></div>
+  <div class="note">手が磁石になります（画面の左の手が N、右の手が S）。画面を指でなぞっても磁石になります。<br>タップ・拍手・「消磁」で色むらが消えます。</div>
+</div>
+<div id="say"></div>
+<div id="start"><div class="in">
+  <h1>JISHAKU</h1>
+  <div class="sub">磁石とテレビ</div>
+  <div class="rule"></div>
+  <p>あなたがブラウン管に映る。<br>手を近づけると、手が磁石になって映像がねじれる。</p>
+  <p>磁石の跡には色のむらが残る。タップで消磁。</p>
+  <div class="ref">— Nam June Paik, Magnet TV, 1965</div>
+  <button class="btn" id="go">POWER</button>
+  <div id="err"></div>
+</div></div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const cv = $('cv'), vid = $('vid');
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const smooth = (a, b, t) => { const x = clamp((t - a)/(b - a), 0, 1); return x*x*(3 - 2*x); };
+const fin = v => typeof v === 'number' && isFinite(v);
+let sayT = 0;
+function say(s, ms){ const e = $('say'); clearTimeout(sayT); if (!s){ e.classList.remove('show'); return; } e.textContent = s; e.classList.add('show'); if (ms) sayT = setTimeout(() => e.classList.remove('show'), ms); }
+
+/* ---------------- tubes ---------------- */
+const TUBES = [
+  { id: '1965',      sw: ['#000000', '#3b4352', '#a9b6d4', '#eef3ff'], acc: '#dfe8ff', ph: [.84, .9, 1.0],  pers: 3.2 },
+  { id: 'TRINITRON', sw: ['#ff3b5c', '#ffd23f', '#3ddc84', '#3a7bff'], acc: '#f2efe8', ph: [1, 1, 1],       pers: 9 },
+  { id: 'SYNTH',     sw: ['#05021a', '#2e1a8a', '#ff3d7f', '#ffe9d6'], acc: '#ff6f9c', ph: [1, 1, 1],       pers: 6 },
+];
+let tube = 1;
+const P = { mag: .6, lines: .5, glow: .45, stain: .6, room: .25 };
+
+/* ---------------- GL ---------------- */
+const gl = cv.getContext('webgl2', { alpha: false, antialias: false, preserveDrawingBuffer: true, premultipliedAlpha: false });
+let W = 2, H = 2, S = 2, dpr = 1, gw = 8, gh = 8;
+const VS = `#version 300 es
+in vec2 p; void main(){ gl_Position = vec4(p, 0., 1.); }`;
+const HEAD = `#version 300 es
+precision highp float;
+uniform vec2 uRes;
+out vec4 o;
+const vec3 LUMA = vec3(.299, .587, .114);
+vec2 UV(){ return vec2(gl_FragCoord.x/uRes.x, 1. - gl_FragCoord.y/uRes.y); }
+vec4 T(sampler2D t, vec2 uv){ return texture(t, vec2(uv.x, 1. - uv.y)); }
+float hash(vec2 p){ vec3 q = fract(vec3(p.xyx)*vec3(.1031, .1030, .0973)); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y)*q.z); }
+vec3 hsv(float h, float s, float v){ vec3 k = clamp(abs(fract(h + vec3(0., 2./3., 1./3.))*6. - 3.) - 1., 0., 1.); return v*mix(vec3(1.), k, s); }
+`;
+// 1. the signal: camera through the magnets, the tube's colour, the stains, persistence (max with the decayed previous frame)
+const FS_SIG = HEAD + `
+uniform sampler2D uCam, uM, uPrev, uMask; uniform vec4 uCrop; uniform float uMirror, uTime, uTube, uStainK, uDegT, uPers, uMagK, uHasMask, uBg;
+uniform vec4 uMag[3]; uniform vec4 uMagV[3];
+uniform vec3 uS0, uS1, uS2, uS3;
+vec3 cam(vec2 su){
+  if (su.x < 0. || su.x > 1. || su.y < 0. || su.y > 1.) return vec3(0.);
+  float u = uMirror > .5 ? 1. - su.x : su.x;
+  return texture(uCam, uCrop.xy + vec2(u, su.y)*uCrop.zw).rgb;
+}
+float msk(vec2 su){
+  if (su.x < 0. || su.x > 1. || su.y < 0. || su.y > 1.) return 0.;
+  float u = uMirror > .5 ? 1. - su.x : su.x;
+  return texture(uMask, uCrop.xy + vec2(u, su.y)*uCrop.zw).r;
+}
+vec3 ramp(float t){ t = clamp(t, 0., 1.); return t < .38 ? mix(uS0, uS1, t/.38) : t < .72 ? mix(uS1, uS2, (t - .38)/.34) : mix(uS2, uS3, (t - .72)/.28); }
+vec2 rot(vec2 d, float a){ float c = cos(a), s = sin(a); return vec2(c*d.x - s*d.y, s*d.x + c*d.y); }
+void main(){
+  vec2 uv = UV();
+  vec2 sc = uRes/min(uRes.x, uRes.y);
+  vec2 p = uv*sc;
+  float tear = 0.;
+  // the magnets: the beam is turned around each pole (the field's radial part pushes the electrons sideways)
+  for (int i = 0; i < 3; i++){
+    vec4 m = uMag[i]; if (abs(m.z) < .002) continue;
+    vec2 c = m.xy*sc, d = p - c; float r2 = dot(d, d)/(m.w*m.w);
+    float f = 1./((1. + r2)*(1. + r2));
+    float phi = m.z*uMagK*f;
+    d = rot(d, -phi);
+    d *= 1. - .22*clamp(m.z, -1., 1.)*f;
+    p = c + d;
+    float dy = (uv.y - m.y)*sc.y/(m.w*1.6);
+    tear += uMagV[i].x*abs(m.z)*exp(-dy*dy);
+  }
+  // degauss: the whole raster wobbles and settles
+  vec2 cc = .5*sc, dc = p - cc;
+  float de = uDegT >= 0. ? exp(-uDegT*2.3) : 0.;
+  if (de > .002){
+    dc = rot(dc, de*.42*sin(uDegT*46.)*(.35 + length(dc)));
+    p = cc + dc;
+    p.x += de*.018*sin(uv.y*37. + uDegT*70.);
+  }
+  // torn lines where a magnet is swung fast
+  float line = floor(uv.y*260.);
+  float tj = (hash(vec2(line, floor(uTime*24.))) - .5);
+  p.x += tj*clamp(tear, 0., 1.5)*.09 + (hash(vec2(line*1.7, floor(uTime*12.))) - .5)*.0012;
+  vec2 su = p/sc;
+  // the composite signal: sharp luma, smeared chroma, a little ringing
+  vec2 px = vec2(1./uRes.x, 0.);
+  vec3 c0 = cam(su), cl = cam(su - px*2.), cr = cam(su + px*2.), cl2 = cam(su - px*5.);
+  float Y = dot(c0, LUMA), Yb = dot(cl + cr, LUMA)*.5;
+  Y += (Y - Yb)*.55;
+  vec3 ch = (c0 + cl + cr + cl2)*.25; ch -= dot(ch, LUMA);
+  // the person is lit, the room falls away into the dark of the tube
+  float mk = uHasMask > .5 ? smoothstep(.2, .8, msk(su)) : 1.;
+  float lift = mix(uBg, 1., mk);
+  float Yt = smoothstep(.03, .97, Y); Yt = pow(Yt, 1.2)*.94*lift;
+  vec3 col;
+  if (uTube < .5){ col = vec3(Yt); }
+  else if (uTube < 1.5){ col = max(vec3(0.), Yt + ch*1.1*lift*(.35 + .65*Yt/max(lift, .05)))*vec3(1.02, 1., .97); }
+  else { col = ramp(pow(Yt, 1.15)*1.08); col += vec3(1.)*smoothstep(.12, .3, abs(Y - Yb))*.15*lift; }
+  // the magnetised mask: colour stains (colour tubes) or dark scars (mono)
+  vec4 mm = texture(uM, uv);
+  vec2 mv = mm.rg*2. - 1.; float ma = clamp(length(mv), 0., 1.);
+  float lum = dot(col, LUMA);
+  if (uTube > .5){
+    vec3 st = hsv(atan(mv.y, mv.x)/6.2831853 + .5, .6, 1.);
+    float k = smoothstep(.03, .85, ma)*uStainK;
+    col *= mix(vec3(1.), st*1.75, k);
+    col += st*k*.035;
+  } else {
+    col *= 1. - .3*smoothstep(.05, .9, ma)*uStainK;
+  }
+  // degauss rainbow, swirling out and fading
+  if (de > .002){
+    float h = atan(dc.y, dc.x)/6.2831853 + uDegT*2.7 + length(dc)*1.4;
+    if (uTube > .5) col *= mix(vec3(1.), hsv(fract(h), .65, 1.)*1.8, de*.75);
+    else col *= 1. + de*.7*sin(length(dc)*34. - uDegT*42.);
+  }
+  // snow
+  col += (hash(gl_FragCoord.xy + fract(uTime*7.31)*vec2(311., 177.)) - .5)*(.045 + .25*clamp(tear, 0., 1.));
+  col = clamp(col, 0., 1.4);
+  vec3 prev = T(uPrev, uv).rgb;
+  o = vec4(max(col, prev*uPers), 1.);
+}`;
+const FS_BLUR = HEAD + `
+uniform sampler2D uSrc; uniform vec2 uDir;
+void main(){
+  vec2 uv = UV(); vec4 a = T(uSrc, uv)*.227027;
+  a += (T(uSrc, uv + uDir*1.3846) + T(uSrc, uv - uDir*1.3846))*.316216;
+  a += (T(uSrc, uv + uDir*3.2308) + T(uSrc, uv - uDir*3.2308))*.070270;
+  o = a;
+}`;
+// 2. the tube: glass curvature, scanlines whose beam swells with brightness, the grille, halation, the glass itself
+const FS_FINAL = HEAD + `
+uniform sampler2D uSig, uBloom, uCam; uniform vec4 uCrop;
+uniform float uMirror, uTube, uLines, uGlow, uTime, uPlain, uTV, uPowX, uPowY, uPowB, uLineGlow, uMask, uCurv, uDpr;
+uniform vec3 uPh;
+float beam(float f, float l){ float w = mix(.2, .44, clamp(l, 0., 1.)); return exp(-f*f/(2.*w*w)); }
+void main(){
+  vec2 uv = UV();
+  float u = uMirror > .5 ? 1. - uv.x : uv.x;
+  vec3 camv = texture(uCam, uCrop.xy + vec2(u, uv.y)*uCrop.zw).rgb;
+  vec2 sc = uRes/min(uRes.x, uRes.y);
+  vec2 cs = (uv - .5)*2.*sc;
+  vec2 cb = cs*(1. + uCurv*dot(cs, cs))*1.012;
+  vec2 tv = cb/sc*.5 + .5;
+  // tube face (rounded rectangle)
+  vec2 b = sc*.996, q = abs(cs) - b + .16;
+  float sd = length(max(q, 0.)) + min(max(q.x, q.y), 0.) - .16;
+  float face = 1. - smoothstep(-.012, .0, sd);
+  // power: the raster's deflection collapses to a line and a dot
+  vec2 pv = (tv - .5)/vec2(max(uPowX, .0005), max(uPowY, .0005)) + .5;
+  float inR = step(0., pv.x)*step(pv.x, 1.)*step(0., pv.y)*step(pv.y, 1.);
+  float N = uLines;
+  float ly = pv.y*N, li = floor(ly), f = ly - li - .5;
+  vec3 s0 = T(uSig, vec2(pv.x, (li + .5)/N)).rgb, sa = T(uSig, vec2(pv.x, (li - .5)/N)).rgb, sb = T(uSig, vec2(pv.x, (li + 1.5)/N)).rgb;
+  float l0 = dot(s0, LUMA), la = dot(sa, LUMA), lb = dot(sb, LUMA);
+  vec3 col = s0*beam(f, l0) + sa*beam(f + 1., la) + sb*beam(f - 1., lb);
+  col *= 1.5;
+  // the grille (colour) or the bare phosphor (mono)
+  if (uTube > .5){
+    float k = mod(floor(gl_FragCoord.x/max(1., floor(uDpr*.75 + .25))), 3.);
+    vec3 g = k < 1. ? vec3(1., .28, .28) : k < 2. ? vec3(.28, 1., .28) : vec3(.28, .28, 1.);
+    col *= mix(vec3(1.), g*1.65, uMask);
+  } else {
+    float l = dot(col, LUMA); col = l*uPh + max(l - .9, 0.)*.6;
+  }
+  vec3 bl = T(uBloom, pv).rgb; if (uTube < .5) bl = dot(bl, LUMA)*uPh;
+  col += bl*uGlow;
+  col *= inR*uPowB;
+  // the beam itself while the raster is collapsed
+  if (uLineGlow > .001){
+    vec2 dp = (tv - .5)*uRes;
+    float hx = uPowX*uRes.x*.5;
+    float gx = exp(-pow(max(abs(dp.x) - hx, 0.)/(3. + 10.*uLineGlow), 2.));
+    float gy = exp(-pow(dp.y/(1.5 + uPowY*uRes.y*.5 + 3.*uLineGlow), 2.));
+    col += uPh*gx*gy*uLineGlow*1.6 + uPh*exp(-length(dp)/(18.*uDpr))*uLineGlow*.35*step(uPowX, .05);
+  }
+  // the glass: not quite black, a soft window reflected in the upper left, darker edges
+  vec2 c = (uv - .5)*2.;
+  col *= 1. - .3*dot(c*vec2(.8, 1.), c*vec2(.8, 1.))*.5;
+  col += vec3(.010, .012, .015)*uTV;
+  vec2 rp = (tv - vec2(.24, .16))*vec2(1., 1.7);
+  col += vec3(.5, .55, .62)*.03*smoothstep(.34, .0, length(rp))*uTV;
+  col *= face;
+  col = mix(camv*uPlain, col, uTV);
+  o = vec4(col, 1.);
+}`;
+function sh(type, src){ const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+function prog(fs){
+  const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'p'); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const U = {}, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++){ const a = gl.getActiveUniform(p, i); U[a.name] = gl.getUniformLocation(p, a.name); }
+  return { p, U };
+}
+let PR = null, texCam = null, texM = null, texMask = null, quad = null;
+function tex(w, h, data){
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+  return t;
+}
+function fbo(w, h){ const t = tex(w, h, null); const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); return { t, f, w, h }; }
+let F = null, si = 0;
+function initGL(){
+  if (!gl) throw new Error('WebGL2 が使えません');
+  PR = { sig: prog(FS_SIG), blur: prog(FS_BLUR), fin: prog(FS_FINAL) };
+  quad = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  texCam = tex(2, 2, new Uint8Array(16));
+  texMask = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, texMask);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([255]));
+}
+function buildTargets(){
+  const del = o => { if (o){ gl.deleteTexture(o.t); gl.deleteFramebuffer(o.f); } };
+  if (F) Object.values(F).forEach(v => Array.isArray(v) ? v.forEach(del) : del(v));
+  const bw = Math.max(8, gw >> 2), bh = Math.max(8, gh >> 2);
+  F = { sig: [fbo(gw, gh), fbo(gw, gh)], t1: fbo(bw, bh), b1: fbo(bw, bh), t2: fbo(bw >> 1, bh >> 1), b2: fbo(bw >> 1, bh >> 1) };
+  for (const s of F.sig){ gl.bindFramebuffer(gl.FRAMEBUFFER, s.f); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); }
+  // the magnetisation grid follows the screen's aspect
+  MW = Math.max(16, Math.round(MG*W/S)); MH = Math.max(16, Math.round(MG*H/S));
+  Mx = new Float32Array(MW*MH); My = new Float32Array(MW*MH); Mbuf = new Uint8Array(MW*MH*4);
+  if (texM) gl.deleteTexture(texM); texM = tex(MW, MH, null);
+}
+function resize(){
+  dpr = Math.min(devicePixelRatio || 1, 2);
+  let w = innerWidth*dpr, h = innerHeight*dpr; const k = Math.min(1, Math.sqrt(2.6e6/(w*h))); w = Math.round(w*k); h = Math.round(h*k);
+  W = Math.max(2, w); H = Math.max(2, h); S = Math.min(W, H); cv.width = W; cv.height = H;
+  const G = 540; gw = Math.max(8, Math.round(G*W/S)); gh = Math.max(8, Math.round(G*H/S));
+  if (gl && PR) buildTargets();
+}
+function use(pr, target){
+  gl.useProgram(pr.p);
+  if (target){ gl.bindFramebuffer(gl.FRAMEBUFFER, target.f); gl.viewport(0, 0, target.w, target.h); gl.uniform2f(pr.U.uRes, target.w, target.h); }
+  else { gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H); gl.uniform2f(pr.U.uRes, W, H); }
+}
+function bindT(pr, name, unit, t){ if (pr.U[name] == null) return; gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(pr.U[name], unit); }
+const draw = () => gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+function blurPass(src, tmp, dst, r){
+  const B = PR.blur;
+  use(B, tmp); bindT(B, 'uSrc', 0, src.t); gl.uniform2f(B.U.uDir, r/tmp.w, 0); draw();
+  use(B, dst); bindT(B, 'uSrc', 0, tmp.t); gl.uniform2f(B.U.uDir, 0, r/dst.h); draw();
+}
+
+/* ---------------- camera ---------------- */
+let facing = 'user', stream = null, camOK = false;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+const mirrored = () => facing === 'user';
+let crop = [0, 0, 1, 1], vidW = 16, vidH = 9;
+function updateCrop(){
+  vidW = vid.videoWidth || 16; vidH = vid.videoHeight || 9;
+  const sc = Math.max(W/vidW, H/vidH), sw = W/sc/vidW, shh = H/sc/vidH;
+  crop = [(1 - sw)/2, (1 - shh)/2, sw, shh];
+}
+
+/* ---------------- hands: MediaPipe HandLandmarker (dynamic import) ---------------- */
+const VISION = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const HAND_MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
+let landmarker = null, handFailed = false, segmenter = null, segFailed = false, lastTs = 0, lastVT = -1, external = false, externalSeg = false, parity = 0;
+const SEG = { buf: null, w: 0, h: 0, has: false, at: -1e9, dirty: false, cover: 0 };
+async function initHands(){
+  let v, fs;
+  try {
+    v = await import(VISION + '/vision_bundle.mjs');
+    fs = await v.FilesetResolver.forVisionTasks(VISION + '/wasm');
+  } catch (e) {
+    console.warn(e); handFailed = segFailed = true;
+    if (!external) say('手の検出を読み込めませんでした（ネット接続を確認）。\n画面を指でなぞると磁石になります。', 7000);
+    return;
+  }
+  try {
+    const so = d => ({ baseOptions: { modelAssetPath: SEG_MODEL, delegate: d }, runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false });
+    try { segmenter = await v.ImageSegmenter.createFromOptions(fs, so('GPU')); } catch (e) { segmenter = await v.ImageSegmenter.createFromOptions(fs, so('CPU')); }
+  } catch (e) { console.warn(e); segFailed = true; }
+  try {
+    const opts = d => ({ baseOptions: { modelAssetPath: HAND_MODEL, delegate: d }, runningMode: 'VIDEO', numHands: 2,
+      minHandDetectionConfidence: .5, minHandPresenceConfidence: .5, minTrackingConfidence: .5 });
+    try { landmarker = await v.HandLandmarker.createFromOptions(fs, opts('GPU')); } catch (e) { landmarker = await v.HandLandmarker.createFromOptions(fs, opts('CPU')); }
+  } catch (e) {
+    console.warn(e); handFailed = true;
+    if (!external) say('手の検出を読み込めませんでした（ネット接続を確認）。\n画面を指でなぞると磁石になります。', 7000);
+  }
+}
+function detect(now){
+  if (!camOK || vid.readyState < 2) return;
+  const useSeg = !!segmenter && !externalSeg, useHand = !!landmarker && !external;
+  if (!useSeg && !useHand) return;
+  const vt = vid.currentTime; if (vt === lastVT) return; lastVT = vt;
+  const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts;
+  parity ^= 1;
+  if (useSeg && (parity || !useHand)){
+    try { segmenter.segmentForVideo(vid, ts, r => { const ms = r && r.confidenceMasks; if (!ms || !ms.length) return;
+      const mk = ms[ms.length - 1]; ingestMask(mk.getAsFloat32Array(), mk.width, mk.height); }); } catch (e) {}
+    return;
+  }
+  let r = null; try { r = landmarker.detectForVideo(vid, ts); } catch (e) { return; }
+  ingestHands(r && r.landmarks, now);
+}
+// a person mask in camera space (not mirrored), 0..1; bad input is ignored, never thrown
+function ingestMask(data, w, h){
+  w = w | 0; h = h | 0;
+  if (!data || !(w > 0) || !(h > 0) || w*h > 4e6 || !(data.length >= w*h)) return false;
+  if (!SEG.buf || SEG.buf.length !== w*h) SEG.buf = new Uint8Array(w*h);
+  let on = 0;
+  for (let i = 0, N = w*h; i < N; i++){ let m = +data[i]; if (!(m >= 0)) m = 0; else if (m > 1) m = 1; SEG.buf[i] = m*255 + .5; if (m > .5) on++; }
+  SEG.w = w; SEG.h = h; SEG.has = true; SEG.at = performance.now(); SEG.dirty = true; SEG.cover = on/(w*h);
+  return true;
+}
+// hands seen this observation, in screen space (0..1, mirrored like the picture); the palm size is in short-edge units
+const seen = [];
+const okPt = p => p && fin(p.x) && fin(p.y) && p.x > -1 && p.x < 2 && p.y > -1 && p.y < 2;
+function toScreen(p){
+  let u = (p.x - crop[0])/crop[2]; const v = (p.y - crop[1])/crop[3]; if (mirrored()) u = 1 - u; return [u, v];
+}
+function ingestHands(list, now){
+  seen.length = 0;
+  if (Array.isArray(list)){
+    for (const lm of list){
+      if (!Array.isArray(lm) || lm.length < 21) continue;
+      const ids = [0, 5, 9, 13, 17]; let ok = true;
+      for (const i of ids) if (!okPt(lm[i])) { ok = false; break; }
+      if (!ok) continue;
+      let sx = 0, sy = 0; for (const i of ids){ sx += lm[i].x; sy += lm[i].y; }
+      const [u, v] = toScreen({ x: sx/5, y: sy/5 });
+      const a = toScreen(lm[0]), b = toScreen(lm[9]);
+      const k = Math.min(W, H), palm = Math.hypot((b[0] - a[0])*W/k, (b[1] - a[1])*H/k);
+      if (!fin(u) || !fin(v) || !fin(palm) || palm <= 0) continue;
+      seen.push({ u, v, palm });
+      if (seen.length === 2) break;
+    }
+  }
+  seen.sort((a, b) => a.u - b.u);
+  handObsAt = now; handObs++;
+  return seen.length;
+}
+let handObsAt = -1e9, handObs = 0, lastObsUsed = -1;
+
+/* ---------------- magnets ---------------- */
+// slot 0/1: hands (left of the picture = N, right = S), slot 2: a finger on the screen
+const mags = [0, 1, 2].map(i => ({ x: .5, y: .5, s: 0, R: .2, sign: i === 1 ? -1 : 1, speed: 0, on: false, lastAt: -1e9 }));
+const ptr = { down: false, id: -1, x: 0, y: 0, t0: 0, x0: 0, y0: 0, moved: false, active: false };
+function updateMagnets(dt, now){
+  // hands: only a new observation moves them; strength follows the observation clock
+  if (handObs !== lastObsUsed){
+    lastObsUsed = handObs;
+    const used = [false, false];
+    for (let j = 0; j < 2; j++){
+      const h = seen.length === 2 ? seen[j] : seen.length === 1 ? (j === 0 ? seen[0] : null) : null;
+      const m = mags[j];
+      if (!h){ continue; }
+      used[j] = true;
+      const tx = clamp(h.u, -.2, 1.2), ty = clamp(h.v, -.2, 1.2);
+      const k = Math.min(W, H), gap = now - m.lastAt;
+      if (m.on && gap < 400){
+        const v = Math.hypot((tx - m.x)*W/k, (ty - m.y)*H/k)/Math.max(gap/1000, 1/120);
+        m.speed += (Math.min(v, 6) - m.speed)*.5;
+      } else { m.speed = 0; m.x = tx; m.y = ty; }
+      m.x += (tx - m.x)*.7; m.y += (ty - m.y)*.7;
+      m.tS = .35 + .65*smooth(.06, .3, h.palm);
+      m.R = clamp(h.palm*1.6, .11, .55);
+      m.on = true; m.lastAt = now;
+    }
+    for (let j = 0; j < 2; j++) if (!used[j] && mags[j].on){ mags[j].on = false; mags[j].speed = 0; }
+  }
+  for (let j = 0; j < 2; j++){
+    const m = mags[j];
+    if (m.on && now - m.lastAt > 450){ m.on = false; m.speed = 0; }   // tracking lost
+    const tgt = m.on ? m.tS : 0;
+    m.s += (tgt - m.s)*(1 - Math.exp(-dt*(m.on ? 9 : 6)));
+    if (!m.on) m.speed *= Math.exp(-dt*8);
+  }
+  // a finger on the screen
+  const pm = mags[2];
+  if (ptr.active){
+    const nx = ptr.x/innerWidth, ny = ptr.y/innerHeight, k = Math.min(innerWidth, innerHeight);
+    const v = Math.hypot((nx - pm.x)*innerWidth/k, (ny - pm.y)*innerHeight/k)/Math.max(dt, 1/120);
+    pm.speed += (Math.min(v, 6) - pm.speed)*.3; pm.x = nx; pm.y = ny; pm.R = .2; pm.on = true;
+  } else { pm.on = false; pm.speed *= Math.exp(-dt*8); }
+  pm.s += ((pm.on ? .8 : 0) - pm.s)*(1 - Math.exp(-dt*(pm.on ? 7 : 6)));
+}
+
+/* ---------------- magnetisation of the mask (CPU grid) ---------------- */
+const MG = 72; let MW = 16, MH = 16, Mx = null, My = null, Mbuf = null, stainAmt = 0;
+function updateMask(dt, degK){
+  const k = Math.min(W, H), sx = W/k, sy = H/k, rate = (.12 + .55*P.stain)*dt;
+  const keep = Math.exp(-dt*(.012 + degK*4.5));
+  let tot = 0;
+  for (let y = 0, i = 0; y < MH; y++){
+    const py = (y + .5)/MH*sy;
+    for (let x = 0; x < MW; x++, i++){
+      const px = (x + .5)/MW*sx;
+      let mx = Mx[i]*keep, my = My[i]*keep;
+      for (let j = 0; j < 3; j++){
+        const m = mags[j]; if (m.s < .02) continue;
+        const dx = px - m.x*sx, dy = py - m.y*sy, r = Math.sqrt(dx*dx + dy*dy) + 1e-4, R = m.R, q = r/R;
+        if (q > 2.4) continue;
+        const w = m.s*Math.exp(-q*q*1.1)*smooth(.15, .55, q)*(1 + m.speed*.4);
+        // the landing error points round the pole: a rainbow ring
+        const a = m.sign*1.1, ux = dx/r, uy = dy/r, ca = Math.cos(a), sa = Math.sin(a);
+        const dirx = ux*ca - uy*sa, diry = ux*sa + uy*ca, room = 1 - Math.min(1, Math.hypot(mx, my))*.85;
+        mx += dirx*w*rate*room; my += diry*w*rate*room;
+      }
+      Mx[i] = mx; My[i] = my; const a2 = Math.hypot(mx, my); tot += a2;
+      Mbuf[i*4] = clamp(mx*127.5 + 127.5, 0, 255); Mbuf[i*4 + 1] = clamp(my*127.5 + 127.5, 0, 255); Mbuf[i*4 + 2] = clamp(a2*255, 0, 255); Mbuf[i*4 + 3] = 255;
+    }
+  }
+  stainAmt = tot/(MW*MH);
+  gl.bindTexture(gl.TEXTURE_2D, texM); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, MW, MH, 0, gl.RGBA, gl.UNSIGNED_BYTE, Mbuf);
+}
+
+/* ---------------- audio ---------------- */
+let AC = null, bus = null, recDest = null, noiseBuf = null, humG = null, buzz = null, snow = null, sndOn = true;
+function initAudio(){
+  if (AC) return; const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
+  AC = new C(); bus = AC.createGain(); bus.gain.value = .6; bus.connect(AC.destination);
+  try { recDest = AC.createMediaStreamDestination(); bus.connect(recDest); } catch (e) { recDest = null; }
+  noiseBuf = AC.createBuffer(1, AC.sampleRate*2, AC.sampleRate); const d = noiseBuf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random()*2 - 1;
+  // the tube's hum
+  humG = AC.createGain(); humG.gain.value = 0; const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 700; humG.connect(lp); lp.connect(bus);
+  [[60, .5], [120, .35], [180, .2], [300, .06]].forEach(([f, g]) => { const o = AC.createOscillator(); o.frequency.value = f; const og = AC.createGain(); og.gain.value = g; o.connect(og); og.connect(humG); o.start(); });
+  // the magnet's growl: a buzzing saw through a resonant band
+  const bo = AC.createOscillator(); bo.type = 'sawtooth'; bo.frequency.value = 60;
+  const bo2 = AC.createOscillator(); bo2.type = 'square'; bo2.frequency.value = 120.7;
+  const bf = AC.createBiquadFilter(); bf.type = 'bandpass'; bf.frequency.value = 240; bf.Q.value = 3;
+  const bg = AC.createGain(); bg.gain.value = 0; const b2g = AC.createGain(); b2g.gain.value = .25;
+  bo.connect(bf); bo2.connect(b2g); b2g.connect(bf); bf.connect(bg); bg.connect(bus); bo.start(); bo2.start();
+  buzz = { g: bg, f: bf, o: bo };
+  // snow when the lines tear
+  const ns = AC.createBufferSource(); ns.buffer = noiseBuf; ns.loop = true; const nf = AC.createBiquadFilter(); nf.type = 'highpass'; nf.frequency.value = 2500;
+  const ng = AC.createGain(); ng.gain.value = 0; ns.connect(nf); nf.connect(ng); ng.connect(bus); ns.start(); snow = { g: ng };
+}
+function env(node, t, peak, att, dec){ node.gain.setValueAtTime(.0001, t); node.gain.exponentialRampToValueAtTime(peak, t + att); node.gain.exponentialRampToValueAtTime(.0001, t + att + dec); }
+function sndDegauss(){
+  if (!AC || !sndOn) return; const t = AC.currentTime;
+  // the thump of the coil, and the mask ringing down
+  const o = AC.createOscillator(); o.frequency.setValueAtTime(62, t); o.frequency.exponentialRampToValueAtTime(38, t + 1.4);
+  const g = AC.createGain(); env(g, t, .7, .012, 1.4); o.connect(g); g.connect(bus); o.start(t); o.stop(t + 1.6);
+  const r = AC.createOscillator(); r.type = 'square'; r.frequency.setValueAtTime(120, t);
+  const trem = AC.createOscillator(); trem.frequency.value = 23; const tg = AC.createGain(); tg.gain.value = 14; trem.connect(tg); tg.connect(r.frequency);
+  const rl = AC.createBiquadFilter(); rl.type = 'lowpass'; rl.frequency.setValueAtTime(900, t); rl.frequency.exponentialRampToValueAtTime(200, t + 1.2);
+  const rg = AC.createGain(); env(rg, t, .12, .02, 1.25); r.connect(rl); rl.connect(rg); rg.connect(bus); r.start(t); trem.start(t); r.stop(t + 1.5); trem.stop(t + 1.5);
+  const n = AC.createBufferSource(); n.buffer = noiseBuf; const nf = AC.createBiquadFilter(); nf.type = 'lowpass'; nf.frequency.value = 420;
+  const ng = AC.createGain(); env(ng, t, .35, .004, .25); n.connect(nf); nf.connect(ng); ng.connect(bus); n.start(t, Math.random()); n.stop(t + .4);
+}
+function sndPowerOn(){
+  if (!AC || !sndOn) return; const t = AC.currentTime;
+  const n = AC.createBufferSource(); n.buffer = noiseBuf; const nf = AC.createBiquadFilter(); nf.type = 'bandpass'; nf.frequency.value = 3200; nf.Q.value = .8;
+  const ng = AC.createGain(); ng.gain.setValueAtTime(.0001, t); ng.gain.exponentialRampToValueAtTime(.12, t + .02); ng.gain.exponentialRampToValueAtTime(.02, t + .3); ng.gain.exponentialRampToValueAtTime(.0001, t + .7);
+  n.connect(nf); nf.connect(ng); ng.connect(bus); n.start(t, Math.random()); n.stop(t + .8);
+}
+function sndPowerOff(){
+  if (!AC || !sndOn) return; const t = AC.currentTime;
+  const o = AC.createOscillator(); o.frequency.setValueAtTime(1400, t); o.frequency.exponentialRampToValueAtTime(70, t + .35);
+  const g = AC.createGain(); env(g, t, .06, .01, .4); o.connect(g); g.connect(bus); o.start(t); o.stop(t + .5);
+}
+
+/* ---------------- modes ---------------- */
+let mode = 'plain', modeT = 0, degT0 = -1e9, degs = 0;
+function setMode(on){
+  const now = performance.now();
+  if (on && (mode === 'plain' || mode === 'closing')){ mode = 'opening'; modeT = now; degFired = false; }
+  else if (!on && (mode === 'on' || mode === 'opening')){ mode = 'closing'; modeT = now; sndPowerOff(); }
+  $('mode').textContent = on ? '素のカメラ' : '⏻ テレビ';
+  $('degauss').disabled = !on;
+}
+let degFired = false;
+function degauss(){
+  if (mode !== 'on' && mode !== 'opening') return false;
+  const now = performance.now(); if (now - degT0 < 700) return false;
+  degT0 = now; degs++; sndDegauss(); return true;
+}
+
+/* ---------------- frame ---------------- */
+let lastT = performance.now(), tStart = performance.now(), fps = 30, shotReq = false;
+const magU = new Float32Array(12), magV = new Float32Array(12);
+function frame(now){
+  requestAnimationFrame(frame);
+  let dt = (now - lastT)/1000; lastT = now; if (!(dt > 0)) dt = 1/60; const pdt = Math.min(dt, .1);
+  fps += (1/Math.max(dt, 1e-3) - fps)*.05;
+  if (!camOK || !PR) return;
+  updateCrop(); detect(now); listenClap();
+  if (vid.readyState >= 2){ gl.bindTexture(gl.TEXTURE_2D, texCam); try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, vid); } catch (e) {} }
+  if (SEG.dirty){ SEG.dirty = false; gl.bindTexture(gl.TEXTURE_2D, texMask); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, SEG.w, SEG.h, 0, gl.RED, gl.UNSIGNED_BYTE, SEG.buf); }
+  const segOK = SEG.has && (externalSeg || now - SEG.at < 1500);
+  const T = (now - tStart)/1000, mt = (now - modeT)/1000;
+  // the power timeline
+  let plain = 1, tvv = 0, powX = 1, powY = 1, powB = 1, lineGlow = 0;
+  if (mode === 'on'){ tvv = 1; }
+  else if (mode === 'opening'){
+    tvv = smooth(0, .16, mt); plain = 1;
+    if (mt < .22){ powX = .0005; powY = .0005; lineGlow = 0; }
+    else if (mt < .48){ const k = smooth(.22, .48, mt); powX = .003 + k*.997; powY = .0015; lineGlow = 1; }
+    else { const k = clamp((mt - .48)/.42, 0, 1), e = 1 - Math.pow(1 - k, 3); powY = .0015 + e*(1 - .0015) + Math.sin(k*Math.PI)*.04; lineGlow = 1 - smooth(.48, .7, mt); powB = 1 + .3*(1 - smooth(.5, 1.3, mt)); }
+    if (mt >= .5 && !degFired){ degFired = true; degT0 = now; degs++; sndDegauss(); }
+    if (mt >= 1.5) mode = 'on';
+  } else if (mode === 'closing'){
+    tvv = 1 - smooth(1.05, 1.45, mt); plain = smooth(1.05, 1.45, mt);
+    if (mt < .24){ const k = smooth(0, .24, mt); powY = 1 - k*.9985; powB = 1 + 1.2*k; lineGlow = smooth(.12, .24, mt); }
+    else if (mt < .46){ const k = smooth(.24, .46, mt); powY = .0015; powX = 1 - k*.997; powB = 2.2; lineGlow = 1; }
+    else { powY = .0015; powX = .003; lineGlow = 1 - smooth(.46, 1.05, mt); powB = 2; }
+    if (mt >= 1.45){ mode = 'plain'; }
+  }
+  const live = mode !== 'plain';
+  updateMagnets(pdt, now);
+  const degK = (now - degT0)/1000 < 1.6 ? 1 : 0;
+  if (live) updateMask(pdt, degK);
+  // sound follows the magnets
+  let ms = 0, tearS = 0; for (const m of mags){ ms += m.s; tearS += m.s*Math.min(1, m.speed*.5); }
+  if (AC){
+    const t = AC.currentTime, on = sndOn && live && mode !== 'closing';
+    humG.gain.setTargetAtTime(on ? .02 : 0, t, .2);
+    buzz.g.gain.setTargetAtTime(on ? Math.min(.11, ms*.06*(.4 + P.mag)) : 0, t, .06);
+    buzz.f.frequency.setTargetAtTime(180 + ms*420, t, .08);
+    snow.g.gain.setTargetAtTime(on ? Math.min(.07, tearS*.05) : 0, t, .05);
+  }
+  if (live){
+    for (let j = 0; j < 3; j++){
+      const m = mags[j];
+      magU[j*4] = m.x; magU[j*4 + 1] = m.y; magU[j*4 + 2] = m.sign*m.s; magU[j*4 + 3] = m.R;
+      magV[j*4] = Math.min(1.5, m.speed*.45); magV[j*4 + 1] = magV[j*4 + 2] = magV[j*4 + 3] = 0;
+    }
+    const A = F.sig[si], B = F.sig[si ^ 1], sp = PR.sig; use(sp, B);
+    bindT(sp, 'uCam', 0, texCam); bindT(sp, 'uM', 1, texM); bindT(sp, 'uPrev', 2, A.t); bindT(sp, 'uMask', 3, texMask);
+    gl.uniform1f(sp.U.uHasMask, segOK ? 1 : 0); gl.uniform1f(sp.U.uBg, .04 + .9*P.room*P.room);
+    gl.uniform4f(sp.U.uCrop, crop[0], crop[1], crop[2], crop[3]); gl.uniform1f(sp.U.uMirror, mirrored() ? 1 : 0);
+    gl.uniform1f(sp.U.uTime, T); gl.uniform1f(sp.U.uTube, tube); gl.uniform1f(sp.U.uStainK, .35 + .65*P.stain);
+    const dT = (now - degT0)/1000; gl.uniform1f(sp.U.uDegT, dT < 3 ? dT : -1);
+    const tb = TUBES[tube], pk = tb.pers*(1.6 - 1.2*P.glow);
+    gl.uniform1f(sp.U.uPers, Math.exp(-pdt*pk)); gl.uniform1f(sp.U.uMagK, 2 + 13*P.mag);
+    gl.uniform4fv(sp.U['uMag[0]'], magU); gl.uniform4fv(sp.U['uMagV[0]'], magV);
+    const sw = TUBES[2].sw.map(hex); ['uS0', 'uS1', 'uS2', 'uS3'].forEach((k, i) => gl.uniform3fv(sp.U[k], sw[i]));
+    draw(); si ^= 1;
+    blurPass(B, F.t1, F.b1, 1.2); blurPass(F.b1, F.t2, F.b2, 1.6);
+  }
+  const fp = PR.fin; use(fp, null);
+  bindT(fp, 'uSig', 0, F.sig[si].t); bindT(fp, 'uBloom', 1, F.b2.t); bindT(fp, 'uCam', 2, texCam);
+  gl.uniform4f(fp.U.uCrop, crop[0], crop[1], crop[2], crop[3]); gl.uniform1f(fp.U.uMirror, mirrored() ? 1 : 0);
+  gl.uniform1f(fp.U.uTube, tube); gl.uniform1f(fp.U.uTime, T); gl.uniform1f(fp.U.uDpr, dpr);
+  const Hc = H/dpr; gl.uniform1f(fp.U.uLines, Math.round((170 + 250*P.lines)*clamp(Hc/760, .8, 1.2)));
+  gl.uniform1f(fp.U.uGlow, .35 + .9*P.glow*(tube === 0 ? 1.2 : 1)); gl.uniform1f(fp.U.uPlain, plain); gl.uniform1f(fp.U.uTV, tvv);
+  gl.uniform1f(fp.U.uPowX, powX); gl.uniform1f(fp.U.uPowY, powY); gl.uniform1f(fp.U.uPowB, powB); gl.uniform1f(fp.U.uLineGlow, lineGlow);
+  gl.uniform1f(fp.U.uMask, dpr >= 1.5 ? .42 : .3); gl.uniform1f(fp.U.uCurv, .022); gl.uniform3fv(fp.U.uPh, TUBES[tube].ph);
+  draw();
+  stats.ms = ms; stats.tear = tearS;
+  if (shotReq){ shotReq = false; saveShot(); }
+}
+const stats = { ms: 0, tear: 0 };
+const hex = h => [parseInt(h.slice(1, 3), 16)/255, parseInt(h.slice(3, 5), 16)/255, parseInt(h.slice(5, 7), 16)/255];
+
+/* ---------------- clap to degauss (optional, uses the microphone) ---------------- */
+let clapOn = false, micStream = null, an = null, abuf = null, aAvg = .01, clapAt = 0;
+async function toggleClap(){
+  const b = $('clap');
+  if (clapOn){ clapOn = false; if (micStream) micStream.getTracks().forEach(t => t.stop()); micStream = null; an = null; b.textContent = '拍手で消磁 切'; b.classList.remove('on'); return; }
+  try {
+    initAudio(); if (AC && AC.state === 'suspended') AC.resume().catch(() => {});
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, video: false });
+    const src = AC.createMediaStreamSource(micStream); an = AC.createAnalyser(); an.fftSize = 1024; src.connect(an); abuf = new Float32Array(an.fftSize);
+    clapOn = true; b.textContent = '拍手で消磁 入'; b.classList.add('on'); say('手を一度たたくと消磁します', 2500);
+  } catch (e) { say('マイクを使えませんでした：' + (e && (e.message || e.name) || e), 3500); }
+}
+function listenClap(){
+  if (!clapOn || !an) return;
+  an.getFloatTimeDomainData(abuf); let s = 0, pk = 0;
+  for (let i = 0; i < abuf.length; i++){ const v = abuf[i]; s += v*v; const a = v < 0 ? -v : v; if (a > pk) pk = a; }
+  const rms = Math.sqrt(s/abuf.length), now = performance.now();
+  if (rms > .08 && pk > .4 && rms > aAvg*6 && now - clapAt > 1000){ clapAt = now; degauss(); }
+  aAvg += (rms - aAvg)*.05;
+}
+
+/* ---------------- UI ---------------- */
+function setTube(i){
+  tube = clamp((i | 0), 0, TUBES.length - 1);
+  document.querySelectorAll('#tubes .btn').forEach(x => x.classList.toggle('on', +x.dataset.t === tube));
+  document.documentElement.style.setProperty('--acc', TUBES[tube].acc);
+}
+(function tubes(){
+  const box = $('tubes');
+  TUBES.forEach((t, i) => {
+    const b = document.createElement('button'); b.className = 'btn'; b.dataset.t = i;
+    const sw = document.createElement('span'); sw.className = 'sw';
+    t.sw.forEach(c => { const it = document.createElement('i'); it.style.background = c; sw.appendChild(it); });
+    const lb = document.createElement('span'); lb.className = 'lb'; lb.textContent = t.id;
+    b.appendChild(sw); b.appendChild(lb); b.onclick = () => setTube(i); box.appendChild(b);
+  });
+  setTube(1);
+})();
+let hinted = false;
+$('go').onclick = async () => {
+  $('go').disabled = true; $('err').textContent = '';
+  try { initAudio(); if (AC && AC.state === 'suspended') AC.resume().catch(() => {}); } catch (e) { console.warn(e); }
+  try { if (!PR){ initGL(); resize(); } } catch (e) { $('err').textContent = 'この端末では描画できませんでした：' + (e && e.message || e); $('go').disabled = false; return; }
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  $('mode').textContent = '⏻ テレビ'; $('degauss').disabled = true;
+  setTimeout(() => { setMode(true); sndPowerOn(); }, 700);
+  setTimeout(() => { if (!hinted){ hinted = true; say('手を画面に近づけて', 3200); } }, 2600);
+  if (!landmarker && !handFailed) initHands();
+};
+$('mode').onclick = () => { const on = !(mode === 'on' || mode === 'opening'); setMode(on); if (on) sndPowerOn(); };
+$('degauss').onclick = () => degauss();
+cv.addEventListener('pointerdown', e => {
+  if (!$('panel').classList.contains('hide')){ $('panel').classList.add('hide'); return; }
+  if (ptr.down) return;
+  ptr.down = true; ptr.id = e.pointerId; ptr.x = ptr.x0 = e.clientX; ptr.y = ptr.y0 = e.clientY; ptr.t0 = performance.now(); ptr.moved = false; ptr.active = false;
+  try { cv.setPointerCapture(e.pointerId); } catch (er) {}
+  setTimeout(() => { if (ptr.down && !ptr.moved && mode !== 'plain') ptr.active = true; }, 260);
+});
+cv.addEventListener('pointermove', e => {
+  if (!ptr.down || e.pointerId !== ptr.id) return;
+  ptr.x = e.clientX; ptr.y = e.clientY;
+  if (Math.hypot(ptr.x - ptr.x0, ptr.y - ptr.y0) > 12){ ptr.moved = true; if (mode !== 'plain') ptr.active = true; }
+});
+const ptrUp = e => {
+  if (!ptr.down || e.pointerId !== ptr.id) return;
+  const quick = !ptr.moved && performance.now() - ptr.t0 < 260;
+  ptr.down = false; ptr.active = false;
+  if (quick) degauss();
+};
+cv.addEventListener('pointerup', ptrUp); cv.addEventListener('pointercancel', e => { if (e.pointerId === ptr.id){ ptr.down = false; ptr.active = false; } });
+addEventListener('keydown', e => { if (e.code === 'Space'){ e.preventDefault(); degauss(); } });
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  lastVT = -1; seen.length = 0; for (const m of mags){ if (m !== mags[2]){ m.on = false; m.speed = 0; } }
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+['mag', 'lines', 'glow', 'stain', 'room'].forEach(k => { $(k).oninput = e => { P[k] = +e.target.value; }; });
+$('clap').onclick = () => toggleClap();
+$('snd').onclick = e => { sndOn = !sndOn; e.currentTarget.textContent = sndOn ? '音 あり' : '音 なし'; };
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'jishaku_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording'){ mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder){ say('このブラウザでは録画できません', 3000); return; }
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracks), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err){ say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'jishaku_' + Date.now() + '.' + ext;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+addEventListener('resize', () => resize());
+if (gl) cv.addEventListener('webglcontextrestored', () => { PR = null; F = null; texM = null; try { initGL(); resize(); } catch (e) {} });
+
+/* test hook: feed hands as the landmarker would (video-normalised, not mirrored), read state, sample the screen */
+window.__jishaku = {
+  hands: list => { external = true; return ingestHands(list, performance.now()); },
+  mask: (data, w, h) => { externalSeg = true; return ingestMask(data, w, h); },
+  state: () => ({ mode, mt: +((performance.now() - modeT)/1000).toFixed(2), tube: TUBES[tube].id, degausses: degs,
+    mags: mags.map(m => ({ x: +m.x.toFixed(3), y: +m.y.toFixed(3), s: +m.s.toFixed(3), R: +m.R.toFixed(3), on: m.on, speed: +m.speed.toFixed(2) })),
+    stain: +stainAmt.toFixed(4), cover: +SEG.cover.toFixed(3), hands: !!landmarker, seg: !!segmenter, segFailed, handFailed, external, fps: +fps.toFixed(1), sig: [gw, gh], canvas: [W, H] }),
+  sample: (x, y) => { const px = new Uint8Array(4); gl.readPixels(clamp(x*W | 0, 0, W - 1), clamp((1 - y)*H | 0, 0, H - 1), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); return [px[0], px[1], px[2]]; },
+  setMode, degauss, setTube, set: (k, v) => { P[k] = v; },
+};
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
