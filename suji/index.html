@@ -1,0 +1,981 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<title>SUJI ─ リブガラスの肖像</title>
+<meta name="description" content="SUJI ─ リブガラスの肖像。黒いスタジオで、縦に溝の走るリブガラス越しにあなたを撮る。離れると細い筋のひとつひとつに逆さのあなたが並び、近づくと溶けて光の縞になり、ガラスに寄ると澄んで抜ける。動くと筋が虹に割れ、息をかけると曇り、指で拭える。">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<!--
+  SUJI ─ リブガラスの肖像（2026-12-14）
+
+  ONE LINE   黒いスタジオの一灯の下、縦溝のリブガラス越しのあなた。離れれば何十本もの筋に逆さの小さなあなたが
+             並び、寄るとある距離で溶けて銀の縦縞になり、さらに寄ると澄んで抜ける。動いたところは筋が虹に割れる。
+  REFERENCE  リブガラス（モールガラス・フルーテッドガラス）越しに撮るファッション写真と香水広告の画づくり。
+             黒い背景・一灯・ガラスの溝ごとに立つ細い白いハイライト・溝の暗い谷・一本ごとに反転した小さな像。
+             その本物の光学（溝の一本一本が縦向きの円柱レンズ。像の倍率は向こう側の距離で決まり、
+             ある距離で 0 を通って一色の筋になり、遠いほど逆さで小さくなる）をそのまま使う。
+  MAIN       ガラスの向こうのあなた。倍率はあなたとガラスの距離（顔の大きさ）で決まり、人と背景は別の距離にいる。
+  LAYERS     1 距離：離れる→逆さの小さなあなたが筋ごとに並ぶ／寄る→溶けて縦縞／触れるほど寄る→澄んで抜ける。
+               澄む瞬間に硝子の音が一つ鳴る。
+             2 分光：動いたところだけ筋のふちで光が三色に割れる。止まれば銀一色に戻る。
+             3 息：マイクに息をかけると、口の前のガラスが曇る（マイクが無ければ画面を長押し）。
+               曇りは光を散らして白くにじみ、ふちに水滴が光り、ゆっくり晴れる。
+             4 拭う：人差し指でなぞると曇りが拭われ、拭いた跡の下から水滴が垂れて筋を引く（画面のドラッグでも拭える）。
+             5 ガラス四種：REED（細い円柱）／ MOOR（太い円柱）／ WAVE（うねる筋）／ PRISM（三角の稜で像が二重に）。
+               光四種：NOIR（銀）／ AMBRE（琥珀ガラス）／ VERT（厚板の緑）／ COULEUR（色を残す）。
+             6 切り替え：素のカメラの右から一枚のガラスが滑り込み、緑の切り口が光って横切る。
+               通り過ぎたあとで部屋の明かりが落ち、一灯だけがあなたに残る。戻すときは逆の順。
+             7 仕上げ：溝ごとのハイライトのにじみ（ブルーム）、フィルムの粒子、周辺減光、ガラスの歪みのむら。
+  PALETTE    黒 #050506 ／ 銀 #e9e6df ／ 琥珀 #d89a4a ／ 厚板の緑 #9fd3b8
+  TYPE       Unica One（題、細身の大文字）／ Fragment Mono（記載）／ Sawarabi Mincho（日本語）
+  MOTION     ゆっくり。立っているだけなら静かな銀の縦縞。距離と動きで画が大きく変わる。一撃は無い。
+  TECH       WebGL2 の一枚のシェーダで、画面の点ごとに溝の中の位置から元の映像の位置を逆に引く（人と背景で別の倍率）。
+             人の切り抜き（ImageSegmenter）・顔（FaceLandmarker）・手（HandLandmarker）は動的 import で順番に回す。
+             曇りは CPU の小さな格子で持ち、毎フレーム R8 テクスチャで渡す。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Unica+One&family=Fragment+Mono&family=Sawarabi+Mincho&display=swap">
+<style>
+  :root{--ink:#e9e6df;--dim:rgba(233,230,223,.5);--line:rgba(233,230,223,.15);--glass:rgba(5,5,6,.5);--acc:#e9e6df}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:#050506;color:var(--ink);overflow:hidden;font-family:"Sawarabi Mincho","Hiragino Mincho ProN",serif;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #cv{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block;background:#050506}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  .btn{appearance:none;border:1px solid var(--line);background:var(--glass);color:var(--ink);font:inherit;font-size:12px;letter-spacing:.12em;
+    height:36px;padding:0 15px;border-radius:0;cursor:pointer;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);transition:border-color .3s,color .3s}
+  .btn:hover{border-color:rgba(233,230,223,.4)}
+  .btn.on{border-color:var(--acc);color:var(--acc)}
+  .mono{font-family:"Fragment Mono",ui-monospace,monospace;letter-spacing:.08em}
+  #head{position:fixed;left:calc(env(safe-area-inset-left) + 18px);top:calc(env(safe-area-inset-top) + 15px);z-index:3;pointer-events:none;display:none;mix-blend-mode:difference}
+  .live #head{display:block}
+  #head .t{font-family:"Unica One",sans-serif;font-size:26px;letter-spacing:.5em;line-height:1}
+  #head .s{font-family:"Fragment Mono",monospace;font-size:10px;letter-spacing:.16em;color:var(--dim);margin-top:8px;line-height:1.8}
+  .tb{position:fixed;top:calc(env(safe-area-inset-top) + 12px);z-index:3;display:none}
+  .live .tb{display:inline-flex;align-items:center}
+  #gear{right:calc(env(safe-area-inset-right) + 16px);width:38px;padding:0;justify-content:center;font-size:15px}
+  #flip{right:calc(env(safe-area-inset-right) + 62px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:7px;align-items:center;z-index:3;
+    padding:0 12px calc(env(safe-area-inset-bottom) + 16px);flex-wrap:wrap}
+  .live #bar{display:flex}
+  #rec.on{color:#ff6a55;border-color:#ff6a55}
+  #breath.on{border-color:var(--acc);color:var(--acc)}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 16px);top:calc(env(safe-area-inset-top) + 58px);z-index:3;width:min(300px,calc(100vw - 32px));
+    background:rgba(5,5,6,.84);border:1px solid var(--line);padding:16px 16px 12px;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+    transition:opacity .3s;max-height:calc(100dvh - 160px);overflow:auto}
+  #panel.hide{opacity:0;pointer-events:none}
+  #panel h4{margin:14px 0 8px;font-weight:400;font-size:10px;letter-spacing:.3em;color:var(--dim)}
+  #panel h4:first-child{margin-top:0}
+  #panel label{display:block;font-size:11px;letter-spacing:.12em;margin:12px 0 2px;color:var(--dim)}
+  #panel input[type=range]{width:100%;accent-color:#e9e6df}
+  #panel .row{display:flex;gap:6px;margin-top:6px}
+  #panel .row .btn{flex:1;height:34px;font-size:11px;padding:0 4px}
+  .grid{display:grid !important;grid-template-columns:1fr 1fr}
+  .grid .btn{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;height:54px}
+  .grid .sw{display:block;width:62px;height:9px}
+  .grid .lb{font-family:"Fragment Mono",monospace;font-size:10px;letter-spacing:.1em}
+  #panel .note{font-size:10.5px;line-height:1.9;color:var(--dim);margin-top:12px}
+  #say{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:4;pointer-events:none;text-align:center;white-space:pre-line;
+    font-size:13px;letter-spacing:.18em;line-height:2;color:var(--ink);text-shadow:0 0 16px #000,0 0 4px #000;opacity:0;transition:opacity .6s}
+  #say.show{opacity:1}
+  #start{position:fixed;inset:0;z-index:5;display:flex;align-items:center;justify-content:center;padding:24px;background:#050506;overflow:hidden}
+  #start canvas{position:absolute;inset:0;width:100%;height:100%;opacity:.75}
+  #start .in{position:relative;max-width:560px;text-align:center}
+  #start h1{margin:0;font-family:"Unica One",sans-serif;font-weight:400;font-size:clamp(46px,14vw,96px);letter-spacing:.5em;margin-right:-.5em;line-height:1}
+  #start .sub{margin-top:16px;font-size:13px;letter-spacing:.6em;margin-right:-.6em;color:var(--dim)}
+  #start .rule{width:1px;height:42px;background:var(--ink);opacity:.4;margin:26px auto}
+  #start p{font-size:13.5px;line-height:2.15;letter-spacing:.08em;margin:0 0 6px;text-shadow:0 0 14px #000,0 0 3px #000}
+  #start .ref{font-family:"Fragment Mono",monospace;font-size:10.5px;color:var(--dim);letter-spacing:.06em;margin-top:14px;line-height:1.8}
+  @media (max-width:520px){ .btn{padding:0 10px;font-size:11px;letter-spacing:.06em} #bar{gap:5px} #start p{font-size:12.5px} }
+  #go{margin-top:28px;height:46px;padding:0 34px;font-family:"Fragment Mono",monospace;font-size:12px;letter-spacing:.42em}
+  #err{margin-top:18px;font-size:12px;line-height:1.9;color:#ff8f78;white-space:pre-line;min-height:1em}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<div id="head"><div class="t">SUJI</div><div class="s"><span id="sub">REED · NOIR</span><br><span id="dist">GLASS ↔ YOU — cm</span></div></div>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<div id="bar">
+  <button class="btn" id="mode">素のカメラ</button>
+  <button class="btn" id="glassB">硝子 REED</button>
+  <button class="btn" id="palB">光 NOIR</button>
+  <button class="btn" id="breath">息</button>
+  <button class="btn mono" id="rec">● REC</button>
+  <button class="btn" id="shot">◉ 保存</button>
+</div>
+<div id="panel" class="hide">
+  <h4>硝子</h4>
+  <div class="row grid" id="glasses"></div>
+  <h4>光</h4>
+  <div class="row grid" id="pals"></div>
+  <label for="near">ガラスとの距離（右ほど近い）</label><input id="near" type="range" min="-1" max="1" step="0.01" value="0">
+  <label for="disp">動きの分光</label><input id="disp" type="range" min="0" max="1" step="0.01" value="0.6">
+  <label for="keep">曇りの残り</label><input id="keep" type="range" min="0" max="1" step="0.01" value="0.5">
+  <label for="bloom">光のにじみ</label><input id="bloom" type="range" min="0" max="1" step="0.01" value="0.5">
+  <label for="grain">粒子</label><input id="grain" type="range" min="0" max="1" step="0.01" value="0.45">
+  <div class="row"><button class="btn" id="snd">音 あり</button><button class="btn" id="wipe">曇りを拭く</button></div>
+  <div class="note">離れると筋ごとに小さな逆さのあなたが並び、寄ると溶けて、触れるほど寄ると澄みます。<br>
+    マイクに息をかけるとガラスが曇り、人差し指でなぞると拭えます。画面の長押しで曇らせ、ドラッグで拭うこともできます。</div>
+</div>
+<div id="say"></div>
+<div id="start"><canvas id="sc"></canvas><div class="in">
+  <h1>SUJI</h1>
+  <div class="sub">リブガラスの肖像</div>
+  <div class="rule"></div>
+  <p>一枚のリブガラスの向こうに、あなたが立つ。<br>離れれば筋の数だけ、寄れば一人。</p>
+  <p>息をかけると曇り、指で拭える。</p>
+  <div class="ref">— after fashion &amp; fragrance photographs<br>shot through reeded glass, one light, black ground</div>
+  <button class="btn" id="go">ENTER</button>
+  <div id="err"></div>
+</div></div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const cv = $('cv'), vid = $('vid');
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const smooth = (a, b, t) => { const x = clamp((t - a)/(b - a), 0, 1); return x*x*(3 - 2*x); };
+const fin = v => typeof v === 'number' && isFinite(v);
+let sayT = 0;
+function say(s, ms){ const e = $('say'); clearTimeout(sayT); if (!s){ e.classList.remove('show'); return; } e.textContent = s; e.classList.add('show'); if (ms) sayT = setTimeout(() => e.classList.remove('show'), ms); }
+
+/* ---------------- glass and light ---------------- */
+// w: rib pitch in short-edge units; far: how much of the room one rib sees when you are far away
+const GLASSES = [
+  { id: 'REED',  name: '細い円柱', kind: 0, w: .03, far: .30, sw: 'repeating-linear-gradient(90deg,#111 0 2px,#8d8a84 2px 3px,#2a2926 3px 6px)' },
+  { id: 'MOOR',  name: '太い円柱', kind: 0, w: .062, far: .50, sw: 'repeating-linear-gradient(90deg,#111 0 3px,#d8d4cc 3px 4px,#3a3834 4px 11px)' },
+  { id: 'WAVE',  name: 'うねる筋', kind: 1, w: .040, far: .40, sw: 'repeating-linear-gradient(80deg,#111 0 2px,#bdb9b0 2px 3px,#2f2d2a 3px 8px)' },
+  { id: 'PRISM', name: '三角の稜', kind: 2, w: .056, far: .45, sw: 'repeating-linear-gradient(90deg,#0c0c0c 0 5px,#e8e4dc 5px 6px,#55524c 6px 11px)' },
+];
+// c0 shadow, c1 mid, c2 highlight, tint of the glass, fog colour, accent for the UI, colour kept from the camera
+const PALS = [
+  { id: 'NOIR',    name: '銀',     c0: [.012, .012, .014], c1: [.30, .30, .31], c2: [.97, .955, .93], tint: [.97, .985, 1.0], fog: [.80, .82, .85], acc: '#e9e6df', col: .0 },
+  { id: 'AMBRE',   name: '琥珀',   c0: [.020, .010, .004], c1: [.42, .22, .07], c2: [1.0, .86, .60], tint: [1.0, .80, .52], fog: [.95, .74, .46], acc: '#d89a4a', col: .0 },
+  { id: 'VERT',    name: '厚板の緑', c0: [.006, .012, .011], c1: [.13, .20, .18], c2: [.80, .92, .86], tint: [.86, .97, .92], fog: [.74, .86, .81], acc: '#9fd3b8', col: .0 },
+  { id: 'COULEUR', name: '色',     c0: [.010, .010, .012], c1: [.30, .30, .30], c2: [.98, .96, .93], tint: [1.0, .99, .97], fog: [.86, .86, .88], acc: '#f0c9b8', col: 1. },
+];
+let glass = 0, pal = 0;
+const P = { near: 0, disp: .6, keep: .5, bloom: .5, grain: .45 };
+
+/* ---------------- GL ---------------- */
+const gl = cv.getContext('webgl2', { alpha: false, antialias: false, preserveDrawingBuffer: true, premultipliedAlpha: false });
+let W = 2, H = 2, S = 2, dpr = 1, gw = 8, gh = 8, PR = null, F = null, texCam = null, texMask = null, texFog = null, mi = 0;
+const VS = `#version 300 es
+in vec2 p; void main(){ gl_Position = vec4(p, 0., 1.); }`;
+const HEAD = `#version 300 es
+precision highp float;
+uniform vec2 uRes;
+out vec4 o;
+const vec3 LUMA = vec3(.299, .587, .114);
+vec2 UV(){ return vec2(gl_FragCoord.x/uRes.x, 1. - gl_FragCoord.y/uRes.y); }
+vec4 FB(sampler2D t, vec2 uv){ return texture(t, vec2(uv.x, 1. - uv.y)); }
+float hash(vec2 p){ vec3 q = fract(vec3(p.xyx)*vec3(.1031, .1030, .0973)); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y)*q.z); }
+`;
+// motion memory on a small grid (screen space): r = last luma, g = motion
+const FS_MOT = HEAD + `
+uniform sampler2D uCam, uPrev; uniform vec4 uCrop; uniform float uMirror, uNew, uWarm, uKeep;
+void main(){
+  vec2 uv = UV(), px = 1./uRes;
+  vec2 vu = vec2(uCrop.x + (uMirror > .5 ? 1. - uv.x : uv.x)*uCrop.z, uCrop.y + uv.y*uCrop.w);
+  float l = dot(textureLod(uCam, vu, 2.).rgb, LUMA);
+  vec4 p = FB(uPrev, uv);
+  float n = (FB(uPrev, uv + vec2(px.x, 0.)).g + FB(uPrev, uv - vec2(px.x, 0.)).g + FB(uPrev, uv + vec2(0., px.y)).g + FB(uPrev, uv - vec2(0., px.y)).g)*.25;
+  float m = max(0., mix(p.g, n, .4)*uKeep - .002), lp = p.r;
+  if (uNew > .5){ m = max(m, clamp((abs(l - p.r) - .035)*7., 0., 1.)*uWarm); lp = l; }
+  o = vec4(lp, m, 0., 1.);
+}`;
+const FS_BLUR = HEAD + `
+uniform sampler2D uSrc; uniform vec2 uDir;
+void main(){
+  vec2 uv = UV(); vec4 c = FB(uSrc, uv)*.2270;
+  c += (FB(uSrc, uv + uDir*1.3846) + FB(uSrc, uv - uDir*1.3846))*.3162;
+  c += (FB(uSrc, uv + uDir*3.2308) + FB(uSrc, uv - uDir*3.2308))*.0703;
+  o = c;
+}`;
+// the picture: for every point on the glass, find which rib it is in and pull the scene from where that lens looks
+const FS_FIN = HEAD + `
+uniform sampler2D uCam, uMask, uMot, uFog, uBloom;
+uniform vec4 uCrop; uniform float uMirror, uHasMask;
+uniform vec2 uAsp, uKey;
+uniform float uW, uKind, uMP, uMB, uDisp, uPane, uDark, uPass, uBloomK, uGrain, uT, uCol, uFogRes;
+uniform vec3 uC0, uC1, uC2, uTint, uFogC;
+vec2 cuv(vec2 uv){ uv = clamp(uv, vec2(.001), vec2(.999)); return vec2(uCrop.x + (uMirror > .5 ? 1. - uv.x : uv.x)*uCrop.z, uCrop.y + uv.y*uCrop.w); }
+vec3 cam(vec2 uv, float lod){ return textureLod(uCam, cuv(uv), lod).rgb; }
+float msk(vec2 uv){ return uHasMask > .5 ? texture(uMask, cuv(uv)).r : 1.; }
+float fogAt(vec2 uv){ return texture(uFog, uv).r; }
+vec3 ramp(float l){ return l < .5 ? mix(uC0, uC1, l*2.) : mix(uC1, uC2, l*2. - 1.); }
+float tone(float l){ l = clamp((l - .03)/.92, 0., 1.); l = pow(l, .85); return l*l*(3. - 2.*l)*.55 + l*.45; }
+// where rib lens 'idx' looks for the point at local position u (-1..1), magnification m (1 = no glass, <0 = upside down)
+float look(float cx, float u, float m, float px){
+  if (uKind > 1.5){                       // prism: two flat facets, each shifts the whole picture sideways
+    float s = u < 0. ? -1. : 1.;
+    return px - s*(1. - m)*uW*.16 + u*uW*.5*(m - 1.)*.06;
+  }
+  float ub = u*(1. + .55*u*u);            // a cylinder bends harder towards its edges
+  return cx + ub*uW*.5*m;
+}
+void main(){
+  vec2 uv = UV();
+  vec2 p = uv*uAsp;
+  float edge = 1.03 - uPane*1.07;          // the leading edge of the sliding pane (screen x)
+  float cov = smoothstep(edge - .0015, edge + .0015, uv.x);
+  vec3 raw = cam(uv, 0.);
+  // ---- rib geometry
+  float off = uKind > .5 && uKind < 1.5 ? .022*sin(p.y*7.3 + 1.1) + .009*sin(p.y*17.9) : 0.;
+  float xo = p.x - off - (1. - uPane)*.0;  // the ribs ride with the pane
+  xo -= edge*uAsp.x;
+  float xi = xo/uW, idx = floor(xi), u = fract(xi)*2. - 1.;
+  float cx = (idx + .5)*uW + edge*uAsp.x + off;
+  // glass is never perfect: a slow roller ripple along each rib
+  float rip = 1. + .045*sin(p.y*21. + idx*2.31) + .03*sin(p.y*5.7 - idx*1.13);
+  float mP = uMP*rip, mB = uMB*rip;
+  // ---- the person, at their own distance
+  float sxp = look(cx, u, mP, p.x);
+  vec2 sp = vec2(sxp/uAsp.x, uv.y);
+  float mk = msk(sp);
+  float mo = FB(uMot, sp).g;
+  float D = uDisp*(.05 + 1.9*mo)*(.3 + .7*u*u);
+  vec2 sr = vec2(look(cx, u, mP - D, p.x)/uAsp.x, uv.y), sb = vec2(look(cx, u, mP + D, p.x)/uAsp.x, uv.y);
+  vec3 cg = cam(sp, 0.), cr = cam(sr, 0.), cb = cam(sb, 0.);
+  // the room behind, further away
+  vec2 bp = vec2(look(cx, u, mB, p.x)/uAsp.x, uv.y);
+  vec3 cbg = cam(bp, 0.);
+  float mkb = msk(bp);
+  // ---- one key light from the upper left
+  float kd = length((uv - uKey)*uAsp);
+  float key = .5 + .5*exp(-kd*kd*1.4);
+  // ---- grade
+  vec3 lum = vec3(dot(cr, LUMA), dot(cg, LUMA), dot(cb, LUMA));
+  // a rim of light along your outline (the key from the upper left, a weaker kicker from the right)
+  float re = .007;
+  float mxp = msk(sp + vec2(re/uAsp.x, 0.)), mxm = msk(sp - vec2(re/uAsp.x, 0.)), myp = msk(sp + vec2(0., re/uAsp.y)), mym = msk(sp - vec2(0., re/uAsp.y));
+  vec2 mg = vec2(mxp - mxm, myp - mym);
+  float rim = smoothstep(.15, .9, length(mg))*mk;
+  float side = clamp(dot(normalize(mg + 1e-5), normalize(vec2(.8, .6))), -1., 1.);
+  float rimL = rim*(.25 + .75*smoothstep(-.2, .9, side)) + rim*.35*smoothstep(.2, -.9, side);
+  vec3 own = vec3(cr.r, cg.g, cb.b);
+  vec3 per;
+  per.r = mix(ramp(clamp(tone(lum.r)*key, 0., 1.)).r, pow(clamp(own.r*key*1.05, 0., 1.), 1.25), uCol);
+  per.g = mix(ramp(clamp(tone(lum.g)*key, 0., 1.)).g, pow(clamp(own.g*key*1.05, 0., 1.), 1.25), uCol);
+  per.b = mix(ramp(clamp(tone(lum.b)*key, 0., 1.)).b, pow(clamp(own.b*key*1.05, 0., 1.), 1.25), uCol);
+  // moving parts split their light more vividly
+  per = mix(per, per*vec3(1.08, .96, 1.1), clamp(mo*2., 0., 1.)*uDisp);
+  float lb = dot(cbg, LUMA);
+  vec3 studio = uC1*(.035 + .16*exp(-kd*kd*2.2)) + uC2*lb*lb*(.05 + .05*mkb);
+  per += uC2*rimL*.28*(.4 + .6*key);
+  vec3 lit = mix(studio, per, mk);
+  vec3 plainR = mix(cbg, vec3(cr.r, cg.g, cb.b), mk);
+  vec3 col = mix(plainR, lit, uDark);
+  // ---- the glass itself
+  float au = abs(u);
+  float groove = uKind > 1.5 ? max(smoothstep(.9, 1., au), smoothstep(.12, 0., au)*.8) : smoothstep(.8, 1., au);
+  col *= 1. - groove*(.55 + .2*uDark);
+  // each rib is a rounded body: light falls off towards its flanks, so the ribs read as glass, not as lines
+  col *= uKind > 1.5 ? .86 + .14*smoothstep(1., .3, au) : .72 + .28*(1. - au*au);
+  vec3 tint = mix(vec3(1.), uTint, .35 + .65*uDark);
+  col *= tint;
+  float hl = uKind > 1.5 ? exp(-pow((u + .07)/.05, 2.)) : exp(-pow((u + .55)/.075, 2.));
+  float hl2 = uKind > 1.5 ? exp(-pow((au - .93)/.04, 2.))*.35 : exp(-pow((u - .86)/.05, 2.))*.28;
+  float ky = .35 + .65*exp(-pow((uv.y - uKey.y)*1.3, 2.));
+  // the highlight on each rib is the key light's reflection: strong near the light, gone in the far corner
+  float kfall = exp(-kd*kd*1.1);
+  float shine = (hl*(.04 + .42*kfall*ky) + hl2*(.02 + .16*kfall))*(.7 + .3*sin(p.y*1.7 + idx*.9));
+  col += uC2*tint*shine*(.45 + .55*uDark);
+  // light coming through you lights the rib it passes, so the glass glows over the bright parts
+  float thru = dot(per, LUMA)*mk;
+  col += uC2*tint*(hl*.5 + hl2*.4)*thru*.45*uDark;
+  // ---- breath on the glass
+  vec2 fe = vec2(1./uFogRes);
+  float f = fogAt(uv);
+  if (f > .002){
+    vec3 bl = cam(sp, 4.5);
+    float bll = dot(bl, LUMA);
+    vec3 fogPic = mix(mix(bl, ramp(clamp(tone(bll)*key, 0., 1.))*.9 + uC1*.08, uDark*(1. - uCol)), bl*.9, uDark*uCol);
+    // fog is a milky veil: the scene behind goes soft, and the veil itself catches the key light
+    vec3 fc = fogPic*.62 + uFogC*(.06 + .26*key*ky)*(.4 + .6*uDark);
+    float ff = smoothstep(0., .85, f);
+    // condensed droplets: a fine, sparse glitter, brighter towards the light
+    float h = hash(floor(gl_FragCoord.xy/1.5));
+    fc += uFogC*step(.985, h)*.35*kfall*ff;
+    col = mix(col, fc, ff*.92);
+    // the edge of a wiped stroke beads up into a line of water that catches the light
+    float gx = fogAt(uv + vec2(fe.x, 0.)) - fogAt(uv - vec2(fe.x, 0.)), gy = fogAt(uv + vec2(0., fe.y)) - fogAt(uv - vec2(0., fe.y));
+    float ed = smoothstep(.08, .5, length(vec2(gx, gy)));
+    float bead = .35 + .65*step(.7, hash(floor(gl_FragCoord.xy/2.)));
+    col += uFogC*ed*bead*(.12 + .4*kfall);
+  }
+  col = mix(raw, col, cov);
+  // the polished green edge of the pane while it slides
+  float ex = (uv.x - edge)*uAsp.x;
+  float paneRim = exp(-pow(ex/.0045, 2.))*step(.01, uPane)*step(uPane, .995);
+  col += vec3(.55, .95, .78)*paneRim*.9 + vec3(.25, .5, .4)*exp(-pow(ex/.03, 2.))*step(.01, uPane)*step(uPane, .995)*.25;
+  if (uPass > .5){   // bloom source: only the brightest light
+    float l = dot(col, LUMA);
+    o = vec4(col*smoothstep(.55, 1., l), 1.); return;
+  }
+  col += FB(uBloom, uv).rgb*uBloomK*vec3(1., .97, .93)*(.3 + .7*cov);
+  // vignette + grain only in the studio
+  vec2 vq = (uv - .5)*uAsp/max(uAsp.x, uAsp.y);
+  col *= mix(1., 1. - .55*dot(vq, vq)*1.6, uDark*cov);
+  col += (hash(gl_FragCoord.xy + fract(uT*7.13)*vec2(311., 173.)) - .5)*.07*uGrain*(.25 + .75*uDark);
+  o = vec4(clamp(col, 0., 1.), 1.);
+}`;
+function sh(type, src){ const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+function prog(fs){
+  const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'p'); gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const U = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++){ const a = gl.getActiveUniform(p, i); U[a.name] = gl.getUniformLocation(p, a.name); }
+  return { p, U };
+}
+function mkTex(filter){
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter || gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+function fbo(w, h){
+  const t = mkTex(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  return { t, f, w, h };
+}
+function initGL(){
+  if (!gl) throw new Error('WebGL2 が使えません');
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  PR = { mot: prog(FS_MOT), blur: prog(FS_BLUR), fin: prog(FS_FIN) };
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  texCam = mkTex(gl.LINEAR_MIPMAP_LINEAR); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255])); gl.generateMipmap(gl.TEXTURE_2D);
+  texMask = mkTex(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([0]));
+  texFog = mkTex(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([0]));
+}
+function buildTargets(){
+  const del = o => { if (o){ gl.deleteTexture(o.t); gl.deleteFramebuffer(o.f); } };
+  if (F) Object.values(F).forEach(v => Array.isArray(v) ? v.forEach(del) : del(v));
+  const bw = Math.max(8, Math.round(W/4)), bh = Math.max(8, Math.round(H/4));
+  F = { mot: [fbo(gw, gh), fbo(gw, gh)], bl: fbo(bw, bh), bt: fbo(bw, bh), bb: fbo(bw, bh) };
+  for (const s of F.mot){ gl.bindFramebuffer(gl.FRAMEBUFFER, s.f); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); }
+}
+function resize(){
+  dpr = Math.min(devicePixelRatio || 1, 2);
+  let w = innerWidth*dpr, h = innerHeight*dpr; const k = Math.min(1, Math.sqrt(2.4e6/(w*h))); w = Math.round(w*k); h = Math.round(h*k);
+  W = Math.max(2, w); H = Math.max(2, h); S = Math.min(W, H); cv.width = W; cv.height = H;
+  gw = Math.max(8, Math.round(128*W/S)); gh = Math.max(8, Math.round(128*H/S));
+  FOG.resize();
+  if (gl && PR) buildTargets();
+}
+function use(pr, target){
+  gl.useProgram(pr.p);
+  if (target){ gl.bindFramebuffer(gl.FRAMEBUFFER, target.f); gl.viewport(0, 0, target.w, target.h); gl.uniform2f(pr.U.uRes, target.w, target.h); }
+  else { gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H); gl.uniform2f(pr.U.uRes, W, H); }
+}
+function bindT(pr, name, unit, t){ if (pr.U[name] == null) return; gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(pr.U[name], unit); }
+const draw = () => gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+function blurPass(src, tmp, dst, r){
+  const B = PR.blur;
+  use(B, tmp); bindT(B, 'uSrc', 0, src.t); gl.uniform2f(B.U.uDir, r/tmp.w, 0); draw();
+  use(B, dst); bindT(B, 'uSrc', 0, tmp.t); gl.uniform2f(B.U.uDir, 0, r/dst.h); draw();
+}
+
+/* ---------------- breath on the glass: a small grid on the CPU, screen space ---------------- */
+const FOG = {
+  w: 8, h: 8, a: new Float32Array(64), b: new Uint8Array(64), drips: [], dirty: true, any: false,
+  resize(){
+    const k = Math.min(W, H), nw = Math.max(8, Math.round(150*W/k)), nh = Math.max(8, Math.round(150*H/k));
+    if (nw === this.w && nh === this.h) return;
+    this.w = nw; this.h = nh; this.a = new Float32Array(nw*nh); this.b = new Uint8Array(nw*nh); this.drips.length = 0; this.dirty = true;
+  },
+  // add fog around (x, y) in screen uv, radius r in short-edge units
+  breathe(x, y, r, amt){
+    if (!fin(x) || !fin(y) || !fin(r) || !fin(amt)) return;
+    const k = Math.min(this.w, this.h), cx = x*this.w, cy = y*this.h, R = r*k, R2 = 2*R*R;
+    const x0 = Math.max(0, Math.floor(cx - 2.2*R)), x1 = Math.min(this.w - 1, Math.ceil(cx + 2.2*R));
+    const y0 = Math.max(0, Math.floor(cy - 2.2*R)), y1 = Math.min(this.h - 1, Math.ceil(cy + 2.2*R));
+    for (let j = y0; j <= y1; j++) for (let i = x0; i <= x1; i++){
+      const dx = i - cx, dy = (j - cy)*1.15, d2 = dx*dx + dy*dy;
+      // breath spreads in a soft, slightly ragged blob
+      const n = .85 + .3*Math.random();
+      const o = j*this.w + i; this.a[o] = Math.min(1, this.a[o] + amt*Math.exp(-d2/R2)*n);
+    }
+    this.dirty = true; this.any = true;
+  },
+  // wipe a capsule from (x0,y0) to (x1,y1), radius r (short-edge units); returns how much fog was taken
+  wipe(ax, ay, bx, by, r){
+    if (![ax, ay, bx, by, r].every(fin)) return 0;
+    const k = Math.min(this.w, this.h), R = Math.max(1, r*k);
+    const px = ax*this.w, py = ay*this.h, qx = bx*this.w, qy = by*this.h;
+    const i0 = Math.max(0, Math.floor(Math.min(px, qx) - R - 1)), i1 = Math.min(this.w - 1, Math.ceil(Math.max(px, qx) + R + 1));
+    const j0 = Math.max(0, Math.floor(Math.min(py, qy) - R - 1)), j1 = Math.min(this.h - 1, Math.ceil(Math.max(py, qy) + R + 1));
+    const vx = qx - px, vy = qy - py, vv = vx*vx + vy*vy || 1e-6; let took = 0, lowest = -1, lowX = 0, lowV = 0;
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++){
+      const t = clamp(((i - px)*vx + (j - py)*vy)/vv, 0, 1), dx = i - (px + vx*t), dy = j - (py + vy*t), d = Math.sqrt(dx*dx + dy*dy);
+      if (d > R + 1) continue;
+      const o = j*this.w + i, cut = clamp(R + .5 - d, 0, 1), was = this.a[o];
+      if (was > .01){ took += was*cut; if (j > lowest && was > .4){ lowest = j; lowX = i; lowV = was; } }
+      this.a[o] = was*(1 - cut);
+    }
+    // a wipe through thick fog leaves water that runs
+    if (lowest >= 0 && lowV > .5 && Math.random() < .09 && this.drips.length < 40)
+      this.drips.push({ x: lowX + .5, y: Math.min(this.h - 1, lowest + R*.6), v: 2 + Math.random()*5, life: 1.5 + Math.random()*3 });
+    if (took > 0) this.dirty = true;
+    return took/(R*R*3.2 + 1);
+  },
+  clear(){ this.a.fill(0); this.drips.length = 0; this.dirty = true; this.any = false; },
+  step(dt, keep){
+    // fog lifts slowly, thin fog first
+    const rate = .02 + .16*(1 - keep), lin = dt*(.004 + .02*(1 - keep)), dec = Math.exp(-dt*rate);
+    let any = false;
+    if (this.any){
+      for (let i = 0, N = this.a.length; i < N; i++){ let v = this.a[i]; if (v <= 0) continue; v = v*dec - lin; this.a[i] = v > 0 ? v : 0; if (v > .004) any = true; }
+      this.any = any; this.dirty = true;
+    }
+    for (let n = this.drips.length - 1; n >= 0; n--){
+      const d = this.drips[n]; d.life -= dt; const y0 = d.y; d.y += d.v*dt*(.6 + .4*Math.random()); d.x += (Math.random() - .5)*.6*dt*6;
+      const i = Math.round(d.x); if (i < 0 || i >= this.w) { this.drips.splice(n, 1); continue; }
+      for (let j = Math.floor(y0); j <= Math.min(this.h - 1, Math.ceil(d.y)); j++){ const o = j*this.w + i; this.a[o] *= .15; }
+      if (d.life <= 0 || d.y >= this.h - 1) this.drips.splice(n, 1);
+      this.dirty = true;
+    }
+  },
+  upload(){
+    if (!this.dirty || !gl || !texFog) return; this.dirty = false;
+    for (let i = 0, N = this.a.length; i < N; i++) this.b[i] = this.a[i]*255 + .5;
+    gl.bindTexture(gl.TEXTURE_2D, texFog); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, this.w, this.h, 0, gl.RED, gl.UNSIGNED_BYTE, this.b);
+  },
+};
+
+/* ---------------- camera ---------------- */
+let facing = 'user', stream = null, camOK = false;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+const mirrored = () => facing === 'user';
+let crop = [0, 0, 1, 1];
+function updateCrop(){
+  const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9;
+  const sc = Math.max(W/vw, H/vh), sw = W/sc/vw, shh = H/sc/vh;
+  crop = [(1 - sw)/2, (1 - shh)/2, sw, shh];
+}
+
+/* ---------------- tracking: MediaPipe (dynamic import), seg / face / hands taking turns ---------------- */
+const VISION = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const HAND_MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const FACE_MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
+let segmenter = null, hander = null, facer = null, visionFailed = false, lastTs = 0, lastVT = -1, turn = 0;
+const ext = { seg: false, hand: false, face: false };
+const SEG = { buf: null, w: 0, h: 0, has: false, at: -1e9, dirty: false, cover: 0, n: 0 };
+async function initVision(){
+  let v, fs;
+  try {
+    v = await import(VISION + '/vision_bundle.mjs');
+    fs = await v.FilesetResolver.forVisionTasks(VISION + '/wasm');
+  } catch (e) {
+    console.warn(e); visionFailed = true;
+    if (!ext.seg) say('人の切り抜きを読み込めませんでした（ネット接続を確認）。\nガラスと曇りはそのまま使えます。', 7000);
+    return;
+  }
+  const make = async (C, o) => { try { return await C.createFromOptions(fs, o('GPU')); } catch (e) { return await C.createFromOptions(fs, o('CPU')); } };
+  try { segmenter = await make(v.ImageSegmenter, d => ({ baseOptions: { modelAssetPath: SEG_MODEL, delegate: d }, runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false })); }
+  catch (e) { console.warn(e); if (!ext.seg) say('人の切り抜きを読み込めませんでした。', 5000); }
+  try { facer = await make(v.FaceLandmarker, d => ({ baseOptions: { modelAssetPath: FACE_MODEL, delegate: d }, runningMode: 'VIDEO', numFaces: 1 })); } catch (e) { console.warn(e); }
+  try { hander = await make(v.HandLandmarker, d => ({ baseOptions: { modelAssetPath: HAND_MODEL, delegate: d }, runningMode: 'VIDEO', numHands: 2,
+    minHandDetectionConfidence: .5, minHandPresenceConfidence: .5, minTrackingConfidence: .5 })); } catch (e) { console.warn(e); }
+}
+function detect(now){
+  if (!camOK || vid.readyState < 2) return;
+  const jobs = [];
+  // the mask and the wiping finger need to be quick; the distance can be read less often
+  if (segmenter && !ext.seg) jobs.push('seg');
+  if (hander && !ext.hand) jobs.push('hand');
+  if (segmenter && !ext.seg) jobs.push('seg');
+  if (hander && !ext.hand) jobs.push('hand');
+  if (facer && !ext.face) jobs.push('face');
+  if (!jobs.length) return;
+  const vt = vid.currentTime; if (vt === lastVT) return; lastVT = vt;
+  const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts;
+  const job = jobs[turn++ % jobs.length];
+  try {
+    if (job === 'seg') segmenter.segmentForVideo(vid, ts, r => { const ms = r && r.confidenceMasks; if (!ms || !ms.length) return;
+      const mk = ms[ms.length - 1]; ingestMask(mk.getAsFloat32Array(), mk.width, mk.height); });
+    else if (job === 'hand'){ const r = hander.detectForVideo(vid, ts); ingestHands(r && r.landmarks, now); }
+    else { const r = facer.detectForVideo(vid, ts); ingestFace(r && r.faceLandmarks, now); }
+  } catch (e) {}
+}
+// a person mask in camera space (not mirrored), 0..1; bad input is ignored, never thrown
+function ingestMask(data, w, h){
+  w = w | 0; h = h | 0;
+  if (!data || !(w > 0) || !(h > 0) || w*h > 4e6 || !(data.length >= w*h)) return false;
+  if (!SEG.buf || SEG.buf.length !== w*h) SEG.buf = new Uint8Array(w*h);
+  let on = 0;
+  for (let i = 0, N = w*h; i < N; i++){ let m = +data[i]; if (!(m >= 0)) m = 0; else if (m > 1) m = 1; SEG.buf[i] = m*255 + .5; if (m > .5) on++; }
+  SEG.n++; SEG.w = w; SEG.h = h; SEG.has = true; SEG.at = performance.now(); SEG.dirty = true; SEG.cover = on/(w*h);
+  return true;
+}
+const okPt = p => p && fin(p.x) && fin(p.y) && p.x > -1 && p.x < 2 && p.y > -1 && p.y < 2;
+function toScreen(p){ let u = (p.x - crop[0])/crop[2]; const v = (p.y - crop[1])/crop[3]; if (mirrored()) u = 1 - u; return [u, v]; }
+// the face tells us how far you stand from the glass, and where your breath lands
+const face = { on: false, at: -1e9, iod: 0, mx: .5, my: .6, obs: 0 };
+function ingestFace(list, now){
+  const lm = Array.isArray(list) && list.length ? list[0] : null;
+  if (!Array.isArray(lm) || lm.length < 300 || !okPt(lm[33]) || !okPt(lm[263]) || !okPt(lm[13]) || !okPt(lm[14])){ face.on = false; return false; }
+  const a = toScreen(lm[33]), b = toScreen(lm[263]), m1 = toScreen(lm[13]), m2 = toScreen(lm[14]);
+  const iod = Math.hypot((b[0] - a[0])*W/S, (b[1] - a[1])*H/S);
+  if (!fin(iod) || iod < .005 || iod > 1.5){ face.on = false; return false; }
+  face.iod = iod; face.mx = (m1[0] + m2[0])/2; face.my = (m1[1] + m2[1])/2; face.on = true; face.at = now; face.obs++;
+  return true;
+}
+// index fingertips wipe the glass
+const tips = [{ on: false, x: 0, y: 0, px: 0, py: 0, at: -1e9 }, { on: false, x: 0, y: 0, px: 0, py: 0, at: -1e9 }];
+let handObs = 0;
+function ingestHands(list, now){
+  let n = 0;
+  if (Array.isArray(list)){
+    for (const lm of list){
+      if (n >= 2) break;
+      if (!Array.isArray(lm) || lm.length < 21 || !okPt(lm[0]) || !okPt(lm[5]) || !okPt(lm[6]) || !okPt(lm[8])) continue;
+      const t = toScreen(lm[8]); if (!fin(t[0]) || !fin(t[1])) continue;
+      // only a pointing finger wipes: the tip must be farther from the wrist than its middle joint
+      const w0 = toScreen(lm[0]), j6 = toScreen(lm[6]);
+      const ext8 = Math.hypot((t[0] - w0[0])*W/S, (t[1] - w0[1])*H/S), ext6 = Math.hypot((j6[0] - w0[0])*W/S, (j6[1] - w0[1])*H/S);
+      const s = tips[n++];
+      if (!(ext8 > ext6*1.05)){ s.on = false; continue; }
+      // the stroke starts where the finger was last used, so no part of the path is skipped between frames
+      if (!s.on || now - s.at > 1000){ s.px = t[0]; s.py = t[1]; }
+      s.x = t[0]; s.y = t[1]; s.on = true; s.at = now; s.fresh = true;
+    }
+  }
+  for (let i = n; i < 2; i++) tips[i].on = false;
+  handObs++;
+  return n;
+}
+
+/* ---------------- microphone: a breath is loud, low and noisy ---------------- */
+let micAn = null, micBuf = null, micFreq = null, breathing = 0, breathHold = 0, breathBtn = false;
+async function startMic(){
+  try {
+    if (!AC) return;
+    const s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    const src = AC.createMediaStreamSource(s); micAn = AC.createAnalyser(); micAn.fftSize = 1024; src.connect(micAn);
+    micBuf = new Float32Array(micAn.fftSize); micFreq = new Uint8Array(micAn.frequencyBinCount);
+  } catch (e) { micAn = null; }
+}
+function readBreath(dt){
+  let b = 0;
+  if (micAn){
+    micAn.getFloatTimeDomainData(micBuf); let s = 0; for (let i = 0; i < micBuf.length; i++) s += micBuf[i]*micBuf[i];
+    const rms = Math.sqrt(s/micBuf.length);
+    micAn.getByteFrequencyData(micFreq);
+    const bin = AC.sampleRate/micAn.fftSize; let lo = 0, hi = 0, nl = 0, nh = 0;
+    for (let i = 1; i < micFreq.length; i++){ const f = i*bin; if (f < 600){ lo += micFreq[i]; nl++; } else if (f < 6000){ hi += micFreq[i]; nh++; } }
+    lo /= nl || 1; hi /= nh || 1;
+    // blowing on a mic is a loud rumble with a broad hiss over it
+    if (rms > .05 && lo > 120 && hi > 50) b = clamp((rms - .05)*9, .25, 1);
+  }
+  if (breathBtn) b = Math.max(b, .8);
+  breathHold = b > 0 ? breathHold + dt : 0;
+  breathing += ((b > 0 ? b : 0) - breathing)*(1 - Math.exp(-dt*(b > 0 ? 8 : 4)));
+  return breathing;
+}
+
+/* ---------------- sound: the pane, a clear note when you come through, a squeak when you wipe ---------------- */
+let AC = null, bus = null, wet = null, recDest = null, noiseBuf = null, sndOn = true, lastNote = 0;
+function initAudio(){
+  if (AC) return; const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
+  AC = new C(); bus = AC.createGain(); bus.gain.value = .7; bus.connect(AC.destination);
+  try { recDest = AC.createMediaStreamDestination(); bus.connect(recDest); } catch (e) { recDest = null; }
+  noiseBuf = AC.createBuffer(1, AC.sampleRate*2, AC.sampleRate); const nd = noiseBuf.getChannelData(0);
+  for (let i = 0; i < nd.length; i++) nd[i] = Math.random()*2 - 1;
+  const len = Math.round(AC.sampleRate*2.8), ir = AC.createBuffer(2, len, AC.sampleRate);
+  for (let c = 0; c < 2; c++){ const d = ir.getChannelData(c); for (let i = 0; i < len; i++) d[i] = (Math.random()*2 - 1)*Math.pow(1 - i/len, 3.4); }
+  const cvb = AC.createConvolver(); cvb.buffer = ir; wet = AC.createGain(); wet.gain.value = .45; wet.connect(cvb); cvb.connect(bus);
+}
+function glassNote(up){
+  if (!AC || !sndOn || mode !== 'on') return; const t = AC.currentTime; if (t - lastNote < .4) return; lastNote = t;
+  const f = up ? 1318.5 : 880, g = AC.createGain();
+  g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(up ? .06 : .035, t + .008); g.gain.exponentialRampToValueAtTime(.0001, t + 2.6);
+  [[1, 1], [2.32, .3], [4.25, .1], [6.63, .04]].forEach(([r, a]) => { const o = AC.createOscillator(); o.frequency.value = f*r; const og = AC.createGain(); og.gain.value = a; o.connect(og); og.connect(g); o.start(t); o.stop(t + 2.7); });
+  g.connect(bus); g.connect(wet);
+}
+function squeak(speed, x){
+  if (!AC || !sndOn || mode !== 'on') return; const t = AC.currentTime;
+  const o = AC.createOscillator(); o.type = 'triangle'; const f0 = 1400 + speed*2200 + Math.random()*300;
+  o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f0*(.8 + Math.random()*.5), t + .09);
+  const n = AC.createBufferSource(); n.buffer = noiseBuf; const bp = AC.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = f0; bp.Q.value = 6;
+  const g = AC.createGain(); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.018 + .02*Math.min(1, speed), t + .01); g.gain.exponentialRampToValueAtTime(.0001, t + .1);
+  const pan = AC.createStereoPanner ? AC.createStereoPanner() : null; if (pan) pan.pan.value = clamp((x - .5)*1.4, -1, 1);
+  o.connect(g); n.connect(bp); bp.connect(g); if (pan){ g.connect(pan); pan.connect(bus); } else g.connect(bus);
+  o.start(t); o.stop(t + .12); n.start(t, Math.random()); n.stop(t + .12);
+}
+function slideSound(on){
+  if (!AC || !sndOn) return; const t = AC.currentTime;
+  const n = AC.createBufferSource(); n.buffer = noiseBuf; const bp = AC.createBiquadFilter(); bp.type = 'bandpass';
+  bp.frequency.setValueAtTime(on ? 700 : 2400, t); bp.frequency.exponentialRampToValueAtTime(on ? 2400 : 700, t + .9); bp.Q.value = 1.6;
+  const g = AC.createGain(); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.045, t + .2); g.gain.exponentialRampToValueAtTime(.0001, t + 1.0);
+  n.connect(bp); bp.connect(g); g.connect(bus); n.start(t, Math.random()); n.stop(t + 1.1);
+  // the pane comes to rest against its stop
+  const o = AC.createOscillator(); o.frequency.value = 196; const og = AC.createGain();
+  og.gain.setValueAtTime(.0001, t + .95); og.gain.exponentialRampToValueAtTime(on ? .05 : .03, t + .96); og.gain.exponentialRampToValueAtTime(.0001, t + 1.6);
+  o.connect(og); og.connect(bus); og.connect(wet); o.start(t + .9); o.stop(t + 1.7);
+}
+
+/* ---------------- modes: plain camera <-> behind the glass ---------------- */
+let mode = 'plain', modeT = 0, pane = 0, dark = 0;
+function setMode(on){
+  const now = performance.now();
+  if (on && (mode === 'plain' || mode === 'closing')){ mode = 'opening'; modeT = now; slideSound(true); }
+  else if (!on && (mode === 'on' || mode === 'opening')){ mode = 'closing'; modeT = now; slideSound(false); }
+  $('mode').textContent = on ? '素のカメラ' : 'ガラス';
+}
+let freezeT = -1;
+function stepMode(now){
+  const t = freezeT >= 0 ? freezeT : (now - modeT)/1000;
+  if (mode === 'opening'){ pane = smooth(0, 1.05, t); dark = smooth(1.0, 2.0, t); if (t > 2.0 && freezeT < 0) mode = 'on'; }
+  else if (mode === 'on'){ pane = 1; dark = 1; }
+  else if (mode === 'closing'){ dark = 1 - smooth(0, .8, t); pane = 1 - smooth(.7, 1.6, t); if (t > 1.6 && freezeT < 0) mode = 'plain'; }
+  else { pane = 0; dark = 0; }
+}
+
+/* ---------------- distance: how far you stand behind the glass ---------------- */
+let zP = .7, zTarget = .7, clearState = false;
+function updateDistance(dt, now, segOK){
+  if (face.on && now - face.at > 900) face.on = false;
+  if (face.on) zTarget = clamp((.3 - face.iod)/.22, 0, 1);
+  else if (now - face.at < 3000) { /* the face slipped for a moment: keep the last distance */ }
+  else if (segOK) zTarget = clamp((.55 - SEG.cover)/.45, 0, 1);
+  else zTarget = .65;
+  zP += (zTarget - zP)*(1 - Math.exp(-dt*3));
+  const z = clamp(Math.pow(zP, 1.6) - P.near*.35, 0, 1);
+  const G = GLASSES[glass];
+  const mP = Math.min(.62, 1 - z*(1 + G.far/G.w));
+  const mB = 1 - clamp(z + .55, 0, 1)*(1 + G.far*1.3/G.w);
+  const clear = mP > .5;
+  if (clear !== clearState){ clearState = clear; glassNote(clear); }
+  return { z, mP, mB };
+}
+
+/* ---------------- frame ---------------- */
+let lastT = performance.now(), tStart = performance.now(), fps = 30, shotReq = false, lastVidT = -1, warm = 0, distShown = 40, squeakAcc = 0;
+let lastOpt = { z: 0, mP: 1, mB: 1 };
+const ptr = { down: false, id: -1, x: 0, y: 0, px: 0, py: 0, t0: 0, x0: 0, y0: 0, moved: false };
+function frame(now){
+  requestAnimationFrame(frame);
+  let dt = (now - lastT)/1000; lastT = now; if (!(dt > 0)) dt = 1/60; const pdt = Math.min(dt, .1);
+  fps += (1/Math.max(dt, 1e-3) - fps)*.05;
+  if (!camOK || !PR) return;
+  updateCrop(); detect(now); stepMode(now);
+  let newFrame = 0;
+  if (vid.readyState >= 2){
+    const vt = vid.currentTime; if (vt !== lastVidT){ lastVidT = vt; newFrame = 1; warm++; }
+    gl.bindTexture(gl.TEXTURE_2D, texCam);
+    try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, vid); gl.generateMipmap(gl.TEXTURE_2D); } catch (e) {}
+  }
+  if (SEG.dirty){ SEG.dirty = false; gl.bindTexture(gl.TEXTURE_2D, texMask); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, SEG.w, SEG.h, 0, gl.RED, gl.UNSIGNED_BYTE, SEG.buf); }
+  const segOK = SEG.has && (ext.seg || now - SEG.at < 1500);
+  const T = (now - tStart)/1000;
+  const opt = updateDistance(pdt, now, segOK); lastOpt = opt;
+  // breath and wiping (only behind the glass)
+  const live = mode === 'on' || mode === 'opening';
+  const br = readBreath(pdt);
+  if (live && br > .02){
+    const mx = face.on ? face.mx : .5, my = face.on ? face.my : .62;
+    const r = (face.on ? clamp(face.iod*.9, .05, .2) : .1)*(1 + Math.min(1.6, breathHold*.9));
+    FOG.breathe(mx, my + .02, r, br*pdt*3.2);
+  }
+  if (ptr.down && !ptr.moved && now - ptr.t0 > 320 && live){ FOG.breathe(ptr.x/innerWidth, ptr.y/innerHeight, .09 + Math.min(.12, (now - ptr.t0 - 320)/9000), pdt*2.4); }
+  let wiped = 0, wx = .5;
+  if (live){
+    for (const s of tips){
+      if (s.on && now - s.at > 1100) s.on = false;
+      if (!s.on || !s.fresh) continue; s.fresh = false;
+      const d = Math.hypot((s.x - s.px)*W/S, (s.y - s.py)*H/S); if (d > .35) { s.px = s.x; s.py = s.y; continue; }   // a jump is a new touch, not a stroke
+      const took = FOG.wipe(s.px, s.py, s.x, s.y, .036); s.px = s.x; s.py = s.y;
+      if (took > .02){ wiped = Math.max(wiped, d*30); wx = s.x; }
+    }
+    if (ptr.down && ptr.moved){
+      const took = FOG.wipe(ptr.px/innerWidth, ptr.py/innerHeight, ptr.x/innerWidth, ptr.y/innerHeight, .032);
+      if (took > .02){ wiped = Math.max(wiped, Math.hypot(ptr.x - ptr.px, ptr.y - ptr.py)/Math.min(innerWidth, innerHeight)*30); wx = ptr.x/innerWidth; }
+      ptr.px = ptr.x; ptr.py = ptr.y;
+    }
+  }
+  if (wiped > 0){ squeakAcc += pdt*(4 + 14*Math.min(1, wiped)); while (squeakAcc > 1){ squeakAcc -= 1 + Math.random()*.6; squeak(Math.min(1, wiped), wx); } }
+  FOG.step(pdt, P.keep); FOG.upload();
+  const aspX = W/S, aspY = H/S;
+  // 1. motion memory
+  const A = F.mot[mi], B = F.mot[mi ^ 1]; let sp = PR.mot; use(sp, B);
+  bindT(sp, 'uCam', 0, texCam); bindT(sp, 'uPrev', 1, A.t);
+  gl.uniform4f(sp.U.uCrop, crop[0], crop[1], crop[2], crop[3]); gl.uniform1f(sp.U.uMirror, mirrored() ? 1 : 0);
+  gl.uniform1f(sp.U.uNew, newFrame); gl.uniform1f(sp.U.uWarm, warm > 2 ? 1 : 0); gl.uniform1f(sp.U.uKeep, Math.exp(-pdt*2.6)); draw(); mi ^= 1;
+  // 2. picture, bloom source first at quarter size
+  const G = GLASSES[glass], L = PALS[pal], fp = PR.fin;
+  const setFin = pass => {
+    bindT(fp, 'uCam', 0, texCam); bindT(fp, 'uMask', 1, texMask); bindT(fp, 'uMot', 2, F.mot[mi].t); bindT(fp, 'uFog', 3, texFog); bindT(fp, 'uBloom', 4, F.bb.t);
+    gl.uniform4f(fp.U.uCrop, crop[0], crop[1], crop[2], crop[3]); gl.uniform1f(fp.U.uMirror, mirrored() ? 1 : 0); gl.uniform1f(fp.U.uHasMask, segOK ? 1 : 0);
+    gl.uniform2f(fp.U.uAsp, aspX, aspY); gl.uniform2f(fp.U.uKey, .2, .12);
+    gl.uniform1f(fp.U.uW, G.w); gl.uniform1f(fp.U.uKind, G.kind); gl.uniform1f(fp.U.uMP, opt.mP); gl.uniform1f(fp.U.uMB, opt.mB);
+    gl.uniform1f(fp.U.uDisp, P.disp); gl.uniform1f(fp.U.uPane, pane); gl.uniform1f(fp.U.uDark, dark); gl.uniform1f(fp.U.uPass, pass);
+    gl.uniform1f(fp.U.uBloomK, .15 + 1.1*P.bloom); gl.uniform1f(fp.U.uGrain, P.grain); gl.uniform1f(fp.U.uT, T); gl.uniform1f(fp.U.uCol, L.col);
+    gl.uniform1f(fp.U.uFogRes, Math.min(FOG.w, FOG.h));
+    gl.uniform3fv(fp.U.uC0, L.c0); gl.uniform3fv(fp.U.uC1, L.c1); gl.uniform3fv(fp.U.uC2, L.c2); gl.uniform3fv(fp.U.uTint, L.tint); gl.uniform3fv(fp.U.uFogC, L.fog);
+  };
+  use(fp, F.bl); setFin(1); draw();
+  blurPass(F.bl, F.bt, F.bb, 1.0); blurPass(F.bb, F.bt, F.bb, 2.0);
+  use(fp, null); setFin(0); draw();
+  // read-out: a pseudo distance between you and the glass
+  distShown += ((3 + opt.z*85) - distShown)*.08;
+  $('dist').textContent = 'GLASS ↔ YOU ' + Math.round(distShown) + ' cm' + (FOG.any ? ' · FOG' : '');
+  $('breath').classList.toggle('on', breathing > .15);
+  if (shotReq){ shotReq = false; saveShot(); }
+}
+
+/* ---------------- start screen: ribs of light over a slow figure ---------------- */
+(function startArt(){
+  const c = $('sc'), x = c.getContext('2d'); let raf = 0;
+  const off = document.createElement('canvas'), ox = off.getContext('2d');
+  function loop(t){
+    if ($('start').style.display === 'none'){ cancelAnimationFrame(raf); return; }
+    raf = requestAnimationFrame(loop);
+    const w = Math.round(innerWidth*.5), h = Math.round(innerHeight*.5);
+    if (c.width !== w || c.height !== h){ c.width = w; c.height = h; off.width = w; off.height = h; }
+    const s = Math.min(w, h), ph = t/1000;
+    // a figure in one light, drawn softly
+    ox.fillStyle = '#050506'; ox.fillRect(0, 0, w, h);
+    const fx = w*.5 + Math.sin(ph*.35)*s*.08, fy = h*.5;
+    let g = ox.createRadialGradient(fx - s*.05, fy - s*.12, 0, fx, fy - s*.08, s*.2);
+    g.addColorStop(0, 'rgba(235,232,225,.95)'); g.addColorStop(.55, 'rgba(120,118,114,.55)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+    ox.fillStyle = g; ox.beginPath(); ox.ellipse(fx, fy - s*.1, s*.11, s*.14, 0, 0, Math.PI*2); ox.fill();
+    g = ox.createRadialGradient(fx - s*.08, fy + s*.2, 0, fx, fy + s*.28, s*.34);
+    g.addColorStop(0, 'rgba(200,197,190,.75)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+    ox.fillStyle = g; ox.beginPath(); ox.ellipse(fx, fy + s*.32, s*.3, s*.22, 0, 0, Math.PI*2); ox.fill();
+    // through reeded glass: each rib shows its strip of the figure, flipped and squeezed
+    const rw = Math.max(6, Math.round(s*.05)), m = -2.2 - .8*Math.sin(ph*.4);
+    x.fillStyle = '#050506'; x.fillRect(0, 0, w, h);
+    for (let i = 0; i*rw < w + rw; i++){
+      const cx = i*rw + rw/2, sw = rw*Math.abs(m), sx = cx - sw/2;
+      x.save(); x.beginPath(); x.rect(i*rw, 0, rw, h); x.clip();
+      const s0 = clamp(sx, 0, w - 2), s1 = clamp(sx + sw, s0 + 1, w);
+      x.translate(cx, 0); x.scale(-1, 1);
+      x.drawImage(off, s0, 0, s1 - s0, h, -rw/2, 0, rw, h);
+      x.restore();
+      x.fillStyle = 'rgba(0,0,0,.6)'; x.fillRect(i*rw - 1, 0, 2, h);
+      x.fillStyle = 'rgba(235,232,225,.16)'; x.fillRect(i*rw + rw*.2, 0, 1, h);
+    }
+  }
+  raf = requestAnimationFrame(loop);
+})();
+
+/* ---------------- UI ---------------- */
+function setGlass(i){
+  glass = clamp(i | 0, 0, GLASSES.length - 1);
+  document.querySelectorAll('#glasses .btn').forEach(x => x.classList.toggle('on', +x.dataset.i === glass));
+  $('glassB').textContent = '硝子 ' + GLASSES[glass].id; refreshSub();
+}
+function setPal(i){
+  pal = clamp(i | 0, 0, PALS.length - 1);
+  document.querySelectorAll('#pals .btn').forEach(x => x.classList.toggle('on', +x.dataset.i === pal));
+  document.documentElement.style.setProperty('--acc', PALS[pal].acc);
+  $('palB').textContent = '光 ' + PALS[pal].id; refreshSub();
+}
+function refreshSub(){ $('sub').textContent = GLASSES[glass].id + ' ' + Math.round(GLASSES[glass].w*1000) + ' · ' + PALS[pal].id; }
+function swatches(box, list, fn, swOf){
+  list.forEach((t, i) => {
+    const b = document.createElement('button'); b.className = 'btn'; b.dataset.i = i;
+    const sw = document.createElement('span'); sw.className = 'sw'; sw.style.background = swOf(t);
+    const lb = document.createElement('span'); lb.className = 'lb'; lb.textContent = t.id + ' ' + t.name;
+    b.appendChild(sw); b.appendChild(lb); b.onclick = () => fn(i); box.appendChild(b);
+  });
+}
+const rgb = c => 'rgb(' + c.map(v => Math.round(clamp(v, 0, 1)*255)).join(',') + ')';
+swatches($('glasses'), GLASSES, setGlass, t => t.sw);
+swatches($('pals'), PALS, setPal, t => t.col ? 'linear-gradient(90deg,#0a0a0b,#7a4b3c,#c9a28a,#7fa2c2,#f3efe8)' : 'linear-gradient(90deg,' + rgb(t.c0) + ',' + rgb(t.c1) + ',' + rgb(t.c2) + ')');
+setGlass(0); setPal(0);
+let hinted = false;
+$('go').onclick = async () => {
+  $('go').disabled = true; $('err').textContent = '';
+  try { initAudio(); if (AC && AC.state === 'suspended') AC.resume().catch(() => {}); } catch (e) { console.warn(e); }
+  try { if (!PR){ initGL(); resize(); } } catch (e) { $('err').textContent = 'この端末では描画できませんでした：' + (e && e.message || e); $('go').disabled = false; return; }
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  $('mode').textContent = 'ガラス';
+  setTimeout(() => { if (mode === 'plain') setMode(true); }, 900);
+  setTimeout(() => { if (!hinted){ hinted = true; say('ガラスに寄って、離れて。\n息をかけて、指で拭って。', 4200); } }, 3600);
+  startMic();
+  if (!segmenter && !visionFailed) initVision();
+};
+$('mode').onclick = () => setMode(!(mode === 'on' || mode === 'opening'));
+$('glassB').onclick = () => setGlass((glass + 1) % GLASSES.length);
+$('palB').onclick = () => setPal((pal + 1) % PALS.length);
+const bOn = e => { e.preventDefault(); breathBtn = true; }, bOff = () => { breathBtn = false; };
+$('breath').addEventListener('pointerdown', bOn); $('breath').addEventListener('pointerup', bOff); $('breath').addEventListener('pointerleave', bOff); $('breath').addEventListener('pointercancel', bOff);
+$('wipe').onclick = () => FOG.clear();
+cv.addEventListener('pointerdown', e => {
+  if (!$('panel').classList.contains('hide')){ $('panel').classList.add('hide'); return; }
+  if (ptr.down) return;
+  ptr.down = true; ptr.id = e.pointerId; ptr.x = ptr.x0 = ptr.px = e.clientX; ptr.y = ptr.y0 = ptr.py = e.clientY; ptr.t0 = performance.now(); ptr.moved = false;
+  try { cv.setPointerCapture(e.pointerId); } catch (er) {}
+});
+cv.addEventListener('pointermove', e => {
+  if (!ptr.down || e.pointerId !== ptr.id) return;
+  ptr.x = e.clientX; ptr.y = e.clientY;
+  if (Math.hypot(ptr.x - ptr.x0, ptr.y - ptr.y0) > 12) ptr.moved = true;
+});
+const ptrUp = e => { if (e.pointerId === ptr.id) ptr.down = false; };
+cv.addEventListener('pointerup', ptrUp); cv.addEventListener('pointercancel', ptrUp);
+addEventListener('keydown', e => { if (e.code === 'KeyG') setGlass((glass + 1) % GLASSES.length); if (e.code === 'KeyL') setPal((pal + 1) % PALS.length); });
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  lastVT = -1; face.on = false; tips[0].on = tips[1].on = false; warm = 0;
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+['near', 'disp', 'keep', 'bloom', 'grain'].forEach(k => { $(k).oninput = e => { P[k] = +e.target.value; }; });
+$('snd').onclick = e => { sndOn = !sndOn; e.currentTarget.textContent = sndOn ? '音 あり' : '音 なし'; };
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'suji_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording'){ mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder){ say('このブラウザでは録画できません', 3000); return; }
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracks), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err){ say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext2 = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'suji_' + Date.now() + '.' + ext2;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+addEventListener('resize', () => resize());
+if (gl) cv.addEventListener('webglcontextrestored', () => { PR = null; F = null; try { initGL(); resize(); FOG.dirty = true; } catch (e) {} });
+
+/* test hook: feed results as MediaPipe would (video-normalised, not mirrored), read state, sample the screen */
+window.__suji = {
+  mask: (data, w, h) => { ext.seg = true; return ingestMask(data, w, h); },
+  hands: list => { ext.hand = true; return ingestHands(list, performance.now()); },
+  face: list => { ext.face = true; return ingestFace(list, performance.now()); },
+  breathe: (x, y, r, a) => FOG.breathe(x, y, r, a),
+  breath: on => { breathBtn = !!on; },
+  fog: () => { let s = 0; for (const v of FOG.a) s += v; return s/FOG.a.length; },
+  fogAt: (x, y) => FOG.a[clamp(Math.floor(y*FOG.h), 0, FOG.h - 1)*FOG.w + clamp(Math.floor(x*FOG.w), 0, FOG.w - 1)],
+  state: () => ({ mode, pane: +pane.toFixed(3), dark: +dark.toFixed(3), glass: GLASSES[glass].id, pal: PALS[pal].id, z: +lastOpt.z.toFixed(3), mP: +lastOpt.mP.toFixed(3), mB: +lastOpt.mB.toFixed(3),
+    face: face.on, iod: +face.iod.toFixed(3), mouth: [+face.mx.toFixed(3), +face.my.toFixed(3)], tips: tips.map(s => ({ on: s.on, x: +s.x.toFixed(3), y: +s.y.toFixed(3) })),
+    cover: +SEG.cover.toFixed(3), segN: SEG.n, fogAny: FOG.any, drips: FOG.drips.length, breathing: +breathing.toFixed(3), mic: !!micAn,
+    seg: !!segmenter, visionFailed, ext: { ...ext }, fps: +fps.toFixed(1), canvas: [W, H] }),
+  sample: (x, y) => { const px = new Uint8Array(4); gl.readPixels(clamp(x*W | 0, 0, W - 1), clamp((1 - y)*H | 0, 0, H - 1), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); return [px[0], px[1], px[2]]; },
+  setMode, setGlass, setPal, set: (k, v) => { P[k] = v; }, freeze: t => { freezeT = fin(t) ? t : -1; }, clearFog: () => FOG.clear(),
+};
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
