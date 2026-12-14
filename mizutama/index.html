@@ -1,0 +1,1013 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<title>MIZUTAMA ─ 水玉に消える</title>
+<meta name="description" content="MIZUTAMA ─ 水玉に消える。部屋の壁とあなたの体を同じ水玉が覆う。じっとしていると体の水玉が壁の水玉とそろって、あなたは部屋に溶けて消える。動いたところだけ水玉が体の丸みに沿って流れ、あなたが浮かび上がり、はがれた水玉は壁に貼りついて部屋を埋めていく。">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<!--
+  MIZUTAMA ─ 水玉に消える（2026-12-15）
+
+  ONE LINE   白い部屋の壁もあなたの体も同じ赤い水玉に覆われ、じっとしていれば水玉が壁とそろってあなたは部屋に消える。
+             動いたところだけ水玉が体の丸みに巻きついて流れ、あなたが写真のように浮かび上がる。
+  REFERENCE  草間彌生の「セルフ・オブリタレーション（自己消滅）」── 1960 年代、体にも馬にも水面にも水玉を描き、
+             水玉の部屋の中で自分を消してみせたハプニングと写真。そして、来場者が白い部屋に丸いシールを貼りつづけて
+             部屋が水玉で埋まっていく「オブリタレーション・ルーム」（2002〜）。
+             追った細部：手で描いた水玉のわずかに歪んだ縁と大小のむら／体に描いた水玉は体の丸みで楕円につぶれる／
+             壁の水玉と体の水玉が同じ並びになったとき、輪郭が消えて人が部屋に溶ける。
+  MAIN       壁と体の水玉が同じ格子。止まっているところから体の水玉が壁の格子へ戻り、色が壁の色に沈み、あなたが消える。
+  LAYERS     1 体に巻きつく水玉：動いたところでは水玉が体と一緒に運ばれ、体の縁へ向かって楕円につぶれ、肌の明暗で陰る。
+             2 消えていく時間：止まったところから数秒かけて、水玉が壁の並びへすべり戻り、写真の色が壁の色へ沈む。
+               ぜんぶ消えると壁の水玉に波紋が一度走り、鐘が鳴る。いまどれだけ消えたかを左上に出す。
+             3 はがれる水玉：速く動くと体の水玉がはがれて飛び、うしろの壁に貼りつく（ぽん、と鳴る）。
+               貼られた水玉は少しずつ増えて部屋を埋め、ゆっくり薄れる。画面をタップしても一枚貼れる。
+             4 一灯の影：左上からの光で壁に体の影が落ちる。消えた部分は影も消える。
+             5 四つの部屋：ROUGE（白に赤）／ POTIRON（黄に黒、かぼちゃ）／ NUIT（闇に光る水玉）／ ENVERS（赤に白）。
+               人の写真はそれぞれ 3 色の階調に置き換える。
+             6 切り替え：素のカメラの上に水玉が人のまわりから次々に打たれ、ふくらんで画面がいちど一色になり、
+               しぼむと部屋が変わっている。戻すときは逆。
+             7 仕上げ：水玉の縁の手描きのゆらぎ、壁の紙の肌理、フィルムの粒子、NUIT だけ水玉が光をにじませる。
+  PALETTE    ROUGE  白 #f4f1ea ／ 赤 #cf1f17 ／ 墨 #121010
+             POTIRON 黄 #f3c21f ／ 黒 #0d0c0a
+             NUIT   闇 #070709 ／ 灯 #ffdca0
+             ENVERS 赤 #bd1512 ／ 白 #f5f0e6
+  TYPE       Rozha One（題）／ B612 Mono（記載）／ Kosugi（日本語）
+  MOTION     止まれば静かに消え、動けば現れる。水玉は体に運ばれ、止まるとゆっくり壁の並びへ戻る。
+  TECH       WebGL2 の一枚のシェーダで、壁と体の六方格子の水玉を画素ごとに描く。体の水玉の位置ずれ・現れ具合・
+             体の厚み（ぼかした切り抜き）は CPU の小さな格子で持ち、毎フレーム RGBA8 のテクスチャで渡す。
+             動きは小さな格子での Lucas–Kanade（明るさ＋切り抜き）。切り抜きは ImageSegmenter を動的 import。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Rozha+One&family=B612+Mono&family=Kosugi&display=swap">
+<style>
+  :root{--ink:#121010;--paper:#f4f1ea;--acc:#cf1f17;--dim:rgba(18,16,16,.55);--line:rgba(18,16,16,.18);--glass:rgba(244,241,234,.72)}
+  :root.dark{--ink:#f4efe6;--paper:#070709;--dim:rgba(244,239,230,.55);--line:rgba(244,239,230,.2);--glass:rgba(7,7,9,.6)}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--paper);color:var(--ink);overflow:hidden;font-family:"Kosugi","Hiragino Sans",sans-serif;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #cv{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block;background:#000}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  .btn{appearance:none;border:1px solid var(--line);background:var(--glass);color:var(--ink);font:inherit;font-size:12px;letter-spacing:.1em;
+    height:36px;padding:0 15px;border-radius:18px;cursor:pointer;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);transition:border-color .3s,color .3s,background .3s}
+  .btn:hover{border-color:var(--acc)}
+  .btn.on{border-color:var(--acc);color:var(--acc)}
+  .mono{font-family:"B612 Mono",ui-monospace,monospace;letter-spacing:.06em}
+  #head{position:fixed;left:calc(env(safe-area-inset-left) + 14px);top:calc(env(safe-area-inset-top) + 12px);z-index:3;pointer-events:none;display:none;
+    color:var(--hc,#121010);background:var(--hbg,#f4f1ea);padding:9px 13px 8px;box-shadow:0 1px 0 rgba(0,0,0,.08)}
+  .live #head{display:block}
+  #head .t{font-family:"Rozha One",serif;font-size:24px;letter-spacing:.05em;line-height:1}
+  #head .s{font-family:"B612 Mono",monospace;font-size:10px;letter-spacing:.12em;opacity:.75;margin-top:6px;line-height:1.8}
+  #head .s b{font-weight:400}
+  .tb{position:fixed;top:calc(env(safe-area-inset-top) + 12px);z-index:3;display:none}
+  .live .tb{display:inline-flex;align-items:center}
+  #gear{right:calc(env(safe-area-inset-right) + 16px);width:38px;padding:0;justify-content:center;font-size:15px}
+  #flip{right:calc(env(safe-area-inset-right) + 62px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:7px;align-items:center;z-index:3;
+    padding:0 12px calc(env(safe-area-inset-bottom) + 16px);flex-wrap:wrap}
+  .live #bar{display:flex}
+  #rec.on{color:#fff;background:#cf1f17;border-color:#cf1f17}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 16px);top:calc(env(safe-area-inset-top) + 58px);z-index:3;width:min(300px,calc(100vw - 32px));
+    background:var(--glass);border:1px solid var(--line);border-radius:14px;padding:16px 16px 12px;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+    transition:opacity .3s;max-height:calc(100dvh - 160px);overflow:auto}
+  #panel.hide{opacity:0;pointer-events:none}
+  #panel h4{margin:14px 0 8px;font-weight:400;font-size:10px;letter-spacing:.3em;color:var(--dim)}
+  #panel h4:first-child{margin-top:0}
+  #panel label{display:block;font-size:11px;letter-spacing:.1em;margin:12px 0 2px;color:var(--dim)}
+  #panel input[type=range]{width:100%;accent-color:var(--acc)}
+  #panel .row{display:flex;gap:6px;margin-top:6px}
+  #panel .row .btn{flex:1;height:34px;font-size:11px;padding:0 4px}
+  .grid{display:grid !important;grid-template-columns:1fr 1fr}
+  .grid .btn{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;height:58px;border-radius:12px}
+  .grid .sw{display:block;width:64px;height:16px;border-radius:3px}
+  .grid .lb{font-family:"B612 Mono",monospace;font-size:10px;letter-spacing:.06em}
+  #panel .note{font-size:10.5px;line-height:1.9;color:var(--dim);margin-top:12px}
+  #say{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 74px);transform:translateX(-50%);z-index:4;pointer-events:none;text-align:center;white-space:pre-line;
+    font-size:12px;letter-spacing:.1em;line-height:2;color:#121010;background:rgba(244,241,234,.88);padding:6px 16px;border-radius:16px;width:max-content;max-width:calc(100vw - 32px);opacity:0;transition:opacity .6s}
+  #say.show{opacity:1}
+  #start{position:fixed;inset:0;z-index:5;display:flex;align-items:center;justify-content:center;padding:24px;background:#f4f1ea;overflow:hidden;color:#121010}
+  #start canvas{position:absolute;inset:0;width:100%;height:100%}
+  #start .in{position:relative;max-width:560px;text-align:center;background:#f4f1ea;padding:34px 30px 28px;border-radius:50%/34%;box-shadow:0 0 0 1px rgba(207,31,23,.25)}
+  #start h1{margin:0;font-family:"Rozha One",serif;font-weight:400;font-size:clamp(44px,12.5vw,92px);letter-spacing:.04em;line-height:1}
+  #start .sub{margin-top:10px;font-size:13px;letter-spacing:.5em;margin-right:-.5em;color:#cf1f17}
+  #start p{font-size:13.5px;line-height:2.1;letter-spacing:.08em;margin:18px 0 0}
+  #start .ref{font-family:"B612 Mono",monospace;font-size:10px;color:rgba(18,16,16,.55);letter-spacing:.04em;margin-top:14px;line-height:1.8}
+  #go{margin-top:22px;height:46px;padding:0 34px;font-family:"B612 Mono",monospace;font-size:12px;letter-spacing:.36em;background:#cf1f17;color:#fff;border-color:#cf1f17;border-radius:23px}
+  #err{margin-top:16px;font-size:12px;line-height:1.9;color:#b3140e;white-space:pre-line;min-height:1em}
+  @media (max-width:520px){ .btn{padding:0 11px;font-size:11px;letter-spacing:.05em} #bar{gap:5px} #start p{font-size:12.5px} #start .in{padding:28px 18px 22px} }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<div id="head"><div class="t">Mizutama</div><div class="s"><span id="sub">ROUGE</span><br><span id="obl">OBLITERATION <b>0%</b></span></div></div>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<div id="bar">
+  <button class="btn" id="mode">素のカメラ</button>
+  <button class="btn" id="palB">部屋 ROUGE</button>
+  <button class="btn mono" id="rec">● REC</button>
+  <button class="btn" id="shot">◉ 保存</button>
+</div>
+<div id="panel" class="hide">
+  <h4>部屋</h4>
+  <div class="row grid" id="pals"></div>
+  <label for="size">水玉の大きさ</label><input id="size" type="range" min="0" max="1" step="0.01" value="0.35">
+  <label for="vanish">消えるまでの時間</label><input id="vanish" type="range" min="0" max="1" step="0.01" value="0.4">
+  <label for="resid">消えても残る輪郭</label><input id="resid" type="range" min="0" max="1" step="0.01" value="0.4">
+  <label for="shed">はがれる水玉</label><input id="shed" type="range" min="0" max="1" step="0.01" value="0.55">
+  <label for="keep">壁に残る時間</label><input id="keep" type="range" min="0" max="1" step="0.01" value="0.55">
+  <label for="grain">粒子</label><input id="grain" type="range" min="0" max="1" step="0.01" value="0.4">
+  <div class="row"><button class="btn" id="snd">音 あり</button><button class="btn" id="clear">壁の水玉をはがす</button></div>
+  <div class="note">じっとしていると、体の水玉が壁の水玉とそろって部屋に溶けていきます。動けば現れます。<br>
+    速く動くと水玉がはがれて壁に貼りつきます。画面をタップしても貼れます。</div>
+</div>
+<div id="say"></div>
+<div id="start"><canvas id="sc"></canvas><div class="in">
+  <h1>Mizutama</h1>
+  <div class="sub">水玉に消える</div>
+  <p>壁もあなたも、同じ水玉。<br>じっとすれば部屋に消え、動けば現れる。</p>
+  <div class="ref">— after Yayoi Kusama, Self-Obliteration (1967)<br>&amp; The Obliteration Room (2002–)</div>
+  <button class="btn" id="go">ENTER</button>
+  <div id="err"></div>
+</div></div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const cv = $('cv'), vid = $('vid');
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const smooth = (a, b, t) => { const x = clamp((t - a)/(b - a), 0, 1); return x*x*(3 - 2*x); };
+const fin = v => typeof v === 'number' && isFinite(v);
+let sayT = 0;
+function say(s, ms){ const e = $('say'); clearTimeout(sayT); if (!s){ e.classList.remove('show'); return; } e.textContent = s; e.classList.add('show'); if (ms) sayT = setTimeout(() => e.classList.remove('show'), ms); }
+
+/* ---------------- rooms ---------------- */
+// wall, dot, and the three tones the photograph of you is printed in (ink -> mid -> hi). glow: dots give light (NUIT)
+const PALS = [
+  { id: 'ROUGE',   name: '白に赤', wall: [.955, .944, .918], dot: [.80, .105, .075], ink: [.07, .062, .058], mid: [.47, .43, .41], hi: [.975, .962, .94], glow: 0, dark: false, ui: '#cf1f17', hc: '#121010' },
+  { id: 'POTIRON', name: '黄に黒', wall: [.955, .765, .115], dot: [.05, .046, .04], ink: [.05, .046, .04], mid: [.56, .41, .07], hi: [.99, .88, .38], glow: 0, dark: false, ui: '#0d0c0a', hc: '#0d0c0a' },
+  { id: 'NUIT',    name: '闇に灯', wall: [.026, .026, .032], dot: [1.0, .87, .64], ink: [.01, .01, .012], mid: [.30, .28, .26], hi: [.92, .86, .78], glow: 1, dark: true, ui: '#ffdca0', hc: '#f4efe6' },
+  { id: 'ENVERS',  name: '赤に白', wall: [.745, .085, .07], dot: [.965, .945, .905], ink: [.10, .02, .02], mid: [.55, .10, .08], hi: [.985, .94, .89], glow: 0, dark: false, ui: '#f5f0e6', hc: '#f5f0e6' },
+];
+let pal = 0;
+const P = { size: .35, vanish: .4, resid: .4, shed: .55, keep: .55, grain: .4 };
+const dotSpacing = () => .062 + P.size*.075;          // short-edge units
+const vanishSec = () => 2.5 + P.vanish*P.vanish*16;     // seconds of stillness until you are gone
+
+/* ---------------- GL ---------------- */
+const gl = cv.getContext('webgl2', { alpha: false, antialias: false, preserveDrawingBuffer: true, premultipliedAlpha: false });
+let W = 2, H = 2, S = 2, dpr = 1, PR = null, texCam = null, texMask = null, texField = null, texStick = null, texFly = null, texField2 = null;
+const VS = `#version 300 es
+in vec2 p; void main(){ gl_Position = vec4(p, 0., 1.); }`;
+const FS = `#version 300 es
+precision highp float;
+uniform vec2 uRes, uAsp, uFieldRes, uCen, uPulseC;
+uniform sampler2D uCam, uMask, uField, uField2, uStick, uFly;
+uniform vec4 uCrop;
+uniform float uMirror, uHasMask, uS, uT, uGrain, uResid, uGlow, uFx, uPopT, uPopMax, uSwell, uPulseR, uPulseA, uDark;
+uniform vec3 uWall, uDot, uInk, uMid, uHi;
+out vec4 o;
+const vec3 LUMA = vec3(.299, .587, .114);
+const float DMAX = .4;
+float hash(vec2 p){ vec3 q = fract(vec3(p.xyx)*vec3(.1031, .1030, .0973)); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y)*q.z); }
+float vnoise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3. - 2.*f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y); }
+vec2 cuv(vec2 uv){ uv = clamp(uv, vec2(.001), vec2(.999)); return vec2(uCrop.x + (uMirror > .5 ? 1. - uv.x : uv.x)*uCrop.z, uCrop.y + uv.y*uCrop.w); }
+// a dot pops in when the wave reaches it, with a little overshoot, like a sticker slapped on
+float pop(vec2 c, float h){
+  if (uPopT > 8.) return 1.;
+  float tb = length(c - uCen)/uPopMax*.72 + h*.28;
+  float x = clamp((uPopT - tb)/.16, 0., 1.);
+  return (1. - pow(1. - x, 3.))*(1. + .32*sin(x*3.14159));
+}
+// nearest painted dot on the hexagonal lattice. g: direction the surface turns away in, nz: how much it faces us
+// returns signed distance to the dot edge (short-edge units), distance/radius, per-dot random
+vec3 dotsAt(vec2 q, vec2 g, float nz){
+  float s = uS, rh = s*.8660254, row0 = floor(q.y/rh);
+  vec3 best = vec3(1e3, 9., 0.);
+  for (int j = -1; j <= 1; j++){
+    float r = row0 + float(j), off = mod(r, 2.)*.5*s;
+    float cc = floor((q.x - off)/s);
+    for (int i = 0; i <= 1; i++){
+      float ci = cc + float(i) - (fract((q.x - off)/s) < .5 ? 1. : 0.);
+      vec2 id = vec2(ci, r);
+      float h = hash(id + 17.3), h2 = hash(id*1.37 + 4.1), h3 = hash(id*.71 + 9.7);
+      vec2 c = vec2((ci + .5)*s + off, (r + .5)*rh) + (vec2(h2, h3) - .5)*s*.07;
+      float rad = s*.31*(.82 + .34*h)*pop(c, h)*(1. + uSwell);
+      if (uPulseA > 0.) rad *= 1. + uPulseA*exp(-pow((length(c - uPulseC) - uPulseR)/(s*1.8), 2.));
+      vec2 d = q - c;
+      float dpar = dot(d, g), dper = dot(d, vec2(-g.y, g.x));
+      float dist = length(vec2(dpar/nz, dper));
+      float a = atan(d.y, d.x);
+      rad *= 1. + .034*sin(3.*a + h*31.) + .022*sin(5.*a + h2*47.) + .012*sin(9.*a + h3*13.);
+      float sd = dist - rad;
+      if (sd < best.x) best = vec3(sd, dist/max(rad, 1e-4), h);
+    }
+  }
+  return best;
+}
+// your dots: each one is carried by the field as a whole (rigid), and squashed by the slope of the body where its centre is
+vec3 bodyDots(vec2 p, vec2 D0){
+  vec2 q = p + D0;
+  float s = uS, rh = s*.8660254, row0 = floor(q.y/rh);
+  vec3 best = vec3(1e3, 9., 0.);
+  for (int j = -1; j <= 1; j++){
+    float r = row0 + float(j), off = mod(r, 2.)*.5*s;
+    float cc = floor((q.x - off)/s);
+    for (int i = -1; i <= 1; i++){
+      float ci = cc + float(i);
+      vec2 id = vec2(ci, r);
+      float h = hash(id + 17.3), h2 = hash(id*1.37 + 4.1), h3 = hash(id*.71 + 9.7);
+      vec2 c = vec2((ci + .5)*s + off, (r + .5)*rh) + (vec2(h2, h3) - .5)*s*.07;
+      // where this dot sits on the screen now
+      vec4 Fc = texture(uField, (c - D0)/uAsp);
+      vec2 cs = c - (Fc.rg - .5)*2.*DMAX;
+      Fc = texture(uField, cs/uAsp);
+      cs = c - (Fc.rg - .5)*2.*DMAX;
+      vec4 G = texture(uField2, cs/uAsp);
+      vec2 g = (G.rg - .5)*2.; float gl = length(g); g = gl > 1e-3 ? g/gl : vec2(1., 0.);
+      float nz = max(.45, mix(1., G.b, smoothstep(0., 1., Fc.b)));
+      float rad = s*.31*(.82 + .34*h)*pop(c, h)*(1. + uSwell);
+      if (uPulseA > 0.) rad *= 1. + uPulseA*exp(-pow((length(c - uPulseC) - uPulseR)/(s*1.8), 2.));
+      vec2 d = p - cs;
+      float dpar = dot(d, g), dper = dot(d, vec2(-g.y, g.x));
+      float dist = length(vec2(dpar/nz, dper));
+      vec2 dd = vec2(dpar/nz, dper);
+      float a = atan(dd.y, dd.x) + atan(g.y, g.x);
+      rad *= 1. + .034*sin(3.*a + h*31.) + .022*sin(5.*a + h2*47.) + .012*sin(9.*a + h3*13.);
+      float sd = (dist - rad)*nz;
+      if (sd < best.x) best = vec3(sd, dist/max(rad, 1e-4), h);
+    }
+  }
+  return best;
+}
+vec3 tri(float l){ return l < .5 ? mix(uInk, uMid, l*2.) : mix(uMid, uHi, l*2. - 1.); }
+float tone(float l){ l = clamp((l - .05)/.88, 0., 1.); return l*l*(3. - 2.*l)*.7 + l*.3; }
+void main(){
+  vec2 uv = vec2(gl_FragCoord.x/uRes.x, 1. - gl_FragCoord.y/uRes.y);
+  vec2 p = uv*uAsp;
+  float px = 1./min(uRes.x, uRes.y);
+  vec3 raw = texture(uCam, cuv(uv)).rgb;
+  float lum = dot(raw, LUMA);
+  float m = uHasMask > .5 ? smoothstep(.32, .68, texture(uMask, cuv(uv)).r) : 1.;
+  // field: displacement of your dots, how present you are, how thick your body is here
+  vec4 F = texture(uField, uv);
+  vec2 D = (F.rg - .5)*2.*DMAX;
+  float pres = F.b, h = F.a;
+  float vis = smoothstep(0., 1., pres);
+  float aa = 1.15*px;
+  float paper = 1. + (vnoise(p*90.) - .5)*.035 + (vnoise(p*7. + 3.) - .5)*.03;
+  vec3 col = vec3(0.);
+  float wGlow = 0., bGlow = 0.;
+  if (uFx > .001){
+    // ---- wall (only where you are not)
+    vec3 wallC = vec3(0.);
+    if (m < .999){
+      vec3 wd = dotsAt(p, vec2(1., 0.), 1.);
+      float wcov = max(1. - smoothstep(-aa, aa, wd.x), smoothstep(.85, 1.12, uSwell));
+      // one light from the upper left: your shadow falls down and to the right, and fades as you vanish
+      vec4 Fs = texture(uField, uv - vec2(.035, .05)/uAsp);
+      float sh = smoothstep(.15, .75, Fs.a)*(.25 + .75*smoothstep(0., 1., Fs.b));
+      float shade = 1. - sh*(uDark > .5 ? .5 : .2);
+      vec3 wdot = uDot*(1. - .05*smoothstep(.65, 1., wd.y))*(1. + (vnoise(p*140.) - .5)*.05);
+      wallC = mix(uWall*paper, wdot, wcov)*shade;
+      vec4 st = texture(uStick, uv);
+      wallC = mix(wallC, uDot*shade*(1. - .04*st.g), st.a);
+      wGlow = max(exp(-max(wd.x, 0.)/(uS*.12)), st.a)*shade;
+    }
+    // ---- you
+    vec3 bodyC = vec3(0.);
+    if (m > .001){
+      vec3 bd = bodyDots(p, D);
+      float bcov = max(1. - smoothstep(-aa, aa, bd.x), smoothstep(.85, 1.12, uSwell));
+      float tl = tone(lum);
+      vec3 photo = tri(tl);
+      float relief = mix(1., .8 + .4*tl, uResid);
+      vec3 bodyBase = mix(uWall*paper*relief, photo, vis);
+      // painted dots take the light of the skin under them
+      vec3 bdot = uDot*(1. - .05*smoothstep(.65, 1., bd.y));
+      float lit = uGlow > .5 ? mix(1., .75 + .35*tl, vis) : mix(relief, .42 + .78*tl, vis);
+      bodyC = mix(bodyBase, bdot*lit, bcov);
+      // the edge of a present body is a little darker: it turns away from the light
+      bodyC *= 1. - .22*vis*(1. - smoothstep(.2, .7, h))*(uDark > .5 ? 0. : 1.);
+      bGlow = exp(-max(bd.x, 0.)/(uS*.12))*(.4 + .6*vis);
+    }
+    col = mix(wallC, bodyC, m);
+    // NUIT: the dots give light
+    if (uGlow > .5) col += uDot*mix(wGlow, bGlow, m)*.16;
+    // flying dots, peeled off you, in front of everything
+    vec4 fl = texture(uFly, uv);
+    col = mix(col, uDot*(.85 + .15*fl.g), fl.a);
+  }
+  // ---- the plain camera, under the first dots of the change
+  if (uFx < .999){
+    vec3 plain = raw;
+    if (uPopT > -.5 && uPopT < 8.5){
+      vec3 pd = dotsAt(p, vec2(1., 0.), 1.);
+      plain = mix(plain, uDot, 1. - smoothstep(-aa, aa, pd.x));
+    }
+    col = mix(plain, col, uFx);
+  }
+  // film grain and a soft vignette
+  float gn = hash(gl_FragCoord.xy + fract(uT*7.13)*311.) - .5;
+  col += gn*uGrain*(uDark > .5 ? .05 : .075);
+  vec2 vv = uv - .5; col *= 1. - .16*pow(dot(vv, vv)*2.2, 1.6);
+  o = vec4(clamp(col, 0., 1.), 1.);
+}`;
+function sh(type, src){ const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+function prog(fs){
+  const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'p'); gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const U = {}, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++){ const a = gl.getActiveUniform(p, i); U[a.name] = gl.getUniformLocation(p, a.name); }
+  return { p, U };
+}
+function mkTex(filter){ const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter || gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); return t; }
+function initGL(){
+  if (!gl) throw new Error('WebGL2 が使えません');
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  PR = prog(FS);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  texCam = mkTex(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+  texMask = mkTex(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([0]));
+  texField = mkTex(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([128, 128, 0, 0]));
+  texStick = mkTex(); texFly = mkTex(); texField2 = mkTex(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([128, 128, 255, 0]));
+  for (const t of [texStick, texFly]){ gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0])); }
+}
+
+/* ---------------- the field: a small screen-space grid on the CPU ---------------- */
+const RESCAP = (+new URLSearchParams(location.search).get('px') || 1.8)*1e6;   // pixel budget (?px= for tests)
+const GS = 96;                         // cells on the short edge
+const FD = {
+  w: 0, h: 0, lum: null, prev: null, msk: null, mprev: null, vx: null, vy: null, dx: null, dy: null, pr: null, ht: null, tmp: null, tmp2: null,
+  ix: null, iy: null, it: null, sxx: null, sxy: null, syy: null, sxt: null, syt: null, a: null, buf: null, ok: false, warm: 0,
+  cv: null, cx: null, mcv: null, mcx: null, mimg: null, mw: 0, mh: 0,
+  resize(){
+    const w = Math.max(8, Math.round(GS*W/S)), h = Math.max(8, Math.round(GS*H/S));
+    if (w === this.w && h === this.h) return;
+    this.w = w; this.h = h; const N = w*h, f = () => new Float32Array(N);
+    Object.assign(this, { lum: f(), prev: f(), msk: f(), mprev: f(), vx: f(), vy: f(), dx: f(), dy: f(), pr: f(), ht: f(), tmp: f(), tmp2: f(),
+      ix: f(), iy: f(), it: f(), sxx: f(), sxy: f(), syy: f(), sxt: f(), syt: f(), a: f(), ndx: f(), ndy: f(), npr: f(), en: f(), c: f(), cp: f(), cc: f(), ccp: f(), cu: f(), cvv: f(), gu: f(), gv: f(), ux: f(), uy: f(), buf: new Uint8Array(N*4), buf2: new Uint8Array(N*4), warm: 0 });
+    if (!this.cv){ this.cv = document.createElement('canvas'); this.cx = this.cv.getContext('2d', { willReadFrequently: true }); }
+    this.cv.width = w; this.cv.height = h;
+  },
+};
+// draw a source (video or mask canvas) into the grid in screen space: cover-cropped, mirrored for the front camera
+function gridDraw(src){
+  const c = FD.cx; c.setTransform(1, 0, 0, 1, 0, 0); c.clearRect(0, 0, FD.w, FD.h);
+  const sw = src.videoWidth || src.width, shh = src.videoHeight || src.height;
+  if (mirrored()){ c.translate(FD.w, 0); c.scale(-1, 1); }
+  c.drawImage(src, crop[0]*sw, crop[1]*shh, crop[2]*sw, crop[3]*shh, 0, 0, FD.w, FD.h);
+  return c.getImageData(0, 0, FD.w, FD.h).data;
+}
+function boxBlur(a, out, tmp, w, h, r){
+  // separable running box
+  for (let j = 0; j < h; j++){ const o = j*w; let s = 0;
+    for (let i = -r; i <= r; i++) s += a[o + clamp(i, 0, w - 1)];
+    for (let i = 0; i < w; i++){ tmp[o + i] = s/(2*r + 1); s += a[o + Math.min(w - 1, i + r + 1)] - a[o + Math.max(0, i - r)]; } }
+  for (let i = 0; i < w; i++){ let s = 0;
+    for (let j = -r; j <= r; j++) s += tmp[clamp(j, 0, h - 1)*w + i];
+    for (let j = 0; j < h; j++){ out[j*w + i] = s/(2*r + 1); s += tmp[Math.min(h - 1, j + r + 1)*w + i] - tmp[Math.max(0, j - r)*w + i]; } }
+}
+// one level of Lucas–Kanade: the motion that takes Ip to I, starting from a guess (gu, gv), in cells per frame
+function lkLevel(I, Ip, w, h, gu, gv, ou, ov, lim){
+  const N = w*h, ix = FD.ix, iy = FD.iy, it = FD.it, sxx = FD.sxx, sxy = FD.sxy, syy = FD.syy, sxt = FD.sxt, syt = FD.syt;
+  for (let j = 0; j < h; j++) for (let i = 0; i < w; i++){
+    const o = j*w + i;
+    const gx = (I[j*w + Math.min(w - 1, i + 1)] - I[j*w + Math.max(0, i - 1)])*.5, gy = (I[Math.min(h - 1, j + 1)*w + i] - I[Math.max(0, j - 1)*w + i])*.5;
+    let pv = Ip[o];
+    if (gu){
+      const sx = clamp(i - gu[o], 0, w - 1), sy = clamp(j - gv[o], 0, h - 1), x0 = sx | 0, y0 = sy | 0, x1 = Math.min(w - 1, x0 + 1), y1 = Math.min(h - 1, y0 + 1), fx = sx - x0, fy = sy - y0;
+      pv = (Ip[y0*w + x0]*(1 - fx) + Ip[y0*w + x1]*fx)*(1 - fy) + (Ip[y1*w + x0]*(1 - fx) + Ip[y1*w + x1]*fx)*fy;
+    }
+    const t = I[o] - pv;
+    sxx[o] = gx*gx; sxy[o] = gx*gy; syy[o] = gy*gy; sxt[o] = gx*t; syt[o] = gy*t;
+  }
+  for (const a of [sxx, sxy, syy, sxt, syt]) boxBlur(a, a, FD.tmp, w, h, 2);
+  for (let o = 0; o < N; o++){
+    const a = sxx[o] + 1e-5, b = sxy[o], d = syy[o] + 1e-5, det = a*d - b*b;
+    let u = 0, v = 0;
+    if (det > 1e-7){ u = -(d*sxt[o] - b*syt[o])/det; v = -(a*syt[o] - b*sxt[o])/det; }
+    const mg = Math.hypot(u, v); if (mg > lim){ u *= lim/mg; v *= lim/mg; }
+    ou[o] = (gu ? gu[o] : 0) + u; ov[o] = (gv ? gv[o] : 0) + v;
+  }
+}
+let oblit = 0, cover = 0, bodyCx = .5, bodyCy = .5, speedMean = 0;
+// one camera frame: read the grid, estimate motion, carry your dots with you, let them drift home when you are still
+function fieldStep(dt, newFrame, segOK){
+  const w = FD.w, h = FD.h, N = w*h;
+  if (newFrame){
+    const px = gridDraw(vid);
+    let mpx = null;
+    if (segOK && MK.cv) mpx = gridDraw(MK.cv);
+    const L = FD.lum, M = FD.msk;
+    FD.prev.set(L); FD.mprev.set(M);
+    for (let i = 0, k = 0; i < N; i++, k += 4){
+      L[i] = (px[k]*.299 + px[k + 1]*.587 + px[k + 2]*.114)/255;
+      M[i] = mpx ? mpx[k]/255 : 1;
+    }
+    FD.warm++;
+    // Lucas–Kanade on brightness plus the cut-out (the cut-out gives the body a strong edge to hold on to),
+    // coarse level first so a fast arm is still caught, then refined on the full grid
+    const C = FD.c, Cp = FD.cp;
+    Cp.set(C);
+    for (let o = 0; o < N; o++) C[o] = L[o] + .6*M[o];
+    const cw = Math.ceil(w/4), ch = Math.ceil(h/4), CC = FD.cc, CCp = FD.ccp;
+    if (FD.warm > 2){
+      for (let J = 0; J < ch; J++) for (let I = 0; I < cw; I++){
+        let a = 0, b = 0, n = 0;
+        for (let j = J*4; j < Math.min(h, J*4 + 4); j++) for (let i = I*4; i < Math.min(w, I*4 + 4); i++){ a += C[j*w + i]; b += Cp[j*w + i]; n++; }
+        CC[J*cw + I] = a/n; CCp[J*cw + I] = b/n;
+      }
+      lkLevel(CC, CCp, cw, ch, null, null, FD.cu, FD.cvv, 2.5);
+      boxBlur(FD.cu, FD.cu, FD.tmp, cw, ch, 1); boxBlur(FD.cvv, FD.cvv, FD.tmp, cw, ch, 1);
+      for (let j = 0; j < h; j++) for (let i = 0; i < w; i++){ const k = (j >> 2)*cw + (i >> 2); FD.gu[j*w + i] = FD.cu[k]*4; FD.gv[j*w + i] = FD.cvv[k]*4; }
+      lkLevel(C, Cp, w, h, FD.gu, FD.gv, FD.ux, FD.uy, 2);
+    } else { FD.ux.fill(0); FD.uy.fill(0); }
+    const fdt = Math.max(1/60, Math.min(.25, vidDt));
+    for (let o = 0; o < N; o++){
+      // cells per frame -> short-edge units per second
+      FD.vx[o] = FD.ux[o]/GS/fdt; FD.vy[o] = FD.uy[o]/GS/fdt; FD.it[o] = FD.warm > 2 ? C[o] - Cp[o] : 0;
+    }
+    // one moving body moves as a piece: smooth the flow
+    boxBlur(FD.vx, FD.vx, FD.tmp, w, h, 2); boxBlur(FD.vy, FD.vy, FD.tmp, w, h, 2);
+    // the body's thickness: a soft, rounded version of the cut-out
+    boxBlur(M, FD.tmp2, FD.tmp, w, h, 5); boxBlur(FD.tmp2, FD.ht, FD.tmp, w, h, 5);
+    for (let o = 0; o < N; o++){ const v = 1 - FD.ht[o]; FD.ht[o] = 1 - v*v; }   // a dome, steep at the edge like a shoulder
+    // how much changed here (direction-free): catches movement the flow can't follow
+    const E = FD.en;
+    for (let o = 0; o < N; o++) FD.tmp2[o] = Math.abs(FD.it[o]);
+    boxBlur(FD.tmp2, E, FD.tmp, w, h, 2);
+  }
+  // ---- carry and forget (every frame, real time)
+  const DX = FD.dx, DY = FD.dy, PRs = FD.pr, M = FD.msk, nx = FD.ndx, ny = FD.ndy, np = FD.npr;
+  const T = vanishSec(), back = 1/(T*.45);
+  let sumP = 0, sumM = 0, cxs = 0, cys = 0, sp = 0;
+  for (let j = 0; j < h; j++) for (let i = 0; i < w; i++){
+    const o = j*w + i, m = M[o];
+    let vx = FD.vx[o], vy = FD.vy[o];
+    if (!fin(vx) || !fin(vy)){ vx = vy = 0; }
+    // semi-Lagrangian: the dot pattern and the presence ride along with the moving body
+    const sx = clamp(i - vx*dt*GS, 0, w - 1), sy = clamp(j - vy*dt*GS, 0, h - 1);
+    const x0 = sx | 0, y0 = sy | 0, x1 = Math.min(w - 1, x0 + 1), y1 = Math.min(h - 1, y0 + 1), fx = sx - x0, fy = sy - y0;
+    const bl = (A) => (A[y0*w + x0]*(1 - fx) + A[y0*w + x1]*fx)*(1 - fy) + (A[y1*w + x0]*(1 - fx) + A[y1*w + x1]*fx)*fy;
+    let dx = bl(DX), dy = bl(DY), pr = bl(PRs);
+    const spd = Math.hypot(vx, vy);
+    const act = Math.max(clamp((spd - .02)/.16, 0, 1), clamp((FD.en[o] - .022)/.07, 0, 1))*m;
+    // moving: the dots go with you (an offset from the wall's pattern); still: they drift home to the wall's pattern
+    dx -= vx*dt*m; dy -= vy*dt*m;
+    const home = Math.exp(-dt*back*(1 - act)*(m > .2 ? 1 : 6));
+    dx *= home; dy *= home;
+    const dm = Math.hypot(dx, dy); if (dm > .36){ dx *= .36/dm; dy *= .36/dm; }
+    if (act > pr) pr += (act - pr)*(1 - Math.exp(-dt*9));
+    else pr = Math.max(0, pr - dt/T*(m > .2 ? 1 : 5));
+    nx[o] = dx; ny[o] = dy; np[o] = pr;
+    if (m > .5){ sumP += pr; sumM++; cxs += i; cys += j; sp += spd; }
+  }
+  // a little spatial softening so you emerge as a soft-edged shape, not cell by cell
+  boxBlur(np, PRs, FD.tmp, w, h, 1);
+  boxBlur(nx, DX, FD.tmp, w, h, 1); boxBlur(ny, DY, FD.tmp, w, h, 1);
+  for (let o = 0; o < N; o++) FD.a[o] = M[o];
+  cover = sumM/N;
+  if (sumM > 0){ bodyCx = cxs/sumM/w; bodyCy = cys/sumM/h; speedMean = sp/sumM; }
+  else speedMean = 0;
+  oblit = sumM > 0 ? 1 - sumP/sumM : 0;
+  // upload
+  const B = FD.buf;
+  for (let o = 0, k = 0; o < N; o++, k += 4){
+    B[k] = clamp(DX[o]/.4*.5 + .5, 0, 1)*255 + .5; B[k + 1] = clamp(DY[o]/.4*.5 + .5, 0, 1)*255 + .5;
+    B[k + 2] = clamp(PRs[o], 0, 1)*255 + .5; B[k + 3] = clamp(FD.ht[o], 0, 1)*255 + .5;
+  }
+  gl.bindTexture(gl.TEXTURE_2D, texField); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, B);
+  // the slope of the body: which way it turns away, and how far (a dot painted there is squashed by nz)
+  if (newFrame){
+    const B2 = FD.buf2, Ht = FD.ht;
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++){
+      const o = j*w + i, k = o*4;
+      const gx = (Ht[j*w + Math.min(w - 1, i + 1)] - Ht[j*w + Math.max(0, i - 1)])*.5*GS, gy = (Ht[Math.min(h - 1, j + 1)*w + i] - Ht[Math.max(0, j - 1)*w + i])*.5*GS;
+      const G = Math.hypot(gx, gy), nz = 1/Math.sqrt(1 + G*G*.08);
+      B2[k] = (G > 1e-3 ? gx/G : 1)*127.5 + 127.5; B2[k + 1] = (G > 1e-3 ? gy/G : 0)*127.5 + 127.5; B2[k + 2] = nz*255 + .5; B2[k + 3] = 255;
+    }
+    gl.bindTexture(gl.TEXTURE_2D, texField2); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, B2);
+  }
+}
+
+/* ---------------- dots that peel off you and stick to the wall ---------------- */
+const STK = { cv: null, cx: null, fv: null, fx: null, w: 0, h: 0, dirty: true, flyDirty: false, redrawAt: 0, n: 0, list: [] };
+const flies = [];
+const STICK_MAX = 520;
+function stickResize(){
+  const w = Math.max(16, W), h = Math.max(16, H);
+  if (!STK.cv){ STK.cv = document.createElement('canvas'); STK.cx = STK.cv.getContext('2d'); STK.fv = document.createElement('canvas'); STK.fx = STK.fv.getContext('2d'); }
+  if (w === STK.w && h === STK.h) return;
+  STK.cv.width = w; STK.cv.height = h; STK.fv.width = w; STK.fv.height = h; STK.w = w; STK.h = h;
+  STK.dirty = true; STK.flyDirty = true;
+}
+// a hand-painted dot: a circle with a slightly wobbling edge. x, y in screen uv; r in short-edge units; sx stretches it along ang
+function paintDot(c, x, y, r, seed, sx, ang){
+  const k = Math.min(STK.w, STK.h), R = r*k; if (!(R > .3)) return;
+  c.save(); c.translate(x*STK.w, y*STK.h); c.rotate(ang || 0); c.scale(sx || 1, 1/Math.sqrt(sx || 1));
+  c.beginPath();
+  for (let n = 0; n <= 32; n++){
+    const a = n/32*Math.PI*2, rr = R*(1 + .034*Math.sin(3*a + seed*31) + .022*Math.sin(5*a + seed*47) + .012*Math.sin(9*a + seed*13));
+    n ? c.lineTo(Math.cos(a)*rr, Math.sin(a)*rr) : c.moveTo(rr, 0);
+  }
+  c.closePath(); c.fillStyle = 'rgb(255,' + (seed*255 | 0) + ',255)'; c.fill(); c.restore();
+}
+// the room keeps every sticker for a while; at the end of its life a sticker shrinks away (the oldest go first when the wall is full)
+function stickDot(x, y, r, seed){
+  if (!fin(x) || !fin(y) || !fin(r)) return;
+  STK.list.push({ x, y, r, seed, t: 0, life: 12 + P.keep*P.keep*240 }); STK.n++;
+  if (STK.list.length > STICK_MAX){ for (let i = 0; i < STK.list.length - STICK_MAX; i++) STK.list[i].life = Math.min(STK.list[i].life, STK.list[i].t + 1.2); }
+  STK.dirty = true;
+}
+function stepStickers(dt){
+  let aging = false;
+  for (let n = STK.list.length - 1; n >= 0; n--){
+    const s = STK.list[n]; s.t += dt;
+    if (s.t >= s.life){ STK.list.splice(n, 1); STK.dirty = true; continue; }
+    if (s.life - s.t < 1.3 || s.t < .2) aging = true;
+  }
+  const now = performance.now();
+  if ((STK.dirty || aging) && now >= STK.redrawAt){
+    STK.redrawAt = now + 66; STK.dirty = false;
+    const c = STK.cx; c.clearRect(0, 0, STK.w, STK.h);
+    for (const s of STK.list){
+      const end = smooth(0, 1.3, s.life - s.t);                      // shrink away at the end
+      const land = s.t < .2 ? 1 + .18*Math.sin(s.t/.2*Math.PI) : 1;  // a small squash as it lands
+      paintDot(c, s.x, s.y, s.r*end*land, s.seed, 1, 0);
+    }
+    gl.bindTexture(gl.TEXTURE_2D, texStick); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, STK.cv);
+  }
+}
+function spawnFly(x, y, vx, vy, r){
+  if (flies.length >= 260) return;
+  flies.push({ x, y, vx, vy, r, r0: r, t: 0, life: .32 + Math.random()*.4, seed: Math.random(), spin: (Math.random() - .5)*4 });
+}
+function stepFlies(dt){
+  const ax = W/S, ay = H/S;
+  for (let n = flies.length - 1; n >= 0; n--){
+    const f = flies[n]; f.t += dt;
+    const drag = Math.exp(-dt*3.2);
+    f.vx *= drag; f.vy = f.vy*drag + dt*.35;
+    f.x += f.vx*dt/ax; f.y += f.vy*dt/ay;
+    // it travels back towards the wall: shrinks a little as it goes
+    const k = f.t/f.life; f.r = f.r0*(1 - .22*smooth(0, 1, k));
+    if (k >= 1 || f.x < -.05 || f.x > 1.05 || f.y > 1.05){
+      if (f.x > -.02 && f.x < 1.02 && f.y > -.02 && f.y < 1.02){ stickDot(f.x, f.y, f.r, f.seed); popSound(f.r, f.x); }
+      flies.splice(n, 1);
+    }
+  }
+  const c = STK.fx;
+  if (flies.length || STK.flyDirty){
+    c.clearRect(0, 0, STK.w, STK.h);
+    for (const f of flies){
+      const sp = Math.hypot(f.vx, f.vy), st = 1 + Math.min(1.4, sp*1.1);
+      paintDot(c, f.x, f.y, f.r, f.seed, st, Math.atan2(f.vy*ay, f.vx*ax));
+    }
+    STK.flyDirty = flies.length > 0;
+    gl.bindTexture(gl.TEXTURE_2D, texFly); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, STK.fv);
+  }
+  stepStickers(dt);
+}
+function clearStickers(){ for (const s of STK.list) s.life = Math.min(s.life, s.t + .6 + Math.random()*.9); STK.dirty = true; }
+// fast movement peels dots off where you move: they fly the way you moved and land on the wall
+let shedAcc = 0, burstReady = false;
+function shed(dt){
+  if (mode !== 'on' || P.shed <= 0) return;
+  const w = FD.w, h = FD.h, s = dotSpacing();
+  const want = P.shed*dt*420;  // tries per frame
+  shedAcc += want;
+  let tries = Math.min(40, Math.floor(shedAcc)); shedAcc -= tries;
+  for (let t = 0; t < tries; t++){
+    const i = Math.random()*w | 0, j = Math.random()*h | 0, o = j*w + i;
+    if (FD.msk[o] < .6) continue;
+    const vx = FD.vx[o], vy = FD.vy[o], sp = Math.hypot(vx, vy);
+    if (!(sp > .22) || FD.en[o] < .04) continue;
+    if (Math.random() > Math.min(1, (sp - .22)*1.6)*.8) continue;
+    const r = s*.31*(.82 + .34*Math.random());
+    const a = (Math.random() - .5)*.9, c = Math.cos(a), sn = Math.sin(a), k = 1.1 + Math.random()*1.1;
+    spawnFly((i + .5)/w, (j + .5)/h, (vx*c - vy*sn)*k, (vx*sn + vy*c)*k, r);
+  }
+}
+function burst(n){
+  const w = FD.w, h = FD.h, s = dotSpacing(); let made = 0;
+  for (let t = 0; t < n*20 && made < n; t++){
+    const i = Math.random()*w | 0, j = Math.random()*h | 0, o = j*w + i;
+    if (FD.msk[o] < .6) continue;
+    const a = Math.random()*Math.PI*2, v = .5 + Math.random()*.9;
+    spawnFly((i + .5)/w, (j + .5)/h, Math.cos(a)*v + FD.vx[o], Math.sin(a)*v - .2 + FD.vy[o], s*.31*(.82 + .34*Math.random())); made++;
+  }
+}
+
+/* ---------------- camera ---------------- */
+let facing = 'user', stream = null, camOK = false;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+const mirrored = () => facing === 'user';
+let crop = [0, 0, 1, 1];
+function updateCrop(){
+  const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9;
+  const sc = Math.max(W/vw, H/vh), sw = W/sc/vw, shh = H/sc/vh;
+  crop = [(1 - sw)/2, (1 - shh)/2, sw, shh];
+}
+
+/* ---------------- the cut-out: MediaPipe ImageSegmenter (dynamic import) ---------------- */
+const VISION = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
+let segmenter = null, visionFailed = false, lastTs = 0, lastVT = -1, extSeg = false;
+const MK = { buf: null, w: 0, h: 0, has: false, at: -1e9, n: 0, cv: null, cx: null, img: null };
+async function initVision(){
+  let v, fs;
+  try {
+    v = await import(VISION + '/vision_bundle.mjs');
+    fs = await v.FilesetResolver.forVisionTasks(VISION + '/wasm');
+  } catch (e) {
+    console.warn(e); visionFailed = true;
+    if (!extSeg) say('人の切り抜きを読み込めませんでした（ネット接続を確認）。\n画面ぜんぶが水玉の体になります。', 7000);
+    return;
+  }
+  const make = async (C, o) => { try { return await C.createFromOptions(fs, o('GPU')); } catch (e) { return await C.createFromOptions(fs, o('CPU')); } };
+  try { segmenter = await make(v.ImageSegmenter, d => ({ baseOptions: { modelAssetPath: SEG_MODEL, delegate: d }, runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false })); }
+  catch (e) { console.warn(e); visionFailed = true; if (!extSeg) say('人の切り抜きを読み込めませんでした。', 5000); }
+}
+function detect(now){
+  if (!segmenter || extSeg || !camOK || vid.readyState < 2) return;
+  const vt = vid.currentTime; if (vt === lastVT) return; lastVT = vt;
+  const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts;
+  try {
+    segmenter.segmentForVideo(vid, ts, r => { const ms = r && r.confidenceMasks; if (!ms || !ms.length) return;
+      const mk = ms[ms.length - 1]; ingestMask(mk.getAsFloat32Array(), mk.width, mk.height); });
+  } catch (e) {}
+}
+// a person mask in camera space (not mirrored), 0..1; bad input is ignored, never thrown
+function ingestMask(data, w, h){
+  w = w | 0; h = h | 0;
+  if (!data || !(w > 0) || !(h > 0) || w*h > 4e6 || !(data.length >= w*h)) return false;
+  if (!MK.buf || MK.buf.length !== w*h) MK.buf = new Uint8Array(w*h);
+  if (!MK.cv){ MK.cv = document.createElement('canvas'); MK.cx = MK.cv.getContext('2d', { willReadFrequently: true }); }
+  if (MK.w !== w || MK.h !== h){ MK.cv.width = w; MK.cv.height = h; MK.img = MK.cx.createImageData(w, h); }
+  const d = MK.img.data;
+  for (let i = 0, N = w*h, k = 0; i < N; i++, k += 4){
+    let m = +data[i]; if (!(m >= 0)) m = 0; else if (m > 1) m = 1;
+    const b = m*255 + .5 | 0; MK.buf[i] = b; d[k] = d[k + 1] = d[k + 2] = b; d[k + 3] = 255;
+  }
+  MK.cx.putImageData(MK.img, 0, 0);
+  MK.n++; MK.w = w; MK.h = h; MK.has = true; MK.at = performance.now(); MK.dirty = true;
+  return true;
+}
+
+/* ---------------- sound: a pop for every dot that lands, a bell when you are gone ---------------- */
+let AC = null, bus = null, wet = null, recDest = null, noiseBuf = null, sndOn = true, popBudget = 0;
+function initAudio(){
+  if (AC) return; const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
+  AC = new C(); bus = AC.createGain(); bus.gain.value = .8; bus.connect(AC.destination);
+  try { recDest = AC.createMediaStreamDestination(); bus.connect(recDest); } catch (e) { recDest = null; }
+  noiseBuf = AC.createBuffer(1, AC.sampleRate, AC.sampleRate); const nd = noiseBuf.getChannelData(0);
+  for (let i = 0; i < nd.length; i++) nd[i] = Math.random()*2 - 1;
+  const len = Math.round(AC.sampleRate*3.2), ir = AC.createBuffer(2, len, AC.sampleRate);
+  for (let c = 0; c < 2; c++){ const d = ir.getChannelData(c); for (let i = 0; i < len; i++) d[i] = (Math.random()*2 - 1)*Math.pow(1 - i/len, 3); }
+  const cvb = AC.createConvolver(); cvb.buffer = ir; wet = AC.createGain(); wet.gain.value = .5; wet.connect(cvb); cvb.connect(bus);
+}
+function popSound(r, x, gain){
+  if (!AC || !sndOn) return; if (popBudget <= 0) return; popBudget -= 1;
+  const t = AC.currentTime + Math.random()*.012, sz = clamp(r/.05, .4, 1.6);
+  const f0 = (520 + Math.random()*120)/sz;
+  const o = AC.createOscillator(); o.type = 'sine';
+  o.frequency.setValueAtTime(f0*1.6, t); o.frequency.exponentialRampToValueAtTime(f0*.62, t + .07);
+  const g = AC.createGain(); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime((gain || .07), t + .004); g.gain.exponentialRampToValueAtTime(.0001, t + .11);
+  const n = AC.createBufferSource(); n.buffer = noiseBuf; const hp = AC.createBiquadFilter(); hp.type = 'bandpass'; hp.frequency.value = 2600/sz; hp.Q.value = 1.2;
+  const ng = AC.createGain(); ng.gain.setValueAtTime(.0001, t); ng.gain.exponentialRampToValueAtTime((gain || .07)*.5, t + .002); ng.gain.exponentialRampToValueAtTime(.0001, t + .025);
+  const pan = AC.createStereoPanner ? AC.createStereoPanner() : null; if (pan) pan.pan.value = clamp((x - .5)*1.5, -1, 1);
+  const out = pan || bus; if (pan) pan.connect(bus);
+  o.connect(g); g.connect(out); n.connect(hp); hp.connect(ng); ng.connect(out);
+  o.start(t); o.stop(t + .13); n.start(t, Math.random()*.9); n.stop(t + .03);
+}
+function bell(){
+  if (!AC || !sndOn) return; const t = AC.currentTime;
+  // a quiet open chord, struck once
+  [[523.25, .05], [783.99, .035], [1174.66, .022], [1567.98, .012]].forEach(([f, a], k) => {
+    const g = AC.createGain(); const tt = t + k*.07;
+    g.gain.setValueAtTime(.0001, tt); g.gain.exponentialRampToValueAtTime(a, tt + .01); g.gain.exponentialRampToValueAtTime(.0001, tt + 3.8);
+    [[1, 1], [2.76, .18], [5.4, .05]].forEach(([r, b]) => { const o = AC.createOscillator(); o.frequency.value = f*r; const og = AC.createGain(); og.gain.value = b; o.connect(og); og.connect(g); o.start(tt); o.stop(tt + 4); });
+    g.connect(bus); g.connect(wet);
+  });
+}
+function swellSound(up){
+  if (!AC || !sndOn) return; const t = AC.currentTime;
+  const n = AC.createBufferSource(); n.buffer = noiseBuf; n.loop = true; const bp = AC.createBiquadFilter(); bp.type = 'lowpass';
+  bp.frequency.setValueAtTime(up ? 300 : 3000, t); bp.frequency.exponentialRampToValueAtTime(up ? 3000 : 300, t + .5); bp.Q.value = 3;
+  const g = AC.createGain(); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.06, t + .4); g.gain.exponentialRampToValueAtTime(.0001, t + .65);
+  n.connect(bp); bp.connect(g); g.connect(bus); n.start(t); n.stop(t + .7);
+  const o = AC.createOscillator(); o.frequency.value = up ? 98 : 73.4; const og = AC.createGain();
+  og.gain.setValueAtTime(.0001, t + .42); og.gain.exponentialRampToValueAtTime(.09, t + .45); og.gain.exponentialRampToValueAtTime(.0001, t + 1.6);
+  o.connect(og); og.connect(bus); og.connect(wet); o.start(t + .4); o.stop(t + 1.7);
+}
+
+/* ---------------- modes: plain camera <-> the dotted room ---------------- */
+let mode = 'plain', modeT = 0, fx = 0, popT = -1, swell = 0, freezeT = -1, popsDone = 0;
+function setMode(on){
+  const now = performance.now();
+  if (on && (mode === 'plain' || mode === 'closing')){ mode = 'opening'; modeT = now; popsDone = 0; }
+  else if (!on && (mode === 'on' || mode === 'opening')){ mode = 'closing'; modeT = now; swellSound(false); }
+  $('mode').textContent = on ? '素のカメラ' : '水玉';
+}
+function stepMode(now){
+  const t = freezeT >= 0 ? freezeT : (now - modeT)/1000;
+  if (mode === 'opening'){
+    // dots are slapped on around you, swell until the screen is one colour, then shrink back onto a new room
+    popT = Math.min(1.25, t*1.15);
+    const up = smooth(1.05, 1.45, t), dn = smooth(1.5, 2.25, t);
+    swell = up*1.15 - dn*1.15;
+    if (t >= 1.47 && fx < 1) FD.pr && FD.pr.fill(1);      // you arrive in the room fully present, then start to vanish
+    fx = t >= 1.47 ? 1 : 0;
+    if (t >= 1.47) popT = 9;
+    // pops while they land
+    const want = Math.floor(clamp(t/1.1, 0, 1)*26);
+    while (popsDone < want){ popsDone++; popBudget = Math.max(popBudget, 1); popSound(.03 + Math.random()*.03, Math.random(), .05); }
+    if (t >= 1.0 && popsDone < 999){ popsDone = 999; swellSound(true); }
+    if (t > 2.3 && freezeT < 0){ mode = 'on'; swell = 0; }
+  } else if (mode === 'on'){ fx = 1; popT = 9; swell = 0; }
+  else if (mode === 'closing'){
+    const up = smooth(0, .45, t);
+    if (t < .47){ fx = 1; popT = 9; swell = up*1.15; }
+    else { fx = 0; swell = 1.15*(1 - smooth(.47, .9, t)); popT = 1.25 - smooth(.6, 1.5, t)*1.6; }
+    if (t > 1.55 && freezeT < 0){ mode = 'plain'; }
+  } else { fx = 0; popT = -1; swell = 0; }
+}
+
+/* ---------------- frame ---------------- */
+let lastT = performance.now(), tStart = performance.now(), fpsv = 30, shotReq = false, lastVidT = -1, vidDt = 1/30, lastVidWall = 0;
+let gone = false, goneT = 0, pulseT = -1, pulseC = [.5, .5], wasGone = false, oblShown = 0;
+function frame(now){
+  requestAnimationFrame(frame);
+  let dt = (now - lastT)/1000; lastT = now; if (!(dt > 0)) dt = 1/60; const pdt = Math.min(dt, .1);
+  fpsv += (1/Math.max(dt, 1e-3) - fpsv)*.05;
+  popBudget = Math.min(6, popBudget + pdt*30);
+  if (!camOK || !PR) return;
+  updateCrop(); detect(now); stepMode(now);
+  let newFrame = false;
+  if (vid.readyState >= 2){
+    const vt = vid.currentTime;
+    if (vt !== lastVidT){ lastVidT = vt; newFrame = true; vidDt = lastVidWall ? (now - lastVidWall)/1000 : 1/30; lastVidWall = now; }
+    if (newFrame){ gl.bindTexture(gl.TEXTURE_2D, texCam); try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, vid); } catch (e) {} }
+  }
+  if (MK.dirty){ MK.dirty = false; gl.bindTexture(gl.TEXTURE_2D, texMask); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, MK.w, MK.h, 0, gl.RED, gl.UNSIGNED_BYTE, MK.buf); }
+  // tracking lost for a while: no cut-out (the whole picture is treated as you), and nothing keeps moving
+  const segOK = MK.has && (extSeg ? now - MK.at < 4000 : now - MK.at < 1500);
+  if (!segOK && MK.has && now - MK.at > 1500){ FD.vx.fill(0); FD.vy.fill(0); }
+  fieldStep(pdt, newFrame && vid.readyState >= 2, segOK);
+  shed(pdt);
+  stepFlies(pdt);
+  // vanishing all the way is an event: a ripple runs through the wall, a bell
+  const T = (now - tStart)/1000;
+  const isGone = mode === 'on' && segOK && cover > .03 && oblit > .93;
+  if (isGone){ goneT += pdt; if (goneT > .8 && !gone){ gone = true; pulseT = 0; pulseC = [bodyCx*W/S, bodyCy*H/S]; bell(); } }
+  else { goneT = 0; if (gone && oblit < .8){ gone = false; if (mode === 'on') burst(Math.round(16 + 34*P.shed)); } }
+  let pR = 0, pA = 0;
+  if (pulseT >= 0){ pulseT += pdt; pR = pulseT*.55; pA = .45*Math.exp(-pulseT*.7); if (pulseT > 4.5) pulseT = -1; }
+  const L = PALS[pal], s = dotSpacing(), U = PR.U;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H); gl.useProgram(PR.p);
+  const bind = (name, unit, t) => { if (U[name] == null) return; gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(U[name], unit); };
+  bind('uCam', 0, texCam); bind('uMask', 1, texMask); bind('uField', 2, texField); bind('uField2', 5, texField2); bind('uStick', 3, texStick); bind('uFly', 4, texFly);
+  gl.uniform2f(U.uRes, W, H); gl.uniform2f(U.uAsp, W/S, H/S); gl.uniform2f(U.uFieldRes, FD.w, FD.h);
+  gl.uniform4f(U.uCrop, crop[0], crop[1], crop[2], crop[3]); gl.uniform1f(U.uMirror, mirrored() ? 1 : 0); gl.uniform1f(U.uHasMask, segOK ? 1 : 0);
+  gl.uniform1f(U.uS, s); gl.uniform1f(U.uT, T); gl.uniform1f(U.uGrain, P.grain); gl.uniform1f(U.uResid, P.resid); gl.uniform1f(U.uGlow, L.glow);
+  gl.uniform1f(U.uFx, fx); gl.uniform1f(U.uPopT, popT); gl.uniform1f(U.uSwell, swell); gl.uniform1f(U.uDark, L.dark ? 1 : 0);
+  const cx = (segOK ? bodyCx : .5)*W/S, cy = (segOK ? bodyCy : .5)*H/S;
+  gl.uniform2f(U.uCen, cx, cy); gl.uniform1f(U.uPopMax, Math.hypot(Math.max(cx, W/S - cx), Math.max(cy, H/S - cy)) + .05);
+  gl.uniform2f(U.uPulseC, pulseC[0], pulseC[1]); gl.uniform1f(U.uPulseR, pR); gl.uniform1f(U.uPulseA, pA);
+  gl.uniform3fv(U.uWall, L.wall); gl.uniform3fv(U.uDot, L.dot); gl.uniform3fv(U.uInk, L.ink); gl.uniform3fv(U.uMid, L.mid); gl.uniform3fv(U.uHi, L.hi);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  oblShown += ((mode === 'on' && segOK && cover > .03 ? oblit : 0) - oblShown)*.1;
+  $('oblb').textContent = Math.round(oblShown*100) + '%';
+  if (shotReq){ shotReq = false; saveShot(); }
+}
+
+/* ---------------- start screen: dots slapped onto a white wall, one by one ---------------- */
+(function startArt(){
+  const c = $('sc'), x = c.getContext('2d'); let raf = 0, t0 = performance.now();
+  function loop(t){
+    if ($('start').style.display === 'none'){ cancelAnimationFrame(raf); return; }
+    raf = requestAnimationFrame(loop);
+    const w = Math.round(innerWidth), h = Math.round(innerHeight);
+    if (c.width !== w || c.height !== h){ c.width = w; c.height = h; }
+    const s = Math.min(w, h)*.11, rh = s*.866, ph = (t - t0)/1000;
+    x.fillStyle = '#f4f1ea'; x.fillRect(0, 0, w, h);
+    x.fillStyle = '#cf1f17';
+    for (let r = 0; r*rh < h + s; r++) for (let q = -1; q*s < w + s; q++){
+      const cx = q*s + (r % 2)*s/2, cy = r*rh;
+      const hsh = Math.abs(Math.sin(q*127.1 + r*311.7)*43758.5453) % 1;
+      const d = Math.hypot(cx - w/2, cy - h/2)/Math.hypot(w/2, h/2);
+      const k = clamp((ph*.55 - d*.8 - hsh*.35)/.25, 0, 1); if (k <= 0) continue;
+      const pk = (1 - Math.pow(1 - k, 3))*(1 + .3*Math.sin(k*Math.PI));
+      const rr = s*.31*(.82 + .34*hsh)*pk*(1 + .05*Math.sin(ph*.8 + hsh*6));
+      x.beginPath(); x.arc(cx, cy, rr, 0, Math.PI*2); x.fill();
+    }
+  }
+  raf = requestAnimationFrame(loop);
+})();
+
+/* ---------------- UI ---------------- */
+const rgb = c => 'rgb(' + c.map(v => Math.round(clamp(v, 0, 1)*255)).join(',') + ')';
+function setPal(i){
+  pal = clamp(i | 0, 0, PALS.length - 1); const L = PALS[pal];
+  document.querySelectorAll('#pals .btn').forEach(b => b.classList.toggle('on', +b.dataset.i === pal));
+  const r = document.documentElement; r.classList.toggle('dark', L.dark);
+  r.style.setProperty('--acc', ['#cf1f17', '#0d0c0a', '#ffdca0', '#bd1512'][pal]);
+  // a museum wall label in the room's own colours
+  $('head').style.setProperty('--hc', rgb(L.dark ? L.dot : L.ink)); $('head').style.setProperty('--hbg', rgb(L.wall.map(v => Math.min(1, v*1.02))));
+  $('palB').textContent = '部屋 ' + L.id; $('sub').textContent = L.id + ' · ' + L.name;
+}
+PALS.forEach((t, i) => {
+  const b = document.createElement('button'); b.className = 'btn'; b.dataset.i = i;
+  const sw = document.createElement('span'); sw.className = 'sw';
+  sw.style.background = 'radial-gradient(circle at 50% 50%,' + rgb(t.dot) + ' 0 3.4px,transparent 4px) 0 0/11px 11px,' + rgb(t.wall);
+  const lb = document.createElement('span'); lb.className = 'lb'; lb.textContent = t.id + ' ' + t.name;
+  b.appendChild(sw); b.appendChild(lb); b.onclick = () => setPal(i); $('pals').appendChild(b);
+});
+$('obl').innerHTML = 'OBLITERATION <b id="oblb">0%</b>';
+setPal(0);
+function resize(){
+  dpr = Math.min(devicePixelRatio || 1, 2);
+  let w = innerWidth*dpr, h = innerHeight*dpr; const k = Math.min(1, Math.sqrt(RESCAP/(w*h))); w = Math.round(w*k); h = Math.round(h*k);
+  W = Math.max(2, w); H = Math.max(2, h); S = Math.min(W, H); cv.width = W; cv.height = H;
+  FD.resize(); stickResize();
+}
+let hinted = false;
+$('go').onclick = async () => {
+  $('go').disabled = true; $('err').textContent = '';
+  try { initAudio(); if (AC && AC.state === 'suspended') AC.resume().catch(() => {}); } catch (e) { console.warn(e); }
+  try { if (!PR){ initGL(); resize(); } } catch (e) { $('err').textContent = 'この端末では描画できませんでした：' + (e && e.message || e); $('go').disabled = false; return; }
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  $('mode').textContent = '水玉';
+  setTimeout(() => { if (mode === 'plain') setMode(true); }, 1100);
+  setTimeout(() => { if (!hinted && !visionFailed){ hinted = true; say('じっとすると、部屋に消える。\n動くと、現れる。', 4600); } }, 3800);
+  if (!segmenter && !visionFailed) initVision();
+};
+$('mode').onclick = () => setMode(!(mode === 'on' || mode === 'opening'));
+$('palB').onclick = () => setPal((pal + 1) % PALS.length);
+$('clear').onclick = () => clearStickers();
+cv.addEventListener('pointerdown', e => {
+  if (!$('panel').classList.contains('hide')){ $('panel').classList.add('hide'); return; }
+  if (mode !== 'on') return;
+  const x = e.clientX/innerWidth, y = e.clientY/innerHeight;
+  // a tap is a visitor's sticker: slapped on the wall where you touch
+  const r = dotSpacing()*.31*(.85 + .3*Math.random());
+  stickDot(x, y, r, Math.random()); popBudget = Math.max(popBudget, 1); popSound(r, x, .09);
+});
+addEventListener('keydown', e => { if (e.code === 'KeyL') setPal((pal + 1) % PALS.length); if (e.code === 'KeyM') setMode(!(mode === 'on' || mode === 'opening')); });
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  lastVT = -1; FD.warm = 0; FD.vx.fill(0); FD.vy.fill(0);
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+['size', 'vanish', 'resid', 'shed', 'keep', 'grain'].forEach(k => { $(k).oninput = e => { P[k] = +e.target.value; }; });
+$('snd').onclick = e => { sndOn = !sndOn; e.currentTarget.textContent = sndOn ? '音 あり' : '音 なし'; };
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'mizutama_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording'){ mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder){ say('このブラウザでは録画できません', 3000); return; }
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracks), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err){ say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext2 = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'mizutama_' + Date.now() + '.' + ext2;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+addEventListener('resize', () => resize());
+if (gl) cv.addEventListener('webglcontextrestored', () => { PR = null; try { initGL(); resize(); STK.dirty = true; MK.dirty = MK.has; } catch (e) {} });
+/* test hook: feed masks as MediaPipe would (video-normalised, not mirrored), read state, sample the screen */
+window.__mizutama = {
+  mask: (data, w, h) => { extSeg = true; return ingestMask(data, w, h); },
+  state: () => ({ mode, fx, popT: +popT.toFixed(3), swell: +swell.toFixed(3), pal: PALS[pal].id, oblit: +oblit.toFixed(3), cover: +cover.toFixed(3),
+    body: [+bodyCx.toFixed(3), +bodyCy.toFixed(3)], speed: +speedMean.toFixed(3), flies: flies.length, stuck: STK.list.length, gone, maskN: MK.n,
+    seg: !!segmenter, visionFailed, fps: +fpsv.toFixed(1), canvas: [W, H], grid: [FD.w, FD.h] }),
+  presence: (x, y) => FD.pr[clamp(Math.floor(y*FD.h), 0, FD.h - 1)*FD.w + clamp(Math.floor(x*FD.w), 0, FD.w - 1)],
+  sample: (x, y) => { const px = new Uint8Array(4); gl.readPixels(clamp(x*W | 0, 0, W - 1), clamp((1 - y)*H | 0, 0, H - 1), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); return [px[0], px[1], px[2]]; },
+  setMode, setPal, set: (k, v) => { P[k] = v; }, freeze: t => { freezeT = fin(t) ? t : -1; }, clear: clearStickers, burst,
+};
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
