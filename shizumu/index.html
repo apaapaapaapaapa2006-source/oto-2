@@ -1,0 +1,861 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<title>SHIZUMU ─ 黒い水鏡</title>
+<meta name="description" content="SHIZUMU ─ 黒い水鏡。真っ暗な虚空に一灯で照らされたあなたが立ち、足もとの黒い鏡に逆さのあなたが映る。じっとしていると水位が上がってあなたは鏡の中へ沈み、動くと波紋が鏡を揺らしてあなたは浮かび上がる。">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<!--
+  SHIZUMU ─ 黒い水鏡（2026-12-17）
+
+  ONE LINE   真っ黒な虚空に、上からの一灯で銀色に照らされたあなた。足もとは黒い鏡の水面で、逆さのあなたが寸分違わず映る。
+             じっとしていると水面がゆっくり上がってあなたは鏡の中へ沈み、動くと波紋が鏡像を揺らしてあなたは浮かび上がる。
+  REFERENCE  ジョナサン・グレイザー「アンダー・ザ・スキン 種の捕食」（2013）の黒い部屋 ── 地平線の無い漆黒、床は黒い鏡、
+             男たちは気づかないまま床に沈み、水面の下で薄暗く宙に浮かぶ。白い部屋の場面。ミカ・レヴィのスコア
+             （ゆっくり滑り落ちる弦のクラスター）。
+             追った細部：背景は本当に黒く、光は人にだけ当たる／水面すれすれは鏡（寸分違わない逆さの像）、手前ほど透けて
+             水の中が見える（フレネル）／水の下の体は冷たく暗く、かすかに歪んで漂う／水面は静かで、波紋は横に潰れた楕円
+             （低い視点からの水平面）／音は和声ではなく、滑り続ける弦。
+  MAIN       あなたが黒い虚空に切り抜かれ、黒い鏡の水面に立つ。静止で沈み、動きで浮かぶ。
+  LAYERS     1 虚空と一灯：人だけを残して部屋を消し、頭上の一灯で銀色に焼く。上の縁に光の輪郭、下へ行くほど闇に落ちる。
+             2 黒い鏡：水面のすぐ下に逆さのあなた。水面から離れるほどぼやけて暗くなり、手前では水の中が透ける。
+             3 水位：じっとしていると水面が上がり、肩・あご・目・頭の順に沈む。頭まで沈むと水面が閉じて低い音が鳴り、
+               水の下にほの暗いあなただけが漂う。動くと水面が下がって浮かび上がる。
+             4 波紋：水面を横切って動いたところ、タップしたところから楕円の波紋が広がり、鏡像を揺らし、一灯を細い銀の弧で返す。
+               頭が沈む瞬間と浮かぶ瞬間には大きな輪。
+             5 水の中：沈んだ体は冷たい色で暗く透け、波でゆらぎ、細かな浮遊物が漂う。
+             6 三つの部屋：VOID（黒い部屋・銀の人）／WHITE（白い部屋・乳白の水）／OXBLOOD（黒い部屋に深い赤の一灯）。
+             7 音：沈むほど下へ滑る弦のクラスター。水面が閉じる低い音、浮かぶ泡の音、波紋のしずく。
+             8 切り替え：素のカメラから部屋の灯りが落ちて人だけが残り、床から黒い水が満ちてくる。戻すと水が引いて灯りが戻る。
+  PALETTE    VOID     虚空 #000000 ／ 銀 #e8ecef ／ 水の下 #2d4a55
+             WHITE    虚空 #f2f1ee ／ 墨 #1d1d1f ／ 乳白の水 #e4e3df
+             OXBLOOD  虚空 #000000 ／ 深い赤 #8c1410 → #f2c9b8 ／ 水の下 #3a0c0c
+  TYPE       Inter Tight 200（題、字間を広く）／ Sometype Mono（記載）／ IBM Plex Sans JP 300（本文）
+  MOTION     水位はゆっくり（静止で約 20 秒で頭まで）。浮かぶのは速く、波紋は 1〜3 秒で消える。フラッシュは使わない。
+  TECH       WebGL2 の一枚のシェーダ。人の切り抜きは ImageSegmenter（動的 import）。波紋は低視点の水平面を
+             斜めにつぶした格子で CPU の波動方程式を解き、R16F のテクスチャで渡す。鏡像は水面で折り返した座標を
+             ミップマップで距離に応じてぼかして引く。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@200;300&family=Sometype+Mono:wght@400&family=IBM+Plex+Sans+JP:wght@300;400&display=swap">
+<style>
+  :root{--ink:#e8ecef;--bg:#000;--dim:rgba(232,236,239,.55);--line:rgba(232,236,239,.2);--glass:rgba(0,0,0,.5)}
+  :root.light{--ink:#1d1d1f;--bg:#f2f1ee;--dim:rgba(29,29,31,.55);--line:rgba(29,29,31,.2);--glass:rgba(242,241,238,.6)}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);overflow:hidden;font-family:"IBM Plex Sans JP","Hiragino Sans",sans-serif;font-weight:300;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #cv{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block;background:#000}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  .btn{appearance:none;border:1px solid var(--line);background:var(--glass);color:var(--ink);font:inherit;font-size:11px;letter-spacing:.16em;
+    height:34px;padding:0 14px;border-radius:0;cursor:pointer;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);transition:border-color .4s,color .4s,background .4s}
+  .btn:hover{border-color:var(--ink)}
+  .btn.on{border-color:var(--ink)}
+  .mono{font-family:"Sometype Mono",ui-monospace,monospace;letter-spacing:.08em}
+  #head{position:fixed;left:calc(env(safe-area-inset-left) + 18px);top:calc(env(safe-area-inset-top) + 16px);z-index:3;pointer-events:none;display:none;color:var(--ink)}
+  .live #head{display:block}
+  #head .t{font-family:"Inter Tight",sans-serif;font-weight:200;font-size:15px;letter-spacing:.62em;line-height:1}
+  #head .s{font-family:"Sometype Mono",monospace;font-size:9.5px;letter-spacing:.22em;color:var(--dim);margin-top:8px;line-height:1.7}
+  .tb{position:fixed;top:calc(env(safe-area-inset-top) + 12px);z-index:3;display:none}
+  .live .tb{display:inline-flex;align-items:center}
+  #gear{right:calc(env(safe-area-inset-right) + 16px);width:36px;padding:0;justify-content:center;font-size:14px}
+  #flip{right:calc(env(safe-area-inset-right) + 58px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:6px;align-items:center;z-index:3;
+    padding:0 12px calc(env(safe-area-inset-bottom) + 16px);flex-wrap:wrap}
+  .live #bar{display:flex}
+  #rec.on{color:#fff;background:#7d1210;border-color:#7d1210}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 16px);top:calc(env(safe-area-inset-top) + 56px);z-index:3;width:min(290px,calc(100vw - 32px));
+    background:var(--glass);border:1px solid var(--line);padding:16px 16px 12px;backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+    transition:opacity .35s;max-height:calc(100dvh - 150px);overflow:auto}
+  #panel.hide{opacity:0;pointer-events:none}
+  #panel h4{margin:14px 0 8px;font-weight:400;font-family:"Sometype Mono",monospace;font-size:9.5px;letter-spacing:.32em;color:var(--dim)}
+  #panel h4:first-child{margin-top:0}
+  #panel label{display:block;font-size:11px;letter-spacing:.12em;margin:12px 0 2px;color:var(--dim)}
+  #panel input[type=range]{width:100%;accent-color:#9aa3a8}
+  #panel .row{display:flex;gap:6px;margin-top:6px}
+  #panel .row .btn{flex:1;height:32px;font-size:10.5px;padding:0 4px}
+  .grid3{display:grid !important;grid-template-columns:1fr 1fr 1fr}
+  .grid3 .btn{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;height:56px;padding:0}
+  .grid3 .sw{display:block;width:44px;height:18px;box-shadow:inset 0 0 0 1px rgba(128,128,128,.35)}
+  .grid3 .lb{font-family:"Sometype Mono",monospace;font-size:9px;letter-spacing:.08em}
+  #panel .note{font-size:10.5px;line-height:1.95;color:var(--dim);margin-top:12px}
+  #say{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 70px);transform:translateX(-50%);z-index:4;pointer-events:none;text-align:center;white-space:pre-line;
+    font-size:12px;letter-spacing:.18em;line-height:2.1;color:var(--ink);padding:4px 16px;width:max-content;max-width:calc(100vw - 32px);opacity:0;transition:opacity 1.2s;
+    text-shadow:0 0 12px var(--bg),0 0 4px var(--bg)}
+  #say.show{opacity:1}
+  #start{position:fixed;inset:0;z-index:5;display:flex;align-items:center;justify-content:center;padding:28px;background:#000;overflow:hidden;color:#e8ecef}
+  #start canvas{position:absolute;inset:0;width:100%;height:100%}
+  #start .in{position:relative;max-width:520px;text-align:center}
+  #start h1{margin:0;font-family:"Inter Tight",sans-serif;font-weight:200;font-size:clamp(30px,8.4vw,60px);letter-spacing:.58em;margin-right:-.58em;line-height:1}
+  #start .sub{margin-top:18px;font-size:clamp(13px,3.4vw,15px);letter-spacing:.6em;margin-right:-.6em;color:rgba(232,236,239,.75)}
+  #start p{font-size:12.5px;line-height:2.3;letter-spacing:.14em;margin:34px 0 0;color:rgba(232,236,239,.82)}
+  #start .ref{font-family:"Sometype Mono",monospace;font-size:9.5px;color:rgba(232,236,239,.42);letter-spacing:.1em;margin-top:18px;line-height:1.9}
+  #go{display:inline-block;margin-top:30px;height:44px;padding:0 40px;font-family:"Inter Tight",sans-serif;font-weight:300;font-size:12px;letter-spacing:.5em;
+    background:transparent;color:#e8ecef;border-color:rgba(232,236,239,.5)}
+  #go:hover{background:#e8ecef;color:#000}
+  #err{margin-top:18px;font-size:12px;line-height:1.9;color:#e7a39a;white-space:pre-line;min-height:1em}
+  @media (max-width:520px){ .btn{padding:0 10px;letter-spacing:.08em} #bar{gap:4px} #start p{font-size:12px;letter-spacing:.1em} }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<div id="head"><div class="t">SHIZUMU</div><div class="s"><span id="sub">VOID</span></div></div>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<div id="bar">
+  <button class="btn" id="mode">素のカメラ</button>
+  <button class="btn" id="palB">VOID</button>
+  <button class="btn mono" id="rec">● REC</button>
+  <button class="btn" id="shot">◉ 保存</button>
+</div>
+<div id="panel" class="hide">
+  <h4>ROOM</h4>
+  <div class="row grid3" id="pals"></div>
+  <label for="sink">沈む速さ</label><input id="sink" type="range" min="0" max="1" step="0.01" value="0.45">
+  <label for="mirror">鏡の深さ</label><input id="mirror" type="range" min="0" max="1" step="0.01" value="0.6">
+  <label for="wave">波の残り</label><input id="wave" type="range" min="0" max="1" step="0.01" value="0.5">
+  <label for="key">一灯の強さ</label><input id="key" type="range" min="0" max="1" step="0.01" value="0.55">
+  <label for="grain">粒子</label><input id="grain" type="range" min="0" max="1" step="0.01" value="0.45">
+  <div class="row"><button class="btn" id="snd">音 あり</button><button class="btn" id="rise">水を引く</button></div>
+  <div class="note">じっとしていると水面が上がり、あなたは鏡の中へ沈みます。動くと浮かびます。<br>画面をタップすると、そこに波紋が立ちます。</div>
+</div>
+<div id="say"></div>
+<div id="start"><canvas id="sc"></canvas><div class="in">
+  <h1>SHIZUMU</h1>
+  <div class="sub">黒い水鏡</div>
+  <p>黒い部屋の、黒い鏡の床に立つ。<br>じっとしていると、沈んでいく。<br>動けば、浮かぶ。</p>
+  <div class="ref">— after Jonathan Glazer, Under the Skin (2013)<br>score by Mica Levi</div>
+  <button class="btn" id="go">ENTER</button>
+  <div id="err"></div>
+</div></div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const cv = $('cv'), vid = $('vid');
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const smooth = (a, b, t) => { const x = clamp((t - a)/(b - a), 0, 1); return x*x*(3 - 2*x); };
+const fin = v => typeof v === 'number' && isFinite(v);
+let sayT = 0;
+function say(s, ms){ const e = $('say'); clearTimeout(sayT); if (!s){ e.classList.remove('show'); return; } e.textContent = s; e.classList.add('show'); if (ms) sayT = setTimeout(() => e.classList.remove('show'), ms); }
+
+/* ---------------- rooms ---------------- */
+const hex = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)/255);
+// void: the room / hi, lo: the figure from lit to shadow / liq: the surface far from the light / sub: the body under water
+// spec: the light caught by the ripples / white: the white room (reflections are darker than the floor, not lighter)
+const PALS = [
+  { id: 'VOID', voidc: hex('#000000'), hi: hex('#eef1f3'), lo: hex('#06080a'), liq: hex('#020304'), sub: hex('#3c6170'), spec: hex('#dfe8ee'), rim: hex('#cfe0ea'), white: 0, sat: .16, light: false },
+  { id: 'WHITE', voidc: hex('#f2f1ee'), hi: hex('#f6f5f2'), lo: hex('#151517'), liq: hex('#e6e5e1'), sub: hex('#8d969b'), spec: hex('#ffffff'), rim: hex('#ffffff'), white: 1, sat: .1, light: true },
+  { id: 'OXBLOOD', voidc: hex('#000000'), hi: hex('#f4cdbd'), lo: hex('#0b0101'), liq: hex('#030000'), sub: hex('#6e1a16'), spec: hex('#ff9a86'), rim: hex('#ff6a52'), white: 0, sat: 0, light: false, red: 1 },
+];
+let pal = 0;
+const P = { sink: .45, mirror: .6, wave: .5, key: .55, grain: .45 };
+
+/* ---------------- GL ---------------- */
+const gl = cv.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: true, premultipliedAlpha: false });
+let PR = null, texCam = null, texMask = null, texHgt = null, W = 2, H = 2, S = 2, dpr = 1;
+const VS = `#version 300 es
+in vec2 p; void main(){ gl_Position = vec4(p, 0., 1.); }`;
+const FS = `#version 300 es
+precision highp float;
+uniform sampler2D uCam, uMask, uHgt;
+uniform vec2 uRes; uniform vec4 uCrop; uniform float uMirror, uHasMask, uT;
+uniform float uLy, uTop, uDark, uGrade, uRefl, uKey, uGrain, uWhite, uRed, uSat, uSub;
+uniform vec4 uGrid;            // cell px, row squash, NX, NZ
+uniform vec3 cVoid, cHi, cLo, cLiq, cSub, cSpec, cRim;
+out vec4 o;
+float hash(vec2 p){ p = fract(p*vec2(443.897, 441.423)); p += dot(p, p.yx + 19.19); return fract((p.x + p.y)*p.x); }
+vec2 camUV(vec2 s){ float u = uMirror > .5 ? 1. - s.x : s.x; return uCrop.xy + uCrop.zw*vec2(u, s.y); }
+float lum(vec3 c){ return dot(c, vec3(.2126, .7152, .0722)); }
+float maskAt(vec2 s, float lod){
+  if (uHasMask < .5) return 1.;
+  vec2 uv = camUV(s); if (s.x < 0. || s.x > 1. || s.y < 0. || s.y > 1.) return 0.;
+  return textureLod(uMask, uv, lod).r;
+}
+// the lit figure: silver, a key light from straight above, darker toward the feet, a thin rim on the upper edges
+vec4 figure(vec2 s, float lod, float rimOn){
+  vec2 uv = camUV(s);
+  vec3 c = textureLod(uCam, uv, lod).rgb;
+  float m = maskAt(s, lod);
+  float a = smoothstep(.5 - lod*.05, .86 + lod*.02, m);
+  float l = lum(c);
+  // a gentle S-curve and a lifted mid: silver skin, deep shadows
+  float t = smoothstep(.02, .92, l); t = pow(t, 1.18 - uKey*.25);
+  // the overhead key: from the top of the person down into dark
+  float k = mix(1.12 + uKey*.28, .16, smoothstep(uTop - .02, uTop + .62 + (1. - uKey)*.25, s.y));
+  t *= k;
+  vec3 col = mix(cLo, cHi, clamp(t, 0., 1.));
+  if (uRed > .5){ col = mix(cLo, vec3(.5, .035, .03), smoothstep(.12, .62, t)); col = mix(col, cHi, smoothstep(.78, 1.3, t)); }
+  col = mix(col, col*(c/max(l, .03)), uSat);   // a trace of the real colour
+  // rim: the edge of the matte, lit from above
+  if (uHasMask > .5 && rimOn > .5){
+    float e = 2.5/uRes.y;
+    float mu = maskAt(s - vec2(0., e), lod), md = maskAt(s + vec2(0., e), lod), ml = maskAt(s - vec2(e*uRes.y/uRes.x, 0.), lod), mr = maskAt(s + vec2(e*uRes.y/uRes.x, 0.), lod);
+    vec2 g = vec2(mr - ml, md - mu);
+    float edge = clamp(length(g)*1.6, 0., 1.)*smoothstep(-.2, .9, g.y/(length(g) + 1e-3));
+    col += cRim*edge*(.35 + uKey*.5)*mix(1., .25, smoothstep(uTop, uTop + .6, s.y))*(1. - uWhite*.85);
+  }
+  return vec4(col, a);
+}
+void main(){
+  vec2 fc = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
+  vec2 s = fc/uRes;
+  vec3 plain = texture(uCam, camUV(s)).rgb;
+  vec3 col;
+  float n = hash(fc + fract(uT*7.13)*vec2(91.7, 13.3)) - .5;
+  if (s.y < uLy){
+    // ---- above the water: the figure in the void
+    vec4 f = figure(s, 0., 1.);
+    float halo = maskAt(s, 5.);                                     // light spill in the haze around the figure
+    vec3 bg = cVoid + (uWhite > .5 ? -vec3(.05)*halo : cRim*.035*halo*uKey);
+    vec3 fx = mix(bg, f.rgb, f.a);
+    // fade the room out, then grade the person
+    vec3 graded = mix(plain, f.rgb, uGrade);
+    float keep = mix(1., f.a, uDark);
+    col = mix(mix(cVoid, plain, 1. - uDark), graded, keep);
+    col = mix(col, fx, uDark*uGrade);
+    // the meniscus: where the body meets the surface, a hair of light
+    float dl = (uLy - s.y)*uRes.y;
+    if (dl < 3.){ float fm = maskAt(vec2(s.x, uLy - 4./uRes.y), 0.); col = mix(col, cSpec, smoothstep(.5, .9, fm)*(1. - dl/3.)*.55*uDark); }
+  } else {
+    // ---- the surface: a low view of a horizontal mirror
+    float dpx = (s.y - uLy)*uRes.y;
+    vec2 g = vec2(fc.x/uGrid.x, dpx/(uGrid.x*uGrid.y));
+    vec2 tz = 1./uGrid.zw;
+    vec2 hu = (g + .5)*tz;
+    float h0 = texture(uHgt, hu).r;
+    float hx = texture(uHgt, hu + vec2(tz.x, 0.)).r - texture(uHgt, hu - vec2(tz.x, 0.)).r;
+    float hz = texture(uHgt, hu + vec2(0., tz.y)).r - texture(uHgt, hu - vec2(0., tz.y)).r;
+    float dn = clamp((s.y - uLy)/.55, 0., 1.);                       // 0 at the waterline, 1 near the camera
+    float near = clamp(dpx/(uGrid.x*uGrid.y*14.), 0., 1.);            // the first few rows are flattened by the grazing view
+    vec2 off = vec2(hx*.9, hz*.55)*uGrid.x*(2.5 + 7.*dn)*near;
+    // reflection: fold about the waterline
+    vec2 sr = vec2(s.x + off.x/uRes.x, uLy - (s.y - uLy) + off.y/uRes.y);
+    float R = mix(.92, .22, smoothstep(0., 1., dn))*uRefl;
+    vec4 fr = sr.y > 0. ? figure(sr, .4 + dn*3.6, 0.) : vec4(0.);
+    // under the water: the body you can see through it, dim, cold, wavering
+    vec2 st = s + vec2(off.x*.6 + sin(s.y*40. + uT*.9)*.6, off.y*.4)/uRes;
+    vec3 ct = textureLod(uCam, camUV(st), 1.2).rgb;
+    float mt = smoothstep(.35, .75, maskAt(st, 1.2));
+    float depth = s.y - uLy;
+    float vis = exp(-depth*2.1)*(1. - R*.8)*uSub;
+    float lt = pow(smoothstep(.02, .9, lum(ct)), 1.1);
+    vec3 liq = cLiq;
+    vec3 subc;
+    if (uWhite > .5){
+      liq = cLiq - vec3(.05)*dn;                                    // milk, a hair darker toward us
+      subc = mix(liq, cSub*(.5 + .5*lt), mt*vis*.8);
+      col = mix(subc, mix(liq, fr.rgb, .85), fr.a*R);
+      col -= vec3(.16)*pow(clamp(hz*7., 0., 1.), 2.)*near; col += vec3(.05)*clamp(-hz*7., 0., 1.)*near;
+    } else {
+      // drifting motes in the deep, caught by the light
+      vec2 q = fc/(uGrid.x*1.7) + vec2(uT*.11, -uT*.07);
+      float mote = step(.9965, hash(floor(q)))*smoothstep(.35, 0., length(fract(q) - .5));
+      subc = liq + cSub*lt*mt*vis*1.15 + cSub*mote*.5*(1. - dn*.4)*uSub*(.25 + mt);
+      col = subc + fr.rgb*fr.a*R*.85;
+      // the key light caught on the ripples: thin silver arcs
+      float sp = clamp(-hz*7. - abs(hx)*2., 0., 1.); sp = sp*sp*sp;
+      col += cSpec*sp*near*(.45 + .55*(1. - dn))*(.5 + uKey*.8);
+    }
+    // the surface itself: a barely-there line where the floor meets the dark
+    col = mix(col, cSpec, (1. - smoothstep(0., 1.6, dpx))*.08*(1. - uWhite));
+    col = mix(plain, col, uDark);
+  }
+  // film: grain and a soft vignette
+  float v = smoothstep(1.25, .35, length((s - .5)*vec2(uRes.x/max(uRes.x, uRes.y), uRes.y/max(uRes.x, uRes.y))*1.6));
+  col = uWhite > .5 ? mix(col, col*mix(.88, 1., v), uDark) : mix(col, col*mix(.6, 1., v), uDark);
+  col += n*uGrain*.09*uDark*(uWhite > .5 ? .6 : 1.);
+  o = vec4(clamp(col, 0., 1.), 1.);
+}`;
+function sh(type, src){ const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+function prog(fs){
+  const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'p'); gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const U = {}, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++){ const a = gl.getActiveUniform(p, i); U[a.name.replace(/\[0\]$/, '')] = gl.getUniformLocation(p, a.name); }
+  return { p, U };
+}
+function mkTex(minF){ const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minF || gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); return t; }
+function initGL(){
+  if (!gl) throw new Error('WebGL2 が使えません');
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  PR = prog(FS);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  texCam = mkTex(gl.LINEAR_MIPMAP_LINEAR); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255])); gl.generateMipmap(gl.TEXTURE_2D);
+  texMask = mkTex(gl.LINEAR_MIPMAP_LINEAR); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([0])); gl.generateMipmap(gl.TEXTURE_2D);
+  texHgt = mkTex(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, 1, 1, 0, gl.RED, gl.FLOAT, new Float32Array([0]));
+  WV.dirty = true;
+}
+
+/* ---------------- camera ---------------- */
+let facing = 'user', stream = null, camOK = false;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+const mirrored = () => facing === 'user';
+let crop = [0, 0, 1, 1];
+function updateCrop(){
+  const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9;
+  const sc = Math.max(W/vw, H/vh), sw = W/sc/vw, shh = H/sc/vh;
+  crop = [(1 - sw)/2, (1 - shh)/2, sw, shh];
+}
+// camera uv -> screen fraction (the inverse of camUV in the shader)
+function toScreen(x, y){ let u = (x - crop[0])/crop[2]; if (mirrored()) u = 1 - u; return [u, (y - crop[1])/crop[3]]; }
+
+/* ---------------- tracking: MediaPipe ImageSegmenter (dynamic import) ---------------- */
+const VISION = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
+let segmenter = null, visionFailed = false, lastTs = 0, lastVT = -1;
+const ext = { seg: false };
+async function initVision(){
+  let v, fs;
+  try {
+    v = await import(VISION + '/vision_bundle.mjs');
+    fs = await v.FilesetResolver.forVisionTasks(VISION + '/wasm');
+  } catch (e) {
+    console.warn(e); visionFailed = true;
+    if (!ext.seg) say('人の切り抜きを読み込めませんでした（ネット接続を確認）。\n部屋ごと水に沈みます。', 7000);
+    return;
+  }
+  const make = async (C, o) => { try { return await C.createFromOptions(fs, o('GPU')); } catch (e) { return await C.createFromOptions(fs, o('CPU')); } };
+  try { segmenter = await make(v.ImageSegmenter, d => ({ baseOptions: { modelAssetPath: SEG_MODEL, delegate: d }, runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false })); }
+  catch (e) { console.warn(e); visionFailed = true; if (!ext.seg) say('人の切り抜きを読み込めませんでした。\n部屋ごと水に沈みます。', 6000); }
+}
+function detect(now){
+  if (!camOK || vid.readyState < 2 || !segmenter || ext.seg) return;
+  const vt = vid.currentTime; if (vt === lastVT) return; lastVT = vt;
+  const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts;
+  try {
+    segmenter.segmentForVideo(vid, ts, r => { const ms = r && r.confidenceMasks; if (!ms || !ms.length) return;
+      const mk = ms[ms.length - 1]; ingestMask(mk.getAsFloat32Array(), mk.width, mk.height); });
+  } catch (e) {}
+}
+
+// the person mask, camera space (not mirrored), 0..255. Also: how much it changed (= how much you moved), where the top of the head is,
+// and how much changed right at the waterline, column by column (that is what makes the ripples)
+const MK = { buf: null, raw: null, tmp: null, prev: null, w: 0, h: 0, has: false, at: -1e9, n: 0, dirty: false, prevOK: false,
+  cover: 0, topX: .5, topY: 1, move: 0, lastAt: 0 };
+function ingestMask(data, w, h){
+  w = w | 0; h = h | 0;
+  if (!data || !(w > 0) || !(h > 0) || w*h > 4e6 || !(data.length >= w*h)) return false;
+  const N = w*h;
+  if (!MK.buf || MK.buf.length !== N){ MK.buf = new Uint8Array(N); MK.raw = new Float32Array(N); MK.tmp = new Float32Array(N); MK.prev = new Uint8Array(N); MK.prevOK = false; }
+  const raw = MK.raw;
+  for (let i = 0; i < N; i++){ let m = +data[i]; if (!(m >= 0)) m = 0; else if (m > 1) m = 1; raw[i] = m; }
+  // a light box blur: the matte edge is soft, not stair-stepped
+  const r = Math.max(1, Math.round(Math.min(w, h)/200)), t = MK.tmp;
+  for (let y = 0; y < h; y++){ let s = 0, o = y*w; for (let x = -r; x <= r; x++) s += raw[o + clamp(x, 0, w - 1)];
+    for (let x = 0; x < w; x++){ t[o + x] = s/(2*r + 1); s += raw[o + Math.min(w - 1, x + r + 1)] - raw[o + Math.max(0, x - r)]; } }
+  for (let x = 0; x < w; x++){ let s = 0; for (let y = -r; y <= r; y++) s += t[clamp(y, 0, h - 1)*w + x];
+    for (let y = 0; y < h; y++){ MK.buf[y*w + x] = (s/(2*r + 1))*255 + .5; s += t[Math.min(h - 1, y + r + 1)*w + x] - t[Math.max(0, y - r)*w + x]; } }
+  const now = performance.now(), dt = clamp((now - (MK.lastAt || now - 33))/1000, .01, 1); MK.lastAt = now;
+  const same = MK.prevOK && MK.w === w && MK.h === h;
+  // statistics over the part of the mask that is on screen
+  const x0 = Math.max(0, Math.floor(crop[0]*w)), x1 = Math.min(w, Math.ceil((crop[0] + crop[2])*w));
+  const y0 = Math.max(0, Math.floor(crop[1]*h)), y1 = Math.min(h, Math.ceil((crop[1] + crop[3])*h));
+  // the waterline, in mask rows: a band around it feeds the ripples
+  const wy = crop[1] + clamp(lv.y, 0, 1)*crop[3], band = Math.max(2, Math.round(h*crop[3]*.035));
+  const wr0 = Math.max(y0, Math.round(wy*h) - band), wr1 = Math.min(y1 - 1, Math.round(wy*h) + band);
+  let on = 0, diff = 0, top = -1, cnt = 0;
+  WV.colHit.fill(0);
+  for (let y = y0; y < y1; y += 2) for (let x = x0; x < x1; x += 2){
+    const i = y*w + x, b = MK.buf[i] > 127 ? 1 : 0; cnt++;
+    if (b){ on++; if (top < 0) top = y; }
+    if (same && b !== MK.prev[i]){
+      diff++;
+      if (y >= wr0 && y <= wr1){ const sx = toScreen((x + .5)/w, 0)[0], c = Math.floor(sx*WV.nx); if (c >= 0 && c < WV.nx) WV.colHit[c] += 1; }
+    }
+    MK.prev[i] = b;
+  }
+  MK.prevOK = true;
+  if (on > 6){
+    let hx = 0, hn = 0; const ya = top, yb = Math.min(y1 - 1, top + Math.round(h*.05));
+    for (let y = ya; y <= yb; y++) for (let x = x0; x < x1; x += 2) if (MK.buf[y*w + x] > 127){ hx += x; hn++; }
+    const tp = toScreen(hn ? (hx/hn + .5)/w : .5, top/h);
+    MK.topX = clamp(tp[0], 0, 1); MK.topY = clamp(tp[1], -.2, 1.2);
+    const m = same ? diff/Math.max(on, 40)/dt : 0;
+    MK.move += (Math.min(m, 10) - MK.move)*(1 - Math.exp(-dt*6));
+  } else { MK.move *= .7; MK.topY = 1.2; }
+  MK.cover = cnt ? on/cnt : 0;
+  MK.n++; MK.w = w; MK.h = h; MK.has = true; MK.at = now; MK.dirty = true;
+  WV.hitReady = same;
+  return true;
+}
+
+// without a person mask: motion from a tiny copy of the camera
+const CD = { cv: document.createElement('canvas'), x: null, prev: null, move: 0, k: 0 };
+function camDiff(dt){
+  if (!camOK || vid.readyState < 2) return;
+  if (!CD.x){ CD.cv.width = 40; CD.cv.height = 30; CD.x = CD.cv.getContext('2d', { willReadFrequently: true }); CD.prev = new Float32Array(1200); }
+  if ((CD.k++ & 3) !== 0) return;
+  try { CD.x.drawImage(vid, 0, 0, 40, 30); } catch (e) { return; }
+  const d = CD.x.getImageData(0, 0, 40, 30).data; let s = 0;
+  for (let i = 0; i < 1200; i++){ const l = (d[i*4]*.3 + d[i*4 + 1]*.59 + d[i*4 + 2]*.11)/255; s += Math.abs(l - CD.prev[i]) > .06 ? 1 : 0; CD.prev[i] = l; }
+  const m = s/1200/Math.max(dt*4, .03);
+  CD.move += (Math.min(m*4, 10) - CD.move)*.35;
+}
+
+/* ---------------- the surface: a damped wave equation on a grid laid flat on the floor ---------------- */
+// one cell is S/110 px wide; rows are squashed (we look at the floor from just above it), so rings become wide ellipses
+const WV = { nx: 2, nz: 2, cell: 1, q: .42, h: null, p: null, up: null, colHit: new Float32Array(512), colSm: new Float32Array(512), ringAt: 0, hitScale: 1, hitReady: false, dirty: true, energy: 0 };
+function sizeWaves(){
+  const cell = Math.max(2, S/110), nx = clamp(Math.ceil(W/cell) + 2, 8, 512), nz = clamp(Math.ceil(H*1.1/(cell*WV.q)) + 2, 8, 900);
+  if (nx === WV.nx && nz === WV.nz && WV.h){ WV.cell = cell; return; }
+  WV.nx = nx; WV.nz = nz; WV.cell = cell; WV.h = new Float32Array(nx*nz); WV.p = new Float32Array(nx*nz); WV.up = new Float32Array(nx*nz);
+  WV.dirty = true;
+}
+function drop(gx, gz, amp, rad){
+  if (!WV.h || !fin(gx) || !fin(gz) || !fin(amp)) return;
+  const nx = WV.nx, nz = WV.nz, r = Math.max(1, rad | 0);
+  for (let z = Math.max(1, (gz | 0) - r*2); z <= Math.min(nz - 2, (gz | 0) + r*2); z++)
+    for (let x = Math.max(1, (gx | 0) - r); x <= Math.min(nx - 2, (gx | 0) + r); x++){
+      const dx = (x - gx)/r, dz = (z - gz)/(r*2), d2 = dx*dx + dz*dz; if (d2 > 1) continue;
+      WV.h[z*nx + x] -= amp*(.5 + .5*Math.cos(Math.PI*Math.sqrt(d2)));
+    }
+}
+// a falling drop makes a few thin rings: a short train of small impulses
+const DQ = [];
+function dropTrain(sx, sy, amp){ const t = performance.now(); for (let i = 0; i < 4; i++) DQ.push({ t: t + i*70, sx, sy, a: amp*(i % 2 ? -.7 : 1)*(1 - i*.18) }); if (DQ.length > 64) DQ.splice(0, DQ.length - 64); }
+function runDQ(now){ for (let i = DQ.length - 1; i >= 0; i--){ const d = DQ[i]; if (now >= d.t){ dropAt(d.sx, d.sy, d.a, 2); DQ.splice(i, 1); } } }
+// a drop seen at a screen point (sx, sy fractions); above the water, it lands just below the line
+function dropAt(sx, sy, amp, rad){
+  const gx = sx*W/WV.cell, dpx = Math.max(2*WV.cell*WV.q, (sy - lv.y)*H), gz = dpx/(WV.cell*WV.q);
+  drop(gx, gz, amp, rad);
+}
+function stepWaves(dt){
+  if (!WV.h) return;
+  const nx = WV.nx, nz = WV.nz, h = WV.h, p = WV.p;
+  // motion across the waterline pushes the surface, column by column
+  if (WV.hitReady){
+    WV.hitReady = false;
+    const ch = WV.colHit, sm = WV.colSm; let best = 0, bc = -1;
+    for (let c = 3; c < nx - 3; c++){ const v = (ch[c - 3] + 2*ch[c - 2] + 3*ch[c - 1] + 4*ch[c] + 3*ch[c + 1] + 2*ch[c + 2] + ch[c + 3])/16; sm[c] = v; if (v > best){ best = v; bc = c; } }
+    for (let c = 3; c < nx - 3; c++){ const a = Math.min(sm[c], 4)*.05; if (a < .004) continue;
+      for (let z = 1; z < 9; z++) h[z*nx + c] -= a*Math.sin(Math.PI*z/9); }
+    // the strongest crossing also throws a ring out across the floor, now and then
+    const nw = performance.now();
+    if (bc > 0 && best > 1.2 && nw - WV.ringAt > 260){ WV.ringAt = nw; dropTrain((bc + .5)/nx*(nx*WV.cell/W), lv.y + .015, Math.min(best, 4)*.45); }
+  }
+  const damp = 1 - (.012 + (1 - P.wave)*.03), steps = dt > .025 ? 2 : 1;
+  for (let s = 0; s < steps; s++){
+    for (let z = 1; z < nz - 1; z++){
+      const o = z*nx;
+      // anisotropic: the grid is square on the floor, so the same speed both ways
+      for (let x = 1; x < nx - 1; x++){
+        const i = o + x;
+        p[i] = ((h[i - 1] + h[i + 1] + h[i - nx] + h[i + nx])*.5 - p[i])*damp;
+      }
+    }
+    // edges: the far edge (the waterline) reflects, the others swallow
+    for (let x = 0; x < nx; x++){ p[x] = p[nx + x]; p[(nz - 1)*nx + x] = 0; }
+    for (let z = 0; z < nz; z++){ p[z*nx] = p[z*nx + 1]*.5; p[z*nx + nx - 1] = p[z*nx + nx - 2]*.5; }
+    const t = WV.h; WV.h = p; WV.p = t;
+  }
+  // keep it bounded (no NaN, no blow-up), and measure how much is moving
+  const hh = WV.h; let e = 0;
+  for (let i = 0; i < hh.length; i += 7){ const v = hh[i]; if (!(v > -50 && v < 50)){ hh.fill(0); WV.p.fill(0); e = 0; break; } e += v*v; }
+  WV.energy = e/(hh.length/7);
+  WV.dirty = true;
+}
+
+/* ---------------- the water level ---------------- */
+// lv.y: the waterline as a fraction of the screen height (1 = no water, 0 = the top edge). Stillness raises the water, movement lowers it.
+const lv = { y: 1.06, target: .9, under: false, underAt: -1e9, surfAt: -1e9, still: 0, hold: -1, frac: 0 };
+const LV_LOW = .9, LV_HIGH = -.08;
+function stepLevel(now, dt, motion, segOK, segLost){
+  if (mode !== 'on'){ return; }
+  const rate = .012 + P.sink*.06;                        // screen per second while still: default ~ 20 s from the shoulders to over the head
+  const m = Math.max(0, motion - .2);
+  let v;
+  if (segLost) v = 0;                                     // lost the person: the water waits
+  else v = -rate*Math.exp(-m*3) + Math.min(m, 2.5)*.25;     // still: rise. moving: fall away, fast
+  lv.y = lv.hold >= 0 ? lv.hold : clamp(lv.y + v*dt, LV_HIGH, LV_LOW);
+  lv.frac = clamp((LV_LOW - lv.y)/(LV_LOW - .15), 0, 1);
+  // the head goes under / comes back up
+  const headY = MK.topY, someone = segOK && MK.cover > .015 && headY < 1;
+  if (!lv.under && someone && lv.y < headY - .012){ lv.under = true; lv.underAt = now; dropTrain(MK.topX, lv.y + .01, 3); dropAt(MK.topX, lv.y + .03, 1.1, 7); closeOver(); }
+  else if (lv.under && (!someone || lv.y > headY + .04)){ lv.under = false; lv.surfAt = now; if (someone){ dropTrain(MK.topX, lv.y + .01, -2.6); surface(); } }
+}
+
+/* ---------------- sound: a sliding string cluster, the surface closing, drops ---------------- */
+let AC = null, bus = null, recDest = null, noiseBuf = null, sndOn = true, drone = null;
+function initAudio(){
+  if (AC) return; const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
+  AC = new C(); bus = AC.createGain(); bus.gain.value = .9; bus.connect(AC.destination);
+  try { recDest = AC.createMediaStreamDestination(); bus.connect(recDest); } catch (e) { recDest = null; }
+  noiseBuf = AC.createBuffer(1, AC.sampleRate*2, AC.sampleRate); const nd = noiseBuf.getChannelData(0);
+  for (let i = 0; i < nd.length; i++) nd[i] = Math.random()*2 - 1;
+  // the drone: a close cluster of bowed tones, a quarter tone apart, through a dark filter
+  const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 500; lp.Q.value = .7;
+  const g = AC.createGain(); g.gain.value = 0; lp.connect(g); g.connect(bus);
+  const base = [146.83, 151.13, 220.0, 293.66*1.0293];
+  const osc = base.map((f, i) => {
+    const o = AC.createOscillator(); o.type = i < 2 ? 'sawtooth' : 'triangle'; o.frequency.value = f;
+    const vib = AC.createOscillator(); vib.frequency.value = 4.3 + i*.37; const vg = AC.createGain(); vg.gain.value = f*.004; vib.connect(vg); vg.connect(o.frequency); vib.start();
+    const og = AC.createGain(); og.gain.value = i < 2 ? .5 : .32; o.connect(og); og.connect(lp); o.start(); return o;
+  });
+  drone = { lp, g, osc, base };
+}
+function stepSound(){
+  if (!AC || !drone) return;
+  const t = AC.currentTime, on = sndOn && fxDark > .5;
+  // sinking bends the whole cluster slowly down and opens the filter; under the water, everything muffles
+  const bend = Math.pow(2, -(lv.frac*1.7 + (lv.under ? 1 : 0))/12);
+  drone.osc.forEach((o, i) => o.frequency.setTargetAtTime(drone.base[i]*bend*(i === 3 ? Math.pow(2, -lv.frac*2.2/12) : 1), t, .8));
+  drone.lp.frequency.setTargetAtTime(lv.under ? 260 : 420 + lv.frac*1500, t, .5);
+  drone.g.gain.setTargetAtTime(on ? .045*(.55 + lv.frac*.6) : 0, t, .6);
+}
+function noiseHit(t, f0, f1, q, peak, dur, type){
+  const n = AC.createBufferSource(); n.buffer = noiseBuf; const f = AC.createBiquadFilter(); f.type = type || 'bandpass'; f.Q.value = q;
+  f.frequency.setValueAtTime(f0, t); f.frequency.exponentialRampToValueAtTime(f1, t + dur);
+  const g = AC.createGain(); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(peak, t + Math.min(.08, dur*.2)); g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+  n.connect(f); f.connect(g); g.connect(bus); n.start(t, Math.random()); n.stop(t + dur + .05);
+}
+let plipGate = 0;
+function plip(k){
+  if (!AC || !sndOn) return; const t = AC.currentTime; if (t < plipGate) return; plipGate = t + .07;
+  const o = AC.createOscillator(); o.type = 'sine'; const f = 700 + Math.random()*500;
+  o.frequency.setValueAtTime(f, t); o.frequency.exponentialRampToValueAtTime(f*2.1, t + .06);
+  const g = AC.createGain(); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.06*k, t + .004); g.gain.exponentialRampToValueAtTime(.0001, t + .16);
+  o.connect(g); g.connect(bus); o.start(t); o.stop(t + .18);
+}
+let washGate = 0;
+function wash(k){
+  if (!AC || !sndOn) return; const t = AC.currentTime; if (t < washGate) return; washGate = t + .35;
+  noiseHit(t, 1400, 500, 1.2, .035*k, .5);
+}
+function closeOver(){
+  if (!AC || !sndOn) return; const t = AC.currentTime;
+  const o = AC.createOscillator(); o.type = 'sine'; o.frequency.setValueAtTime(70, t); o.frequency.exponentialRampToValueAtTime(34, t + 1.6);
+  const g = AC.createGain(); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.3, t + .05); g.gain.exponentialRampToValueAtTime(.0001, t + 2.2);
+  o.connect(g); g.connect(bus); o.start(t); o.stop(t + 2.3);
+  noiseHit(t, 900, 120, .8, .06, 1.4, 'lowpass');
+  // a high string slides down, once
+  const s = AC.createOscillator(); s.type = 'sawtooth'; s.frequency.setValueAtTime(880, t + .1); s.frequency.exponentialRampToValueAtTime(587, t + 3.4);
+  const sl = AC.createBiquadFilter(); sl.type = 'lowpass'; sl.frequency.value = 1800;
+  const sg = AC.createGain(); sg.gain.setValueAtTime(.0001, t); sg.gain.exponentialRampToValueAtTime(.022, t + .8); sg.gain.exponentialRampToValueAtTime(.0001, t + 3.6);
+  s.connect(sl); sl.connect(sg); sg.connect(bus); s.start(t); s.stop(t + 3.7);
+}
+function surface(){
+  if (!AC || !sndOn) return; const t = AC.currentTime;
+  noiseHit(t, 300, 2600, 1.6, .07, .7);
+  for (let i = 0; i < 5; i++){ const tt = t + .05 + i*.07 + Math.random()*.04; plipGate = 0; const o = AC.createOscillator(); o.type = 'sine';
+    const f = 380 + Math.random()*500; o.frequency.setValueAtTime(f, tt); o.frequency.exponentialRampToValueAtTime(f*1.9, tt + .05);
+    const g = AC.createGain(); g.gain.setValueAtTime(.0001, tt); g.gain.exponentialRampToValueAtTime(.04, tt + .004); g.gain.exponentialRampToValueAtTime(.0001, tt + .12);
+    o.connect(g); g.connect(bus); o.start(tt); o.stop(tt + .14); }
+}
+function lightsOut(){
+  if (!AC || !sndOn) return; const t = AC.currentTime;
+  noiseHit(t, 2400, 900, 2, .05, .08);
+  const o = AC.createOscillator(); o.type = 'sine'; o.frequency.setValueAtTime(110, t); o.frequency.exponentialRampToValueAtTime(48, t + .5);
+  const g = AC.createGain(); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.22, t + .01); g.gain.exponentialRampToValueAtTime(.0001, t + .9);
+  o.connect(g); g.connect(bus); o.start(t); o.stop(t + 1);
+}
+function flood(){ if (!AC || !sndOn) return; const t = AC.currentTime; noiseHit(t, 200, 900, .7, .05, 1.6, 'lowpass'); }
+
+/* ---------------- modes: plain camera <-> the black room ---------------- */
+// opening: the room's lights go out and only you are left, lit from above; then the black water floods in from the floor
+let mode = 'plain', modeT = 0, fxDark = 0, fxGrade = 0, freezeT = -1, cued = 0;
+function setMode(on){
+  const now = performance.now();
+  if (on && (mode === 'plain' || mode === 'closing')){ mode = 'opening'; modeT = now; cued = 0; lv.under = false; lv.hold = -1; }
+  else if (!on && (mode === 'on' || mode === 'opening')){ mode = 'closing'; modeT = now; cued = 0; lv.from = lv.y; if (lv.under){ lv.under = false; } }
+  $('mode').textContent = on ? '素のカメラ' : '黒い部屋';
+}
+function stepMode(now){
+  const t = freezeT >= 0 ? freezeT : (now - modeT)/1000;
+  if (mode === 'opening'){
+    if (t >= .05 && !(cued & 1)){ cued |= 1; lightsOut(); }
+    fxDark = smooth(.05, .55, t); fxGrade = smooth(.1, .9, t);
+    // the water comes up from below the frame to the shoulders, with a swell
+    const k = smooth(1.0, 2.4, t);
+    lv.y = 1.06 + (lv.target - 1.06)*k + Math.sin(clamp((t - 1.0)/1.4, 0, 1)*Math.PI)*-.035;
+    if (t >= 1.0 && !(cued & 2)){ cued |= 2; flood(); }
+    if (t >= 1.3 && !(cued & 4)){ cued |= 4; for (let i = 0; i < 7; i++) dropAt(.08 + i*.14 + Math.random()*.05, lv.y + .02, .9, 5); }
+    if (t > 2.4 && freezeT < 0){ mode = 'on'; lv.y = lv.target; }
+  } else if (mode === 'on'){ fxDark = 1; fxGrade = 1; }
+  else if (mode === 'closing'){
+    // the water drains away, then the lights come back
+    const k = smooth(0, 1.1, t);
+    lv.y = (lv.from == null ? .9 : lv.from) + (1.06 - (lv.from == null ? .9 : lv.from))*k;
+    fxDark = 1 - smooth(1.0, 1.6, t); fxGrade = 1 - smooth(1.1, 1.8, t);
+    if (t > 1.8 && freezeT < 0){ mode = 'plain'; fxDark = 0; fxGrade = 0; lv.y = 1.06; }
+  } else { fxDark = 0; fxGrade = 0; lv.y = 1.06; }
+}
+
+/* ---------------- frame ---------------- */
+let lastT = performance.now(), tStart = performance.now(), fpsv = 30, shotReq = false, lastVidT = -1, washAcc = 0;
+function frame(now){
+  requestAnimationFrame(frame);
+  let dt = (now - lastT)/1000; lastT = now; if (!(dt > 0)) dt = 1/60; const pdt = Math.min(dt, .1);
+  fpsv += (1/Math.max(dt, 1e-3) - fpsv)*.05;
+  if (!camOK || !PR) return;
+  updateCrop(); detect(now); stepMode(now);
+  if (vid.readyState >= 2){
+    const vt = vid.currentTime;
+    if (vt !== lastVidT){ lastVidT = vt; gl.bindTexture(gl.TEXTURE_2D, texCam);
+      try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, vid); gl.generateMipmap(gl.TEXTURE_2D); } catch (e) {} }
+  }
+  if (MK.dirty){ MK.dirty = false; gl.bindTexture(gl.TEXTURE_2D, texMask); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, MK.w, MK.h, 0, gl.RED, gl.UNSIGNED_BYTE, MK.buf); gl.generateMipmap(gl.TEXTURE_2D); }
+  // a mask that stops coming = lost tracking: keep the last cut-out briefly, then fall back to the whole room
+  const segOK = MK.has && (ext.seg ? now - MK.at < 4000 : now - MK.at < 1500);
+  const segLost = MK.has && !segOK;
+  let motion;
+  if (segOK) motion = MK.move;
+  else if (!MK.has){ camDiff(pdt); motion = CD.move; }   // never had a mask (no MediaPipe): the whole room sinks, moved by the camera's own change
+  else { MK.move = 0; motion = 0; }
+  if (segLost){ WV.colHit.fill(0); WV.hitReady = false; }
+  stepLevel(now, pdt, motion, segOK, segLost);
+  if (mode !== 'plain'){ runDQ(now); stepWaves(pdt); }
+  // the sound of the water being pushed
+  if (segOK && mode === 'on'){ washAcc += Math.max(0, motion - .8)*pdt; if (washAcc > .35){ washAcc = 0; wash(clamp(motion/3, .3, 1)); } }
+  stepSound();
+  if (WV.dirty && WV.h){ WV.dirty = false; gl.bindTexture(gl.TEXTURE_2D, texHgt); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, WV.nx, WV.nz, 0, gl.RED, gl.FLOAT, WV.h); }
+  const T = (now - tStart)/1000, L = PALS[pal], U = PR.U;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H); gl.useProgram(PR.p);
+  const bind = (name, unit, t) => { if (U[name] == null) return; gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(U[name], unit); };
+  bind('uCam', 0, texCam); bind('uMask', 1, texMask); bind('uHgt', 2, texHgt);
+  gl.uniform2f(U.uRes, W, H); gl.uniform4f(U.uCrop, crop[0], crop[1], crop[2], crop[3]); gl.uniform1f(U.uMirror, mirrored() ? 1 : 0);
+  gl.uniform1f(U.uHasMask, segOK ? 1 : 0); gl.uniform1f(U.uT, T);
+  const topY = segOK && MK.cover > .015 ? clamp(MK.topY, -.1, .8) : .05;
+  TOP.y += (topY - TOP.y)*(1 - Math.exp(-pdt*4));
+  gl.uniform1f(U.uLy, lv.y); gl.uniform1f(U.uTop, TOP.y);
+  gl.uniform1f(U.uDark, fxDark); gl.uniform1f(U.uGrade, fxGrade);
+  gl.uniform1f(U.uRefl, .35 + P.mirror*.8); gl.uniform1f(U.uKey, P.key); gl.uniform1f(U.uGrain, P.grain);
+  gl.uniform1f(U.uWhite, L.white); gl.uniform1f(U.uRed, L.red ? 1 : 0); gl.uniform1f(U.uSat, L.sat); gl.uniform1f(U.uSub, .42 + P.mirror*.45);
+  gl.uniform4f(U.uGrid, WV.cell, WV.q, WV.nx, WV.nz);
+  gl.uniform3fv(U.cVoid, L.voidc); gl.uniform3fv(U.cHi, L.hi); gl.uniform3fv(U.cLo, L.lo); gl.uniform3fv(U.cLiq, L.liq);
+  gl.uniform3fv(U.cSub, L.sub); gl.uniform3fv(U.cSpec, L.spec); gl.uniform3fv(U.cRim, L.rim);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  if ((++fno & 15) === 0) updSub();
+  if (shotReq){ shotReq = false; saveShot(); }
+}
+const TOP = { y: .1 };
+let fno = 0;
+
+/* ---------------- start screen: a dark floor, a line of light, rings ---------------- */
+(function startArt(){
+  const c = $('sc'), x = c.getContext('2d'); let raf = 0, t0 = performance.now();
+  const rings = [];
+  function loop(t){
+    if ($('start').style.display === 'none'){ cancelAnimationFrame(raf); return; }
+    raf = requestAnimationFrame(loop);
+    const w = Math.round(innerWidth), h = Math.round(innerHeight);
+    if (c.width !== w || c.height !== h){ c.width = w; c.height = h; }
+    const ph = (t - t0)/1000, hy = h*.8;
+    x.fillStyle = '#000'; x.fillRect(0, 0, w, h);
+    if (!rings.length || ph - rings[rings.length - 1].t > 2.6){ rings.push({ t: ph, x: w*(.3 + Math.random()*.4) }); if (rings.length > 4) rings.shift(); }
+    x.save(); x.beginPath(); x.rect(0, hy, w, h - hy); x.clip();
+    for (const r of rings){ const a = ph - r.t, rad = a*Math.min(w, h)*.12; const al = Math.max(0, .3*(1 - a/6));
+      for (let k = 0; k < 3; k++){ const rr = rad - k*14; if (rr <= 0) continue; x.strokeStyle = 'rgba(220,230,236,' + (al*(1 - k*.3)).toFixed(3) + ')'; x.lineWidth = 1;
+        x.beginPath(); x.ellipse(r.x, hy, rr, rr*.16, 0, 0, Math.PI*2); x.stroke(); } }
+    x.restore();
+    const gr = x.createLinearGradient(0, 0, w, 0); gr.addColorStop(0, 'rgba(232,236,239,0)'); gr.addColorStop(.5, 'rgba(232,236,239,.45)'); gr.addColorStop(1, 'rgba(232,236,239,0)');
+    x.fillStyle = gr; x.fillRect(0, hy, w, 1);
+  }
+  raf = requestAnimationFrame(loop);
+})();
+
+/* ---------------- UI ---------------- */
+const rgb = c => 'rgb(' + c.map(v => Math.round(clamp(v, 0, 1)*255)).join(',') + ')';
+function setPal(i){
+  pal = ((i | 0) % PALS.length + PALS.length) % PALS.length; const L = PALS[pal];
+  document.querySelectorAll('#pals .btn').forEach(b => b.classList.toggle('on', +b.dataset.i === pal));
+  document.documentElement.classList.toggle('light', L.light);
+  $('palB').textContent = L.id; updSub();
+}
+function updSub(){
+  const L = PALS[pal];
+  const st = mode !== 'on' ? '' : lv.under ? ' · UNDER' : ' · ' + Math.round(lv.frac*100).toString().padStart(2, '0');
+  $('sub').textContent = L.id + st;
+}
+PALS.forEach((t, i) => {
+  const b = document.createElement('button'); b.className = 'btn'; b.dataset.i = i;
+  const sw = document.createElement('span'); sw.className = 'sw';
+  sw.style.background = 'linear-gradient(180deg,' + rgb(t.voidc) + ' 0 30%,' + rgb(t.red ? [.55, .05, .04] : t.hi) + ' 30% 55%,' + rgb(t.liq) + ' 55% 62%,' + rgb(t.sub) + ' 62%)';
+  const lb = document.createElement('span'); lb.className = 'lb'; lb.textContent = t.id;
+  b.appendChild(sw); b.appendChild(lb); b.onclick = () => setPal(i); $('pals').appendChild(b);
+});
+setPal(0);
+const RESCAP = (+new URLSearchParams(location.search).get('px') || 2.0)*1e6;
+function resize(){
+  dpr = Math.min(devicePixelRatio || 1, 2);
+  let w = innerWidth*dpr, h = innerHeight*dpr; const k = Math.min(1, Math.sqrt(RESCAP/(w*h))); w = Math.round(w*k); h = Math.round(h*k);
+  W = Math.max(2, w); H = Math.max(2, h); S = Math.min(W, H); cv.width = W; cv.height = H;
+  sizeWaves();
+}
+let hinted = false;
+$('go').onclick = async () => {
+  $('go').disabled = true; $('err').textContent = '';
+  try { initAudio(); if (AC && AC.state === 'suspended') AC.resume().catch(() => {}); } catch (e) { console.warn(e); }
+  try { if (!PR){ initGL(); resize(); } } catch (e) { $('err').textContent = 'この端末では描画できませんでした：' + (e && e.message || e); $('go').disabled = false; return; }
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  $('mode').textContent = '黒い部屋';
+  setTimeout(() => { if (mode === 'plain') setMode(true); }, 1400);
+  setTimeout(() => { if (!hinted && !visionFailed){ hinted = true; say('じっとしていると、沈んでいく。\n動けば、浮かぶ。', 5200); } }, 4200);
+  if (!segmenter && !visionFailed) initVision();
+};
+$('mode').onclick = () => setMode(!(mode === 'on' || mode === 'opening'));
+$('palB').onclick = () => setPal(pal + 1);
+cv.addEventListener('pointerdown', e => {
+  if (!$('panel').classList.contains('hide')){ $('panel').classList.add('hide'); return; }
+  if (mode !== 'on') return;
+  const r = cv.getBoundingClientRect(), sx = (e.clientX - r.left)/r.width, sy = (e.clientY - r.top)/r.height;
+  if (!fin(sx) || !fin(sy)) return;
+  dropTrain(sx, sy, 2.2); plip(1);
+});
+addEventListener('keydown', e => { if (e.code === 'KeyL') setPal(pal + 1); if (e.code === 'KeyM') setMode(!(mode === 'on' || mode === 'opening')); });
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  lastVT = -1; MK.prevOK = false; MK.move = 0;
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+['sink', 'mirror', 'wave', 'key', 'grain'].forEach(k => { $(k).oninput = e => { P[k] = +e.target.value; }; });
+$('snd').onclick = e => { sndOn = !sndOn; e.currentTarget.textContent = sndOn ? '音 あり' : '音 なし'; };
+$('rise').onclick = () => { if (mode !== 'on') return; lv.y = LV_LOW; for (let i = 0; i < 5; i++) dropAt(.1 + i*.2, LV_LOW + .02, -1.2, 6); wash(1); };
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'shizumu_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording'){ mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder){ say('このブラウザでは録画できません', 3000); return; }
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracks), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err){ say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext2 = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'shizumu_' + Date.now() + '.' + ext2;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+addEventListener('resize', () => resize());
+if (gl) cv.addEventListener('webglcontextrestored', () => { PR = null; try { initGL(); resize(); MK.dirty = MK.has; } catch (e) {} });
+/* test hook: feed masks as MediaPipe would (video-normalised, not mirrored), read state, sample the screen */
+window.__shizumu = {
+  mask: (data, w, h) => { ext.seg = true; return ingestMask(data, w, h); },
+  state: () => ({ mode, dark: +fxDark.toFixed(3), pal: PALS[pal].id, level: +lv.y.toFixed(4), frac: +lv.frac.toFixed(3), under: lv.under,
+    move: +MK.move.toFixed(3), cover: +MK.cover.toFixed(3), top: [+MK.topX.toFixed(3), +MK.topY.toFixed(3)], energy: +WV.energy.toFixed(5),
+    grid: [WV.nx, WV.nz], seg: !!segmenter, visionFailed, fps: +fpsv.toFixed(1), canvas: [W, H] }),
+  sample: (x, y) => { const px = new Uint8Array(4); gl.readPixels(clamp(x*W | 0, 0, W - 1), clamp((1 - y)*H | 0, 0, H - 1), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); return [px[0], px[1], px[2]]; },
+  setMode, setPal, set: (k, v) => { P[k] = v; }, freeze: t => { freezeT = fin(t) ? t : -1; },
+  level: v => { lv.hold = fin(v) ? v : -1; if (fin(v)) lv.y = v; }, drop: (x, y, a) => dropTrain(x, y, fin(a) ? a : 2.2),
+};
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
