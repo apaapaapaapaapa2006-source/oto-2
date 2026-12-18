@@ -1,0 +1,1053 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<title>KISEKI ─ 幾何学の連続写真</title>
+<meta name="description" content="KISEKI ─ 幾何学の連続写真。元ネタはマレーの幾何学的クロノフォトグラフィー（1883）。黒いビロードの闇に立つあなたの手足に銀のテープが走り、動くとその線が一秒に十二枚ずつ写し重ねられて、動きそのものが一枚の幾何学の図になる。">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<!--
+  KISEKI ─ 幾何学の連続写真（2026-12-19）
+
+  ONE LINE   黒いビロードの闇に、銀のテープを貼った黒衣のあなたが立つ。腕を振ると、その手足の線が一秒に十二枚ずつ
+             写し重ねられて扇のように開き、動きそのものが一枚の白い幾何学の図になる。止まれば、線は一本の体に戻る。
+  REFERENCE  エティエンヌ＝ジュール・マレー「幾何学的クロノフォトグラフィー」（1883、パリ・生理学研究所）──
+             黒いビロードの小屋の前で、黒い服に白い帯と白い点を貼った兵士を、回る円盤シャッターで一枚の乾板に
+             何十回も写した。人の姿は消え、手足の線と関節の点だけが残る。あわせてデュシャン「階段を降りる裸体 No.2」
+             （1912）の重なる板と点線の弧、マレーの『動物機械』『運動』の図版の刷り。
+             追った細部：線は帯の太さで、光が乳剤でにじんで縁が少しふくらむ／関節の点は線より明るい／
+             遠い側の手足は少し暗い（マレーは片側だけに帯を貼った）／止まっている間は線が増えない（同じ場所に重なる）／
+             乾板の時刻を測る文字盤（cadran chronométrique）が画面に一緒に写り、その針も扇になる／床に目盛りの物差し／
+             図版の番号と題（Fig. 12 — Geste du bras）。
+  MAIN       映った人の手足が、マレーの銀の帯と点になり、動くと時間が扇のように一枚に写し重なる。
+  LAYERS     1 黒衣の人：人は黒いビロードの前の、黒い服の銀塩プリントとして写る。顔と手だけが鈍く光り、
+               左上の一灯から縁に光が回る。露光のたびに、ほんのわずか明るむ。
+             2 銀の帯と点：肩・肘・手首・指先、腰・膝・足首を結ぶ帯、首から頭への帯、関節ごとの明るい点。
+               帯の太さは肩幅に比例し、遠い側は暗い。光が乳剤でにじむハレーション。
+             3 扇（連続写真）：円盤シャッターが一秒に十二回まわる。体が動いたときだけ一枚ずつ写し重ねられ、
+               古いものから薄れる（残る時間は 0.5 秒〜∞）。二人映れば、二人ぶん写る。
+             4 三つの乾板：MAREY（黒地に銀）／DUCHAMP（焦げ茶の地に黄土の板が重なり、点線の弧）／
+               GRAPHIQUE（クリーム色の図版の紙に墨の線、朱の点）。
+             5 図版の記載：題と番号、文字盤（露光ごとの針が扇になる）、肩幅で目盛りが伸び縮みする物差し、動きの名前。
+             6 音：露光のたびに円盤シャッターの小さなカチ。動くほど円盤の回る音が出る。止まれば静か。
+             7 切り替え：素のカメラの上を、文字盤の針のように黒い円盤の羽根が一周して乾板に変わる。
+               戻すときは同じ羽根が映像を開けていく。画面をタップすると新しい乾板になる。
+  PALETTE    MAREY     地 #050505 ／ 帯 #f3eee3 ／ 人 #8d96a0（銀）
+             DUCHAMP   地 #24160b〜#4a3018 ／ 板 #6b4521〜#d9a45a ／ 線 #1a0f07 ／ 点 #efe0bf
+             GRAPHIQUE 紙 #ebe5d6 ／ 墨 #15130f ／ 朱 #c0391f
+  TYPE       Playfair Display（題と図版の題、イタリック）／ DM Mono（記載）／ Klee One（本文）
+  MOTION     露光は 1 秒に 12 回（6〜20）。線は約 3 秒で薄れる。切り替えの羽根は 0.9 秒で一周。フラッシュは使わない。
+  TECH       PoseLandmarker（姿勢 33 点＋人の切り抜き、最大 2 人、動的 import）。帯・点・板は 1 本 1 枚の四角形を
+             インスタンス描画し、断面の距離で帯（丸い端）・点・板（平らな端）を描いて浮動小数点のバッファに加算する。
+             人の銀塩プリントと乾板の地・粒子・羽根の切り替えは合成シェーダ。記載と文字盤は 2D キャンバスで重ね、録画にも入る。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,400;0,500;1,400&family=DM+Mono:wght@300;400&family=Klee+One:wght@400&display=swap">
+<style>
+  :root{--ink:#efeae0;--bg:#050505;--dim:rgba(239,234,224,.55);--line:rgba(239,234,224,.2);--glass:rgba(5,5,5,.5)}
+  :root.light{--ink:#15130f;--bg:#ebe5d6;--dim:rgba(21,19,15,.6);--line:rgba(21,19,15,.22);--glass:rgba(235,229,214,.62)}
+  :root.warm{--ink:#efe0bf;--bg:#24160b;--dim:rgba(239,224,191,.6);--line:rgba(239,224,191,.22);--glass:rgba(36,22,11,.55)}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);overflow:hidden;font-family:"Klee One","Hiragino Mincho ProN",serif;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #cv{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block;background:#050505}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  .btn{appearance:none;border:1px solid var(--line);background:var(--glass);color:var(--ink);font:inherit;font-size:12px;letter-spacing:.14em;
+    height:34px;padding:0 14px;border-radius:0;cursor:pointer;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);transition:border-color .4s,color .4s,background .4s}
+  .btn:hover,.btn.on{border-color:var(--ink)}
+  .mono{font-family:"DM Mono",ui-monospace,monospace;letter-spacing:.12em;font-size:10.5px}
+  .tb{position:fixed;top:calc(env(safe-area-inset-top) + 12px);z-index:3;display:none}
+  .live .tb{display:inline-flex;align-items:center}
+  #gear{right:calc(env(safe-area-inset-right) + 16px);width:36px;padding:0;justify-content:center;font-size:14px}
+  #flip{right:calc(env(safe-area-inset-right) + 58px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:6px;align-items:center;z-index:3;
+    padding:0 12px calc(env(safe-area-inset-bottom) + 16px);flex-wrap:wrap}
+  .live #bar{display:flex}
+  #rec.on{color:#fff;background:#8f1d14;border-color:#8f1d14}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 16px);top:calc(env(safe-area-inset-top) + 56px);z-index:3;width:min(290px,calc(100vw - 32px));
+    background:var(--glass);border:1px solid var(--line);padding:16px 16px 12px;backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+    transition:opacity .35s;max-height:calc(100dvh - 150px);overflow:auto}
+  #panel.hide{opacity:0;pointer-events:none}
+  #panel h4{margin:14px 0 8px;font-weight:400;font-family:"DM Mono",monospace;font-size:9.5px;letter-spacing:.32em;color:var(--dim)}
+  #panel h4:first-child{margin-top:0}
+  #panel label{display:flex;justify-content:space-between;font-size:12px;letter-spacing:.1em;margin:12px 0 2px;color:var(--dim)}
+  #panel label b{font-weight:400;font-family:"DM Mono",monospace;font-size:10px}
+  #panel input[type=range]{width:100%;accent-color:#9a948a}
+  #panel .row{display:flex;gap:6px;margin-top:6px}
+  #panel .row .btn{flex:1;height:32px;font-size:11.5px;padding:0 4px}
+  .grid3{display:grid !important;grid-template-columns:1fr 1fr 1fr}
+  .grid3 .btn{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;height:58px;padding:0}
+  .grid3 .sw{display:block;width:46px;height:20px;box-shadow:inset 0 0 0 1px rgba(128,128,128,.35)}
+  .grid3 .lb{font-family:"DM Mono",monospace;font-size:8.5px;letter-spacing:.08em}
+  #panel .note{font-size:11.5px;line-height:2;color:var(--dim);margin-top:12px}
+  #say{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 70px);transform:translateX(-50%);z-index:4;pointer-events:none;text-align:center;white-space:pre-line;
+    font-size:13px;letter-spacing:.2em;line-height:2.1;color:var(--ink);padding:4px 16px;width:max-content;max-width:calc(100vw - 32px);opacity:0;transition:opacity 1.2s;
+    text-shadow:0 0 12px var(--bg),0 0 4px var(--bg)}
+  #say.show{opacity:1}
+  #start{position:fixed;inset:0;z-index:5;display:flex;align-items:center;justify-content:center;padding:28px;background:#050505;overflow:hidden;color:#efeae0}
+  #start canvas{position:absolute;inset:0;width:100%;height:100%}
+  #start .in{position:relative;max-width:520px;text-align:center}
+  #start h1{margin:0;font-family:"Playfair Display",serif;font-weight:400;font-size:clamp(36px,10vw,72px);letter-spacing:.42em;margin-right:-.42em;line-height:1}
+  #start .sub{margin-top:18px;font-size:clamp(13px,3.4vw,15px);letter-spacing:.55em;margin-right:-.55em;color:rgba(239,234,224,.8)}
+  #start p{font-size:13.5px;line-height:2.3;letter-spacing:.12em;margin:34px 0 0;color:rgba(239,234,224,.86)}
+  #start .ref{font-family:"Playfair Display",serif;font-style:italic;font-size:12.5px;color:rgba(239,234,224,.45);letter-spacing:.04em;margin-top:18px;line-height:1.8}
+  #go{display:inline-block;margin-top:30px;height:44px;padding:0 40px;font-family:"DM Mono",monospace;font-size:11px;letter-spacing:.5em;
+    background:transparent;color:#efeae0;border-color:rgba(239,234,224,.5)}
+  #go:hover{background:#efeae0;color:#050505}
+  #err{margin-top:18px;font-size:12.5px;line-height:1.9;color:#e7a39a;white-space:pre-line;min-height:1em}
+  @media (max-width:520px){ .btn{padding:0 10px;letter-spacing:.08em} #bar{gap:4px} #start p{font-size:12.5px;letter-spacing:.08em} }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<div id="bar">
+  <button class="btn" id="mode">素のカメラ</button>
+  <button class="btn mono" id="palB">MAREY</button>
+  <button class="btn mono" id="rec">● REC</button>
+  <button class="btn" id="shot">◉ 保存</button>
+</div>
+<div id="panel" class="hide">
+  <h4>PLAQUE</h4>
+  <div class="row grid3" id="pals"></div>
+  <label for="rate">一秒に写す枚数 <b id="rateV">12</b></label><input id="rate" type="range" min="6" max="20" step="1" value="12">
+  <label for="life">線が残る時間 <b id="lifeV">3.0 s</b></label><input id="life" type="range" min="0" max="1" step="0.01" value="0.42">
+  <label for="thick">帯の太さ</label><input id="thick" type="range" min="0" max="1" step="0.01" value="0.5">
+  <label for="person">人の明るさ</label><input id="person" type="range" min="0" max="1" step="0.01" value="0.55">
+  <label for="grain">粒子</label><input id="grain" type="range" min="0" max="1" step="0.01" value="0.45">
+  <div class="row"><button class="btn on" id="marks">記載 あり</button><button class="btn" id="snd">音 あり</button></div>
+  <div class="note">動いたぶんだけ、手足の線が一枚ずつ写し重なります。止まれば線は増えません。<br>画面をタップすると新しい乾板になります。「残る時間」を右端にすると消えずに残ります。</div>
+</div>
+<div id="say"></div>
+<div id="start"><canvas id="sc"></canvas><div class="in">
+  <h1>KISEKI</h1>
+  <div class="sub">幾何学の連続写真</div>
+  <p>あなたの手足に、銀の帯。<br>動けば、時間が扇のように写し重なる。</p>
+  <div class="ref">— after Étienne-Jules Marey,<br>chronophotographie géométrique (1883)</div>
+  <button class="btn" id="go">EXPOSE</button>
+  <div id="err"></div>
+</div></div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const cv = $('cv'), vid = $('vid'), ctx = cv.getContext('2d');
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const smooth = (a, b, t) => { const x = clamp((t - a)/(b - a), 0, 1); return x*x*(3 - 2*x); };
+const fin = v => typeof v === 'number' && isFinite(v);
+let sayT = 0;
+function say(s, ms){ const e = $('say'); clearTimeout(sayT); if (!s){ e.classList.remove('show'); return; } e.textContent = s; e.classList.add('show'); if (ms) sayT = setTimeout(() => e.classList.remove('show'), ms); }
+
+/* ---------------- plates ---------------- */
+// cls: page theme / ink: the overlay writing (0..255) / halo: how far the light of a tape bleeds in the emulsion
+const PALS = [
+  { id: 'MAREY', cls: '', ink: [239, 234, 224], halo: 1, sw: '#050505', swl: '#f3eee3' },
+  { id: 'DUCHAMP', cls: 'warm', ink: [239, 224, 191], halo: .25, sw: '#3a2513', swl: '#d9a45a' },
+  { id: 'GRAPHIQUE', cls: 'light', ink: [21, 19, 15], halo: .05, sw: '#ebe5d6', swl: '#15130f', red: [192, 57, 31] },
+];
+let pal = 0;
+const P = { rate: 12, life: .42, thick: .5, person: .55, grain: .45, marks: true };
+const lifeSec = () => P.life >= .995 ? Infinity : .5 + Math.pow(P.life, 1.6)*9.5;
+
+/* ---------------- GL (offscreen; the visible canvas is 2D so the plate's writing can be drawn over it and recorded) ---------------- */
+const gcv = document.createElement('canvas');
+const gl = gcv.getContext('webgl2', { antialias: false, alpha: false, premultipliedAlpha: false, preserveDrawingBuffer: true });
+let W = 2, H = 2, S = 2, dpr = 1, floatFB = false;
+let PRL = null, PRC = null, vaoQ = null, vaoL = null, instBuf = null, texCam = null, texMask = null, FBA = null, FTA = null, FBP = null, FTP = null;
+const GLSL_COMMON = `
+uniform vec4 uCrop; uniform float uMirror;
+vec2 camUV(vec2 s){ float u = uMirror > .5 ? 1. - s.x : s.x; return uCrop.xy + uCrop.zw*vec2(u, s.y); }
+float lum(vec3 c){ return dot(c, vec3(.2126, .7152, .0722)); }
+float hash(vec2 p){ p = fract(p*vec2(443.897, 441.423)); p += dot(p, p.yx + 19.19); return fract((p.x + p.y)*p.x); }`;
+// one mark = one quad around a segment. kind 0: a tape (round ends) / 1: a joint dot / 2: a plank (flat ends, Duchamp)
+const VS_L = `#version 300 es
+precision highp float;
+layout(location=0) in vec4 aA;   // a.xy, b.xy in pixels (top-left origin)
+layout(location=1) in vec4 aB;   // radius px, intensity, kind, spare
+uniform vec2 uRes; uniform float uHalo, uPass;
+out vec2 vQ; out vec3 vS; flat out float vK; out float vE; flat out float vAge;
+void main(){
+  int id = gl_VertexID;
+  vec2 cr = vec2(float(id & 1)*2. - 1., float((id >> 1) & 1)*2. - 1.);
+  vec2 a = aA.xy, b = aA.zw; float r = aB.x, kind = aB.z;
+  // pass 0 adds the light of tapes and dots; pass 1 lays Duchamp's boards one over another
+  if ((uPass < .5) == (kind > 1.5)){ gl_Position = vec4(2., 2., 2., 1.); vQ = vec2(0.); vS = vec3(0.); vK = 0.; vE = 0.; vAge = 0.; return; }
+  vec2 d = b - a; float L = length(d);
+  vec2 ax = L > .001 ? d/L : vec2(1., 0.), pe = vec2(-ax.y, ax.x);
+  // the quad reaches out as far as the halo does
+  float ext = kind > 1.5 ? r + 2. : r*(1.5 + 7.*uHalo) + 2.;
+  float ex0 = kind > 1.5 ? r*.18 + 2. : ext;
+  vec2 loc = vec2(cr.x < 0. ? -ex0 : L + ex0, cr.y*ext);
+  vec2 px = a + ax*loc.x + pe*loc.y;
+  gl_Position = vec4(px.x/uRes.x*2. - 1., 1. - px.y/uRes.y*2., 0., 1.);
+  vQ = loc; vS = vec3(L, r, aB.y); vK = kind; vE = ext - 2.; vAge = aB.w;
+}`;
+const FS_L = `#version 300 es
+precision highp float;
+in vec2 vQ; in vec3 vS; flat in float vK; in float vE; flat in float vAge;
+uniform float uHalo;
+out vec4 o;
+void main(){
+  float L = vS.x, r = vS.y, I = vS.z;
+  if (vK > 1.5){
+    // a plank: a flat board with square ends that run a little past the joints; lit from one side
+    float e = r*.18;
+    float dx = max(-vQ.x - e, vQ.x - L - e), dy = abs(vQ.y) - r;
+    float cov = clamp(.5 - max(dx, dy), 0., 1.);
+    // a cubist board: two flat faces split down the middle, a dark painted edge, older boards sunk into the umber
+    float face = vQ.y > 0. ? .92 : .5;
+    face += .1*(vQ.x/max(L, 1.) - .5);
+    vec3 lo = vec3(58., 34., 15.)/255., hi = vec3(226., 172., 98.)/255.;
+    vec3 c = mix(lo, hi, clamp(face*(1. - .55*vAge), 0., 1.));
+    float ed = clamp(-max(dx, dy)/2.2, 0., 1.);
+    c *= mix(.28, 1., smoothstep(0., 1., ed));
+    float a = cov*clamp(I*1.15, 0., .92);
+    o = vec4(c*a, a);
+    return;
+  }
+  float t = clamp(vQ.x, 0., L);
+  float d = length(vec2(vQ.x - t, vQ.y));
+  float core = clamp(r - d + .5, 0., 1.);
+  // light bleeding in the emulsion: a tight bloom and a wide faint one
+  float halo = uHalo*(.22*exp(-max(d - r, 0.)/(r*1.1 + .8)) + .05*exp(-max(d - r, 0.)/(r*5.5 + 2.)));
+  // the halo has to reach zero before the quad ends, or stacked exposures show the quads' edges
+  halo *= 1. - smoothstep(r + (vE - r)*.45, vE, d);
+  float v = (core + halo)*I;
+  o = vK < .5 ? vec4(v, 0., 0., 0.) : vec4(0., 0., v, 0.);
+}`;
+const VS_Q = `#version 300 es
+in vec2 p; void main(){ gl_Position = vec4(p, 0., 1.); }`;
+const FS_COMP = `#version 300 es
+precision highp float;
+uniform sampler2D uAcc, uCam, uMask, uPlk;
+uniform vec2 uRes; uniform float uHasMask, uBody, uT, uPerson, uGrain, uPal, uA0, uA1, uFlash, uFx;
+uniform vec2 uLv;
+${GLSL_COMMON}
+out vec4 o;
+float vn(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3. - 2.*f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y); }
+float fbm(vec2 p){ float a = .5, s = 0.; for (int i = 0; i < 4; i++){ s += a*vn(p); p = p*2.03 + 7.1; a *= .5; } return s; }
+vec3 hx(float r, float g, float b){ return vec3(r, g, b)/255.; }
+void main(){
+  vec2 fc = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
+  vec2 s = fc/uRes;
+  float sm = min(uRes.x, uRes.y);
+  vec2 q = (fc - .5*uRes)/sm;
+  vec2 uv = camUV(s);
+  vec3 plain = texture(uCam, uv).rgb;
+  vec4 acc = texture(uAcc, gl_FragCoord.xy/uRes);
+  // the person: a mask with a little feather, and a rim of light from the upper left
+  float m = 1., rim = 0.;
+  if (uHasMask > .5){
+    m = smoothstep(.25, .75, textureLod(uMask, uv, 1.).r)*uBody;
+    vec2 off = vec2(uMirror > .5 ? .012 : -.012, -.012)*sm/uRes;
+    float mo = smoothstep(.25, .75, textureLod(uMask, camUV(s + off), 1.5).r);
+    float mi = smoothstep(.25, .75, textureLod(uMask, camUV(s - off*.6), 2.).r);
+    rim = clamp(m - mo, 0., 1.)*mi*uBody;
+  }
+  float L = lum(textureLod(uCam, uv, .6).rgb);
+  float p = clamp((L - uLv.x)/max(uLv.y - uLv.x, .08), 0., 1.);
+  float ls = 1. - exp(-acc.r*1.25);           // the tapes
+  float ds = 1. - exp(-acc.b*1.1);            // the dots
+  float gr = hash(fc + fract(uT*7.13)*vec2(91.7, 13.3)) - .5;
+  float vig = smoothstep(1.25, .3, length(q*vec2(.92, 1.08)));
+  vec3 col;
+  float pal = uPal;
+  if (pal < .5){
+    // MAREY: black velvet, a man in black, silver tapes
+    float velvet = .012 + .01*fbm(q*vec2(2.5, 9.) + 3.) ;
+    col = vec3(velvet)*vec3(1., .985, .96);
+    float tone = pow(p, 1.55)*.62*uPerson*(1. + .1*uFlash);
+    vec3 silver = mix(vec3(.30, .32, .35), vec3(.86, .89, .93), p);
+    col = mix(col, silver*tone + col*(1. - tone)*.6, m);
+    col += vec3(.75, .8, .86)*rim*.32*uPerson;
+    col = col*(1. - ls*.92) + vec3(1., .975, .925)*ls;
+    col = col*(1. - ds*.9) + vec3(1., .99, .96)*ds;
+    col *= mix(.55, 1., vig);
+    col += gr*uGrain*.05;
+  } else if (pal < 1.5){
+    // DUCHAMP: a dark umber ground, the man in flat planes of sienna, boards of ochre stacked oldest first, a dark contour, dotted arcs
+    float n = fbm(q*2.6 + 11.), n2 = fbm(q*vec2(16., 2.5) - 4.);
+    col = mix(hx(20., 13., 8.), hx(66., 42., 21.), smoothstep(.1, 1., n*.7 + (1. - length(q*vec2(.8, 1.)))*.55));
+    col *= .93 + .14*n2;
+    float tone = floor(p*3. + .4)/3.;
+    vec3 sep = mix(hx(36., 22., 12.), hx(214., 160., 92.), tone);
+    col = mix(col, sep, m*.6*min(uPerson, 1.2)*(1. + .08*uFlash));
+    col += hx(239., 200., 130.)*rim*.22*uPerson;
+    vec4 pk = texture(uPlk, gl_FragCoord.xy/uRes);
+    col = col*(1. - pk.a) + pk.rgb*(.92 + .16*n2);
+    col = mix(col, hx(18., 10., 5.), ls*.9);
+    col = mix(col, hx(242., 228., 196.), ds*.92);
+    col *= mix(.58, 1., vig);
+    col += gr*uGrain*.07;
+  } else {
+    // GRAPHIQUE: a plate in a book; the man a pale collotype, ink lines, vermilion joints
+    float fib = fbm(q*vec2(40., 6.)) - .5;
+    col = hx(235., 229., 214.) + fib*.018;
+    float dark = (1. - p)*m*.42*uPerson;
+    col = mix(col, hx(90., 84., 74.), dark);
+    col = mix(col, hx(21., 19., 15.), ls*.94);
+    col = mix(col, hx(192., 57., 31.), ds*.95);
+    col *= mix(.9, 1., vig);
+    col += gr*uGrain*.05;
+  }
+  // the disc shutter: a black blade sweeps round from twelve o'clock, like the dial's hand
+  float ang = atan(q.x, -q.y)/6.28318 + .5;   // 0 at twelve, clockwise
+  ang = fract(ang + .5);
+  float inFx = step(uA0, ang)*step(ang, uA1);
+  float dist = length(q);
+  float edge = min(abs(ang - uA1), abs(ang - uA0))*6.28318*dist;
+  vec3 outc = mix(plain, col, inFx*uFx);
+  // the blade itself: a dark band trailing the edge while it moves
+  float moving = step(.001, uA1 - uA0)*step(uA1 - uA0, .999);
+  float blade = moving*(1. - smoothstep(.0, .05, edge))*(1. - inFx*.6);
+  outc *= 1. - blade*.92;
+  outc += moving*exp(-edge*sm/1.5)*.25;
+  o = vec4(clamp(outc, 0., 1.), 1.);
+}`;
+function sh(type, src){ const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+function prog(vs, fs){
+  const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'p'); gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const U = {}, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++){ const a = gl.getActiveUniform(p, i); U[a.name.replace(/\[0\]$/, '')] = gl.getUniformLocation(p, a.name); }
+  return { p, U };
+}
+function mkTex(minF){ const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minF || gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); return t; }
+const MAXE = 360, NSLOT = 2;
+const MAXI = (MAXE + NSLOT)*40;
+const inst = new Float32Array(MAXI*8);
+function initGL(){
+  if (!gl) throw new Error('WebGL2 が使えません');
+  floatFB = !!gl.getExtension('EXT_color_buffer_float');
+  vaoQ = gl.createVertexArray(); gl.bindVertexArray(vaoQ);
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  vaoL = gl.createVertexArray(); gl.bindVertexArray(vaoL);
+  instBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, instBuf); gl.bufferData(gl.ARRAY_BUFFER, inst.byteLength, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0); gl.vertexAttribDivisor(0, 1);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16); gl.vertexAttribDivisor(1, 1);
+  gl.bindVertexArray(null);
+  PRL = prog(VS_L, FS_L); PRC = prog(VS_Q, FS_COMP);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  texCam = mkTex(gl.LINEAR_MIPMAP_LINEAR); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255])); gl.generateMipmap(gl.TEXTURE_2D);
+  texMask = mkTex(gl.LINEAR_MIPMAP_LINEAR); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([0])); gl.generateMipmap(gl.TEXTURE_2D);
+  FBA = gl.createFramebuffer(); FTA = null; FBP = gl.createFramebuffer(); FTP = null;
+  MK.dirty = MK.has;
+}
+function sizeFB(){
+  if (FTA) gl.deleteTexture(FTA);
+  FTA = mkTex(); gl.bindTexture(gl.TEXTURE_2D, FTA);
+  if (floatFB) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, W, H, 0, gl.RGBA, gl.HALF_FLOAT, null);
+  else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, FBA); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, FTA, 0);
+  if (floatFB && gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE){ floatFB = false; sizeFB(); return; }
+  if (FTP) gl.deleteTexture(FTP);
+  FTP = mkTex(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, FBP); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, FTP, 0);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+
+/* ---------------- camera ---------------- */
+let facing = 'user', stream = null, camOK = false;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+const mirrored = () => facing === 'user';
+let crop = [0, 0, 1, 1];
+function updateCrop(){
+  const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9;
+  const sc = Math.max(W/vw, H/vh), sw = W/sc/vw, shh = H/sc/vh;
+  crop = [(1 - sw)/2, (1 - shh)/2, sw, shh];
+}
+// camera-normalised (not mirrored) -> screen pixels
+function toPx(x, y, out, o){ let u = (x - crop[0])/crop[2]; if (mirrored()) u = 1 - u; out[o] = u*W; out[o + 1] = (y - crop[1])/crop[3]*H; }
+
+/* ---------------- tracking: PoseLandmarker with its own cut-out (dynamic import) ---------------- */
+const VISION = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const POSE_MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task';
+let poser = null, visionFailed = false, lastTs = 0, lastVT = -1;
+const ext = { pose: false, seg: false };
+async function initVision(){
+  let v, fs;
+  try {
+    v = await import(VISION + '/vision_bundle.mjs');
+    fs = await v.FilesetResolver.forVisionTasks(VISION + '/wasm');
+  } catch (e) {
+    console.warn(e); visionFailed = true;
+    if (!ext.pose) say('体の追跡を読み込めませんでした（ネット接続を確認）。\nカメラの映像だけが写ります。', 7000);
+    return;
+  }
+  const opts = d => ({ baseOptions: { modelAssetPath: POSE_MODEL, delegate: d }, runningMode: 'VIDEO', numPoses: NSLOT,
+    minPoseDetectionConfidence: .5, minPosePresenceConfidence: .5, minTrackingConfidence: .5, outputSegmentationMasks: true });
+  try { poser = await v.PoseLandmarker.createFromOptions(fs, opts('GPU')); }
+  catch (e) {
+    try { poser = await v.PoseLandmarker.createFromOptions(fs, opts('CPU')); }
+    catch (e2) { console.warn(e2); visionFailed = true; if (!ext.pose) say('体の追跡を読み込めませんでした。\nカメラの映像だけが写ります。', 6000); }
+  }
+}
+let maskTmp = null;
+function detect(now){
+  if (!poser || ext.pose || !camOK || vid.readyState < 2) return;
+  const vt = vid.currentTime; if (vt === lastVT) return; lastVT = vt;
+  const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts;
+  let r = null;
+  try { r = poser.detectForVideo(vid, ts); } catch (e) { return; }
+  if (!r) return;
+  try {
+    const ms = r.segmentationMasks;
+    if (ms && ms.length && !ext.seg){
+      const w = ms[0].width, h = ms[0].height, N = w*h;
+      if (!maskTmp || maskTmp.length !== N) maskTmp = new Float32Array(N);
+      maskTmp.fill(0);
+      for (const mk of ms){ if (mk.width !== w || mk.height !== h) continue; const a = mk.getAsFloat32Array(); for (let i = 0; i < N; i++) if (a[i] > maskTmp[i]) maskTmp[i] = a[i]; }
+      ingestMask(maskTmp, w, h);
+    }
+  } catch (e) {}
+  try { if (r.segmentationMasks) r.segmentationMasks.forEach(m => { try { m.close(); } catch (e) {} }); } catch (e) {}
+  ingestPoses(r.landmarks, now);
+}
+// the person mask, camera space (not mirrored), at most 256 wide, feathered
+const MK = { buf: null, raw: null, tmp: null, w: 0, h: 0, has: false, at: -1e9, dirty: false };
+function ingestMask(data, w, h){
+  w = w | 0; h = h | 0;
+  if (!data || !(w > 0) || !(h > 0) || w*h > 9e6 || !(data.length >= w*h)) return false;
+  const tw = Math.min(w, 256), th = Math.max(1, Math.round(h*tw/w)), N = tw*th;
+  if (!MK.buf || MK.buf.length !== N){ MK.buf = new Uint8Array(N); MK.raw = new Float32Array(N); MK.tmp = new Float32Array(N); }
+  const raw = MK.raw, sx = w/tw, sy = h/th;
+  for (let y = 0; y < th; y++){ const yy = Math.min(h - 1, ((y + .5)*sy) | 0);
+    for (let x = 0; x < tw; x++){ let m = +data[yy*w + Math.min(w - 1, ((x + .5)*sx) | 0)]; if (!(m >= 0)) m = 0; else if (m > 1) m = 1; raw[y*tw + x] = m; } }
+  const r = 1, t = MK.tmp;
+  for (let y = 0; y < th; y++){ let s = 0, o = y*tw; for (let x = -r; x <= r; x++) s += raw[o + clamp(x, 0, tw - 1)];
+    for (let x = 0; x < tw; x++){ t[o + x] = s/(2*r + 1); s += raw[o + Math.min(tw - 1, x + r + 1)] - raw[o + Math.max(0, x - r)]; } }
+  for (let x = 0; x < tw; x++){ let s = 0; for (let y = -r; y <= r; y++) s += t[clamp(y, 0, th - 1)*tw + x];
+    for (let y = 0; y < th; y++){ MK.buf[y*tw + x] = (s/(2*r + 1))*255 + .5; s += t[Math.min(th - 1, y + r + 1)*tw + x] - t[Math.max(0, y - r)*tw + x]; } }
+  MK.w = tw; MK.h = th; MK.has = true; MK.at = performance.now(); MK.dirty = true;
+  return true;
+}
+
+/* ---------------- the figure: 33 pose points + 3 virtual ones, smoothed in screen pixels ---------------- */
+// 33: between the shoulders / 34: the head (between the ears) / 35: between the hips
+const NP = 36;
+// tapes along the limbs, trunk and neck: [a, b, side (-1 left of the body, 1 right, 0 middle), width factor]
+const SEG = [[11, 13, -1, 1], [13, 15, -1, 1], [15, 19, -1, .8], [12, 14, 1, 1], [14, 16, 1, 1], [16, 20, 1, .8],
+  [11, 12, 0, .9], [11, 23, -1, .9], [12, 24, 1, .9], [23, 24, 0, .9], [33, 34, 0, 1],
+  [23, 25, -1, 1], [25, 27, -1, 1], [27, 31, -1, .8], [24, 26, 1, 1], [26, 28, 1, 1], [28, 32, 1, .8]];
+// the joint dots, the head's the brightest (Marey's model wore a bright button at the temple)
+const DOTS = [[34, 0, 1.5], [11, -1, 1], [12, 1, 1], [13, -1, 1], [14, 1, 1], [15, -1, 1.05], [16, 1, 1.05], [23, -1, 1], [24, 1, 1], [25, -1, 1], [26, 1, 1], [27, -1, 1], [28, 1, 1]];
+// Duchamp's planes: [a, b, side, half-width as a share of the shoulder width]
+const PLANK = [[33, 35, 0, .38], [33, 34, 0, .22], [11, 13, -1, .2], [13, 15, -1, .17], [12, 14, 1, .2], [14, 16, 1, .17],
+  [23, 25, -1, .2], [25, 27, -1, .16], [24, 26, 1, .2], [26, 28, 1, .16]];
+function mkSlot(){ return { pts: new Float32Array(NP*2), vis: new Float32Array(NP), raw: new Float32Array(NP*2), kept: new Float32Array(NP*2),
+  hasKept: false, ok: false, seen: -1e9, k: 0, sw: 0, wl: 1, wr: 1, init: false, cx: 0, cy: 0, motion: 0, lastKeptT: 0 }; }
+const SLOTS = []; for (let i = 0; i < NSLOT; i++) SLOTS.push(mkSlot());
+const tmpPts = new Float32Array(NP*2), tmpVis = new Float32Array(NP);
+const lmOK = p => p && fin(p.x) && fin(p.y) && Math.abs(p.x) < 4 && Math.abs(p.y) < 4;
+function ingestPoses(list, now){
+  const got = [];
+  if (Array.isArray(list)) for (const lms of list){ if (Array.isArray(lms) && lms.length >= 33 && got.length < NSLOT) got.push(lms); }
+  const used = [false, false];
+  for (const lms of got){
+    // to screen pixels; a point that is missing or not finite counts as unseen
+    let nOK = 0;
+    for (let i = 0; i < 33; i++){
+      const p = lms[i];
+      if (lmOK(p)){ toPx(p.x, p.y, tmpPts, i*2); const v = fin(p.visibility) ? p.visibility : 1; tmpVis[i] = clamp(v, 0, 1); nOK++; }
+      else { tmpPts[i*2] = NaN; tmpPts[i*2 + 1] = NaN; tmpVis[i] = 0; }
+    }
+    if (nOK < 8 || !(tmpVis[11] > .3 && tmpVis[12] > .3) || !fin(tmpPts[22]) || !fin(tmpPts[24])) continue;
+    const mid = (a, b, o) => { tmpPts[o*2] = (tmpPts[a*2] + tmpPts[b*2])/2; tmpPts[o*2 + 1] = (tmpPts[a*2 + 1] + tmpPts[b*2 + 1])/2; tmpVis[o] = Math.min(tmpVis[a], tmpVis[b]); };
+    mid(11, 12, 33);
+    if (fin(tmpPts[14]) && fin(tmpPts[16])) mid(7, 8, 34); else { tmpPts[68] = tmpPts[0]; tmpPts[69] = tmpPts[1]; tmpVis[34] = tmpVis[0]; }
+    if (fin(tmpPts[46]) && fin(tmpPts[48])) mid(23, 24, 35); else { tmpVis[35] = 0; tmpPts[70] = tmpPts[66]; tmpPts[71] = tmpPts[67]; }
+    if (!fin(tmpPts[68])){ tmpPts[68] = tmpPts[66]; tmpPts[69] = tmpPts[67]; tmpVis[34] = 0; }
+    const cx = tmpPts[66], cy = tmpPts[67];
+    // the slot whose figure was nearest last time
+    let best = -1, bd = 1e18;
+    for (let s = 0; s < NSLOT; s++){ if (used[s]) continue; const sl = SLOTS[s];
+      const d = sl.ok && now - sl.seen < 600 ? Math.hypot(sl.cx - cx, sl.cy - cy) : 1e9 + s; if (d < bd){ bd = d; best = s; } }
+    if (best < 0) continue; used[best] = true;
+    const sl = SLOTS[best];
+    const fresh = !sl.init || now - sl.seen > 500;
+    const sw = Math.hypot(tmpPts[22] - tmpPts[24], tmpPts[23] - tmpPts[25]);
+    sl.sw = fresh ? sw : sl.sw + (sw - sl.sw)*.3;
+    const swr = Math.max(sl.sw, S*.04);
+    let mv = 0, mn = 0;
+    for (let i = 0; i < NP; i++){
+      const x = tmpPts[i*2], y = tmpPts[i*2 + 1];
+      if (!fin(x) || !fin(y)){ sl.vis[i] *= .5; continue; }
+      if (fresh || !fin(sl.pts[i*2])){ sl.pts[i*2] = x; sl.pts[i*2 + 1] = y; }
+      else {
+        // light smoothing that lets go when the point really moves
+        const d = Math.hypot(x - sl.pts[i*2], y - sl.pts[i*2 + 1]), a = clamp(.35 + d/(swr*.12)*.5, .35, .92);
+        if (tmpVis[i] > .5){ mv += d; mn++; }
+        sl.pts[i*2] += (x - sl.pts[i*2])*a; sl.pts[i*2 + 1] += (y - sl.pts[i*2 + 1])*a;
+      }
+      sl.vis[i] = fresh ? tmpVis[i] : sl.vis[i] + (tmpVis[i] - sl.vis[i])*.5;
+    }
+    // the far side is a little darker (z: smaller is nearer)
+    const zl = lmOK(lms[11]) && fin(lms[11].z) ? lms[11].z : 0, zr = lmOK(lms[12]) && fin(lms[12].z) ? lms[12].z : 0;
+    const dz = clamp((zl - zr)*2.2, -1, 1);
+    // the screen's left and right swap with the mirror, the body's do not
+    sl.wl += (clamp(.8 - dz*.4, .45, 1) - sl.wl)*.3; sl.wr += (clamp(.8 + dz*.4, .45, 1) - sl.wr)*.3;
+    const dtp = fresh ? 1 : clamp((now - sl.seen)/1000, .016, .5);
+    sl.motion += ((mn ? mv/mn/swr/dtp : 0) - sl.motion)*(fresh ? 1 : .4);
+    if (fresh){ sl.motion = 0; sl.hasKept = false; }
+    sl.cx = cx; sl.cy = cy; sl.seen = now; sl.ok = true; sl.init = true;
+  }
+  for (let s = 0; s < NSLOT; s++) if (!used[s] && now - SLOTS[s].seen > 350){ SLOTS[s].ok = false; SLOTS[s].motion = 0; }
+  return got.length;
+}
+
+/* ---------------- the plate: exposures kept while you move ---------------- */
+const EXP = []; for (let i = 0; i < MAXE; i++) EXP.push({ t: -1e9, pts: new Float32Array(NP*2), vis: new Float32Array(NP), mv: new Float32Array(NP), sw: 0, wl: 1, wr: 1, on: false, gen: 0, dial: 0 });
+let expHead = 0, tickAcc = 0, plateGen = 0, clearAt = -1e9, exposures = 0, flash = 0, figNo = 12;
+const DIAL = { a: 0 };
+function pushExposure(sl, now){
+  const e = EXP[expHead]; expHead = (expHead + 1) % MAXE;
+  // which joints moved since the last image: a part that stood still is not exposed again (it would only burn in)
+  const swr = Math.max(sl.sw, S*.04);
+  for (let i = 0; i < NP; i++){
+    const x = sl.pts[i*2], y = sl.pts[i*2 + 1], kx = sl.kept[i*2], ky = sl.kept[i*2 + 1];
+    e.mv[i] = !sl.hasKept || !fin(kx) || !fin(x) ? 1 : smooth(.018, .06, Math.hypot(x - kx, y - ky)/swr);
+  }
+  e.t = now; e.pts.set(sl.pts); e.vis.set(sl.vis); e.sw = sl.sw; e.wl = sl.wl; e.wr = sl.wr; e.on = true; e.gen = plateGen; e.dial = DIAL.a;
+  sl.kept.set(sl.pts); sl.hasKept = true; sl.lastKeptT = now; exposures++;
+}
+function moved(sl){
+  if (!sl.hasKept) return 1;
+  let d = 0, n = 0; const swr = Math.max(sl.sw, S*.04);
+  for (const i of [13, 14, 15, 16, 19, 20, 34, 25, 26, 27, 28]){
+    if (sl.vis[i] < .5) continue; const x = sl.pts[i*2], y = sl.pts[i*2 + 1], kx = sl.kept[i*2], ky = sl.kept[i*2 + 1];
+    if (!fin(x) || !fin(kx)) continue; d = Math.max(d, Math.hypot(x - kx, y - ky)); n++;
+  }
+  return n ? d/swr : 0;
+}
+function stepPlate(dt, now, live){
+  tickAcc += dt*P.rate;
+  DIAL.a = (DIAL.a + dt) % 1;
+  let ticks = 0;
+  while (tickAcc >= 1 && ticks < 3){ tickAcc -= 1; ticks++;
+    if (!live) continue;
+    for (const sl of SLOTS){
+      if (!sl.ok || sl.k < .6) continue;
+      // the disc turns all the time; a new image is kept only when the body has moved since the last one
+      if (moved(sl) > .045){ pushExposure(sl, now); click(sl.cx/W); flash = 1; }
+    }
+  }
+  if (tickAcc > 3) tickAcc = 0;
+  flash *= Math.exp(-dt*14);
+}
+/* the marks of one figure into the instance buffer */
+let NI = 0;
+function put(ax, ay, bx, by, r, I, kind, ex){
+  if (NI >= MAXI || !(I > .003) || !fin(ax) || !fin(ay) || !fin(bx) || !fin(by)) return;
+  const o = NI*8; inst[o] = ax; inst[o + 1] = ay; inst[o + 2] = bx; inst[o + 3] = by; inst[o + 4] = r; inst[o + 5] = I; inst[o + 6] = kind; inst[o + 7] = ex || 0; NI++;
+}
+function figure(pts, vis, sw, wl, wr, I, duch, mv, age){
+  const swr = clamp(sw, S*.05, S*.9);
+  const tape = clamp(swr*(.014 + P.thick*.026), S*.0018, S*.016);
+  const sideW = s => s < 0 ? wl : s > 0 ? wr : (wl + wr)/2;
+  const vw = i => smooth(.35, .75, vis[i]);
+  if (duch){
+    for (const [a, b, sd, hw] of PLANK){
+      let w = Math.min(vw(a), vw(b)); if (a === 33 && b === 35) w = Math.max(w, vw(33)*.8);
+      if (mv) w *= Math.max(mv[a], mv[b]);
+      put(pts[a*2], pts[a*2 + 1], pts[b*2], pts[b*2 + 1], swr*hw, I*w*sideW(sd)*.85, 2, age || 0);
+    }
+  }
+  for (const [a, b, sd, f] of SEG){
+    let w = Math.min(vw(a), vw(b)); if ((a === 11 && b === 23) || (a === 12 && b === 24) || (a === 23 && b === 24)) w *= .75;
+    if (mv) w *= Math.max(mv[a], mv[b]);
+    put(pts[a*2], pts[a*2 + 1], pts[b*2], pts[b*2 + 1], tape*f*(duch ? .45 : 1), I*w*sideW(sd), 0);
+  }
+  for (const [a, sd, f] of DOTS){
+    const w = vw(a)*(mv ? mv[a] : 1); put(pts[a*2], pts[a*2 + 1], pts[a*2], pts[a*2 + 1], tape*1.75*f, I*w*sideW(sd)*1.1, 1);
+  }
+}
+function buildMarks(now, liveK){
+  NI = 0;
+  const life = lifeSec(), duch = pal === 1;
+  // the plate's older exposures, oldest first
+  for (let j = 1; j <= MAXE; j++){
+    const e = EXP[(expHead + j - 1) % MAXE]; if (!e.on) continue;
+    const age = (now - e.t)/1000;
+    let k = life === Infinity ? 1 : 1 - age/life;
+    if (e.t < clearAt) k *= 1 - clamp((now - clearAt)/350, 0, 1);
+    if (k <= 0){ e.on = false; continue; }
+    // the more recent the image the brighter; Marey's plates fade the same way as the subject leaves the light
+    const I = .72*Math.pow(k, 1.25)*(age < .1 ? .8 + age*2 : 1);
+    figure(e.pts, e.vis, e.sw, e.wl, e.wr, I, duch, e.mv, life === Infinity ? .3 : clamp(age/life, 0, 1));
+  }
+  for (const sl of SLOTS){ if (sl.k > .01 && sl.init) figure(sl.pts, sl.vis, sl.sw, sl.wl, sl.wr, sl.k*liveK, duch); }
+}
+function clearPlate(){ clearAt = performance.now(); plateGen++; figNo++; for (const sl of SLOTS) sl.hasKept = false; }
+
+/* ---------------- sound: a click of the disc shutter for each image kept; the disc's whirr when you move ---------------- */
+let AC = null, bus = null, recDest = null, noiseBuf = null, motor = null, sndOn = true;
+function initAudio(){
+  if (AC) return; const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
+  AC = new C(); bus = AC.createGain(); bus.gain.value = .9; bus.connect(AC.destination);
+  try { recDest = AC.createMediaStreamDestination(); bus.connect(recDest); } catch (e) { recDest = null; }
+  noiseBuf = AC.createBuffer(1, AC.sampleRate*2, AC.sampleRate); const nd = noiseBuf.getChannelData(0);
+  for (let i = 0; i < nd.length; i++) nd[i] = Math.random()*2 - 1;
+  // the disc: air through a slot and a low motor tone
+  const n = AC.createBufferSource(); n.buffer = noiseBuf; n.loop = true;
+  const bp = AC.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 420; bp.Q.value = 1.4;
+  const am = AC.createGain(); am.gain.value = .6;
+  const lfo = AC.createOscillator(); lfo.type = 'sine'; lfo.frequency.value = 12; const lg = AC.createGain(); lg.gain.value = .4; lfo.connect(lg); lg.connect(am.gain); lfo.start();
+  const ng = AC.createGain(); ng.gain.value = 0; n.connect(bp); bp.connect(am); am.connect(ng); ng.connect(bus); n.start();
+  const o = AC.createOscillator(); o.type = 'triangle'; o.frequency.value = 72; const og = AC.createGain(); og.gain.value = 0;
+  const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 240; o.connect(lp); lp.connect(og); og.connect(bus); o.start();
+  motor = { ng, og, bp, lfo, o };
+}
+function stepSound(motion){
+  if (!AC || !motor) return;
+  const t = AC.currentTime, on = sndOn && fxOn > .5 ? 1 : 0, m = clamp(motion, 0, 3);
+  motor.ng.gain.setTargetAtTime(on*(.004 + m*.02), t, .12);
+  motor.og.gain.setTargetAtTime(on*(.006 + m*.012), t, .2);
+  motor.lfo.frequency.setTargetAtTime(P.rate, t, .3);
+  motor.bp.frequency.setTargetAtTime(380 + m*260, t, .2);
+  motor.o.frequency.setTargetAtTime(66 + m*8, t, .3);
+}
+function noiseHit(t, f, q, peak, dur, pan){
+  const n = AC.createBufferSource(); n.buffer = noiseBuf; const fl = AC.createBiquadFilter(); fl.type = 'bandpass'; fl.frequency.value = f; fl.Q.value = q;
+  const g = AC.createGain(); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(peak, t + .002); g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+  let out = g;
+  if (AC.createStereoPanner && fin(pan)){ const p = AC.createStereoPanner(); p.pan.value = clamp(pan, -1, 1); g.connect(p); out = p; }
+  n.connect(fl); fl.connect(g); out.connect(bus); n.start(t, Math.random()*1.5); n.stop(t + dur + .03);
+}
+let clickGate = 0;
+function click(x){
+  if (!AC || !sndOn) return; const t = AC.currentTime; if (t < clickGate) return; clickGate = t + .035;
+  noiseHit(t, 3600 + Math.random()*900, 6, .07, .028, (x - .5)*1.2);
+  noiseHit(t + .006, 1500, 4, .03, .03, (x - .5)*1.2);
+}
+function shutter(open){
+  if (!AC || !sndOn) return; const t = AC.currentTime;
+  // the blade's sweep: a rising whirr, then the latch
+  const n = AC.createBufferSource(); n.buffer = noiseBuf; const f = AC.createBiquadFilter(); f.type = 'bandpass'; f.Q.value = 2;
+  f.frequency.setValueAtTime(open ? 1400 : 300, t); f.frequency.exponentialRampToValueAtTime(open ? 300 : 1400, t + .85);
+  const g = AC.createGain(); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.05, t + .1); g.gain.exponentialRampToValueAtTime(.0001, t + .9);
+  n.connect(f); f.connect(g); g.connect(bus); n.start(t); n.stop(t + .95);
+  noiseHit(t + .9, 2400, 3, .12, .05); noiseHit(t + .95, 900, 2, .08, .08);
+}
+
+/* ---------------- modes: plain camera <-> the plate ---------------- */
+// opening: a black blade sweeps round from twelve o'clock and leaves the plate behind it; closing: the blade opens the camera again
+let mode = 'plain', modeT = 0, fxOn = 0, uA0 = 0, uA1 = 0, uFx = 0, marksA = 0, liveK = 0, freezeT = -1, cued = 0;
+function setMode(on){
+  const now = performance.now();
+  if (on && (mode === 'plain' || mode === 'closing')){ mode = 'opening'; modeT = now; cued = 0; clearAt = now; plateGen++; for (const sl of SLOTS) sl.hasKept = false; }
+  else if (!on && (mode === 'on' || mode === 'opening')){ mode = 'closing'; modeT = now; cued = 0; }
+  $('mode').textContent = on ? '素のカメラ' : '連続写真';
+}
+function stepMode(now){
+  const t = freezeT >= 0 ? freezeT : (now - modeT)/1000;
+  if (mode === 'opening'){
+    if (!(cued & 1)){ cued |= 1; shutter(false); }
+    uFx = 1; uA0 = 0; uA1 = smooth(0, .9, t); liveK = smooth(.1, .6, t); marksA = smooth(.8, 1.6, t); fxOn = 1;
+    if (t > 1.6 && freezeT < 0) mode = 'on';
+  } else if (mode === 'on'){ uFx = 1; uA0 = 0; uA1 = 1; liveK = 1; marksA = 1; fxOn = 1; }
+  else if (mode === 'closing'){
+    if (!(cued & 1)){ cued |= 1; shutter(true); }
+    uFx = 1; uA1 = 1; uA0 = smooth(0, .9, t); liveK = 1; marksA = 1 - smooth(0, .5, t); fxOn = 1;
+    if (t > .95 && freezeT < 0){ mode = 'plain'; uFx = 0; uA0 = 0; uA1 = 0; marksA = 0; fxOn = 0; liveK = 0; }
+  } else { uFx = 0; uA0 = 0; uA1 = 0; marksA = 0; fxOn = 0; liveK = 0; }
+}
+
+/* ---------------- the exposure levels of the print follow the person ---------------- */
+const LV = { cv: document.createElement('canvas'), x: null, lv: [.05, .9], hist: new Uint32Array(64), n: 0 };
+LV.cv.width = 48; LV.cv.height = 27;
+function stepLevels(useMask){
+  if (!LV.x) LV.x = LV.cv.getContext('2d', { willReadFrequently: true });
+  let d; try { LV.x.drawImage(vid, 0, 0, 48, 27); d = LV.x.getImageData(0, 0, 48, 27).data; } catch (e) { return; }
+  const h = LV.hist; h.fill(0); let hn = 0;
+  for (let y = 0; y < 27; y++) for (let x = 0; x < 48; x++){
+    const i = y*48 + x;
+    if (useMask){ const mx = Math.min(MK.w - 1, ((x + .5)/48*MK.w) | 0), my = Math.min(MK.h - 1, ((y + .5)/27*MK.h) | 0); if (MK.buf[my*MK.w + mx] < 128) continue; }
+    const l = (d[i*4]*.2126 + d[i*4 + 1]*.7152 + d[i*4 + 2]*.0722)/255; h[Math.min(63, (l*64) | 0)]++; hn++;
+  }
+  if (hn < 20) return;
+  let a = 0, lo = 0, hi = 63; for (let i = 0; i < 64; i++){ a += h[i]; if (a >= hn*.04){ lo = i; break; } }
+  a = 0; for (let i = 63; i >= 0; i--){ a += h[i]; if (a >= hn*.015){ hi = i; break; } }
+  const L0 = lo/64, L1 = Math.max(L0 + .15, (hi + 1)/64);
+  LV.lv[0] += (L0 - LV.lv[0])*.12; LV.lv[1] += (L1 - LV.lv[1])*.12;
+}
+
+/* ---------------- frame ---------------- */
+let lastT = performance.now(), tStart = performance.now(), fpsv = 30, shotReq = false, lastVidT = -1, fno = 0, motionAll = 0;
+const BODY = { k: 0 };
+function frame(now){
+  requestAnimationFrame(frame);
+  let dt = (now - lastT)/1000; lastT = now; if (!(dt > 0)) dt = 1/60; const pdt = Math.min(dt, .1);
+  fpsv += (1/Math.max(dt, 1e-3) - fpsv)*.05;
+  if (!camOK || !PRL) return;
+  updateCrop(); detect(now); stepMode(now);
+  if (vid.readyState >= 2){
+    const vt = vid.currentTime;
+    if (vt !== lastVidT){ lastVidT = vt; gl.bindTexture(gl.TEXTURE_2D, texCam);
+      try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, vid); gl.generateMipmap(gl.TEXTURE_2D); } catch (e) {}
+      if ((fno & 3) === 0) stepLevels(MK.has && now - MK.at < 1500); }
+  }
+  const segOK = MK.has && now - MK.at < 1500;
+  BODY.k += ((segOK ? 1 : 0) - BODY.k)*(1 - Math.exp(-pdt*(segOK ? 6 : 2.5)));
+  if (MK.dirty){ MK.dirty = false; gl.bindTexture(gl.TEXTURE_2D, texMask); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, MK.w, MK.h, 0, gl.RED, gl.UNSIGNED_BYTE, MK.buf); gl.generateMipmap(gl.TEXTURE_2D); }
+  // a figure that is lost fades; its motion and timers reset (in ingestPoses)
+  let mAll = 0;
+  for (const sl of SLOTS){
+    const ok = sl.ok && now - sl.seen < 350;
+    if (!ok){ sl.ok = false; sl.motion = 0; sl.hasKept = false; }
+    sl.k += ((ok ? 1 : 0) - sl.k)*(1 - Math.exp(-pdt*(ok ? 8 : 4)));
+    if (ok) mAll = Math.max(mAll, sl.motion);
+  }
+  motionAll += (mAll - motionAll)*.2;
+  if (freezeT < 0) stepPlate(pdt, now, mode === 'on' || (mode === 'opening' && uA1 > .95));
+  stepSound(motionAll);
+  const T = (now - tStart)/1000, L = PALS[pal];
+  // 1) the marks of this frame, accumulated
+  gl.bindFramebuffer(gl.FRAMEBUFFER, FBA); gl.viewport(0, 0, W, H);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  if (uFx > 0){
+    buildMarks(now, liveK);
+    if (NI){
+      gl.useProgram(PRL.p); gl.bindVertexArray(vaoL);
+      gl.bindBuffer(gl.ARRAY_BUFFER, instBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, inst, 0, NI*8);
+      gl.uniform2f(PRL.U.uRes, W, H); gl.uniform1f(PRL.U.uHalo, L.halo); gl.uniform1f(PRL.U.uPass, 0);
+      gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.ONE, gl.ONE);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, NI);
+      if (pal === 1){
+        gl.bindFramebuffer(gl.FRAMEBUFFER, FBP); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.uniform1f(PRL.U.uPass, 1); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, NI);
+      }
+      gl.disable(gl.BLEND);
+    }
+  }
+  if (pal === 1 && !(uFx > 0 && NI)){ gl.bindFramebuffer(gl.FRAMEBUFFER, FBP); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); }
+  // 2) the print
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H);
+  gl.useProgram(PRC.p); gl.bindVertexArray(vaoQ);
+  const C = PRC.U;
+  const bnd = (name, unit, t) => { if (C[name] == null) return; gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(C[name], unit); };
+  bnd('uAcc', 0, FTA); bnd('uCam', 1, texCam); bnd('uMask', 2, texMask); bnd('uPlk', 3, FTP);
+  gl.uniform2f(C.uRes, W, H); gl.uniform4f(C.uCrop, crop[0], crop[1], crop[2], crop[3]); gl.uniform1f(C.uMirror, mirrored() ? 1 : 0);
+  gl.uniform1f(C.uHasMask, MK.has ? 1 : 0); gl.uniform1f(C.uBody, MK.has ? BODY.k : 1); gl.uniform1f(C.uT, T);
+  gl.uniform1f(C.uPerson, .25 + P.person*1.35); gl.uniform1f(C.uGrain, P.grain); gl.uniform1f(C.uPal, pal);
+  gl.uniform1f(C.uA0, uA0); gl.uniform1f(C.uA1, uA1); gl.uniform1f(C.uFx, uFx); gl.uniform1f(C.uFlash, flash);
+  gl.uniform2f(C.uLv, LV.lv[0], LV.lv[1]);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.bindVertexArray(null);
+  ctx.globalCompositeOperation = 'copy'; ctx.drawImage(gcv, 0, 0); ctx.globalCompositeOperation = 'source-over';
+  drawMarks(now);
+  fno++;
+  if (shotReq){ shotReq = false; saveShot(); }
+}
+
+/* ---------------- the plate's writing: title, figure number, the chronometric dial, the scale ---------------- */
+function rgba(c, a){ return 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + a.toFixed(3) + ')'; }
+const PLATE_NO = String(100 + ((Math.random()*800) | 0));
+const ACTS = ['Station debout', 'Geste du bras', 'Mouvement', 'Course'];
+let actI = 0, actHold = 0;
+function drawMarks(now){
+  const a = marksA*(P.marks ? 1 : 0);
+  if (a <= .01) return;
+  const L = PALS[pal], ink = L.ink, u = dpr, small = Math.min(innerWidth, innerHeight) < 520;
+  const safeT = 0, x0 = 18*u, y0 = 32*u + safeT;
+  ctx.save(); ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+  // title
+  const ts = Math.round((small ? 17 : 19)*u);
+  ctx.fillStyle = rgba(ink, .92*a); ctx.font = '400 ' + ts + 'px "Playfair Display", serif';
+  if ('letterSpacing' in ctx) ctx.letterSpacing = (ts*.42) + 'px';
+  ctx.fillText('KISEKI', x0, y0);
+  if ('letterSpacing' in ctx) ctx.letterSpacing = (u*1.4) + 'px';
+  const ms = Math.round(9*u*(small ? 1.15 : 1));
+  ctx.font = '300 ' + ms + 'px "DM Mono", monospace'; ctx.fillStyle = rgba(ink, .58*a);
+  ctx.fillText(L.id + '   PLAQUE N° ' + PLATE_NO, x0, y0 + ms*2.1);
+  ctx.fillText(P.rate + ' IMG/S   1/1000 s   ' + String(exposures % 10000).padStart(4, '0'), x0, y0 + ms*3.7);
+  if ('letterSpacing' in ctx) ctx.letterSpacing = '0px';
+  // the chronometric dial: a hand turning once a second; each kept image leaves its hand on the plate
+  const R = (small ? 20 : 24)*u, cx = x0 + R, cy = y0 + ms*5.6 + R;
+  ctx.strokeStyle = rgba(ink, .38*a); ctx.lineWidth = Math.max(1, u*.8);
+  ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI*2); ctx.stroke();
+  for (let i = 0; i < 20; i++){ const an = i/20*Math.PI*2, r0 = i % 5 === 0 ? R*.78 : R*.88;
+    ctx.beginPath(); ctx.moveTo(cx + Math.sin(an)*r0, cy - Math.cos(an)*r0); ctx.lineTo(cx + Math.sin(an)*R, cy - Math.cos(an)*R); ctx.stroke(); }
+  const life = lifeSec();
+  ctx.lineCap = 'round';
+  for (let j = 0; j < MAXE; j++){
+    const e = EXP[j]; if (!e.on) continue;
+    const age = (now - e.t)/1000; let k = life === Infinity ? 1 : 1 - age/life; if (e.t < clearAt) k *= 1 - clamp((now - clearAt)/350, 0, 1);
+    if (k <= 0) continue;
+    const an = e.dial*Math.PI*2; ctx.strokeStyle = rgba(ink, .5*a*Math.pow(k, 1.3)); ctx.lineWidth = Math.max(1, u*1.1);
+    ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.sin(an)*R*.74, cy - Math.cos(an)*R*.74); ctx.stroke();
+  }
+  const an = DIAL.a*Math.PI*2; ctx.strokeStyle = rgba(ink, .95*a); ctx.lineWidth = Math.max(1.2, u*1.5);
+  ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.sin(an)*R*.8, cy - Math.cos(an)*R*.8); ctx.stroke();
+  ctx.fillStyle = rgba(L.red || ink, .95*a); ctx.beginPath(); ctx.arc(cx, cy, Math.max(1.5, u*1.8), 0, Math.PI*2); ctx.fill();
+  // the scale on the floor: decimetres, measured by the shoulders (about 40 cm)
+  let sw = 0; for (const sl of SLOTS) if (sl.ok && sl.sw > sw) sw = sl.sw;
+  if (sw > 0) SC.dm += (sw/4 - SC.dm)*.08; else if (!SC.dm) SC.dm = S*.035;
+  const dm = clamp(SC.dm, S*.012, S*.12);
+  const by = H - (small ? 78 : 64)*u - 0, bx0 = 18*u, bx1 = W - 18*u;
+  ctx.strokeStyle = rgba(ink, .3*a); ctx.lineWidth = Math.max(1, u*.7);
+  ctx.beginPath(); ctx.moveTo(bx0, by); ctx.lineTo(bx1, by); ctx.stroke();
+  ctx.font = '300 ' + Math.round(8*u*(small ? 1.15 : 1)) + 'px "DM Mono", monospace'; ctx.fillStyle = rgba(ink, .45*a); ctx.textAlign = 'center';
+  for (let i = 0, x = bx0; x <= bx1 + .5; i++, x = bx0 + i*dm){
+    const big = i % 10 === 0, mid = i % 5 === 0;
+    ctx.beginPath(); ctx.moveTo(x, by); ctx.lineTo(x, by - (big ? 9 : mid ? 6 : 3.5)*u); ctx.stroke();
+    if (big && x < bx1 - 20*u) ctx.fillText((i/10) + ' m', x, by + 12*u);
+  }
+  // the figure's caption, by how much you move
+  const m = motionAll, want = m < .25 ? 0 : m < 1.2 ? 1 : m < 2.6 ? 2 : 3;
+  if (want !== actI){ actHold += 1; if (actHold > 20){ actI = want; actHold = 0; } } else actHold = 0;
+  ctx.textAlign = 'right';
+  const cs = Math.round((small ? 12 : 13.5)*u);
+  ctx.font = 'italic 400 ' + cs + 'px "Playfair Display", serif'; ctx.fillStyle = rgba(ink, .78*a);
+  ctx.fillText('Fig. ' + figNo + '. — ' + ACTS[actI] + '.', bx1, by - 14*u);
+  ctx.restore();
+}
+const SC = { dm: 0 };
+
+/* ---------------- start screen: a walker drawn the way Marey drew him ---------------- */
+(function startArt(){
+  const c = $('sc'), x = c.getContext('2d'); let raf = 0, t0 = performance.now(), last = -1;
+  function pose(t, w, h){
+    const s = Math.min(w, h)*.2, ph = t*Math.PI*2*.9, cx = ((t*.075) % 1.4 - .2)*w, gy = h*.78;
+    const hip = [cx, gy - s*1.9 + Math.abs(Math.sin(ph))*s*.05], sh = [cx + s*.12, hip[1] - s*1.25], hd = [sh[0] + s*.1, sh[1] - s*.42];
+    const leg = (p) => { const th = Math.sin(ph + p)*.45, kn = [hip[0] + Math.sin(th)*s*.95, hip[1] + Math.cos(th)*s*.95];
+      const sk = th - .25 - Math.max(0, -Math.sin(ph + p + .8))*.9, an = [kn[0] + Math.sin(sk)*s*.95, kn[1] + Math.cos(sk)*s*.95]; return [kn, an, [an[0] + s*.25, an[1]]]; };
+    const arm = (p) => { const th = -Math.sin(ph + p)*.4, el = [sh[0] + Math.sin(th)*s*.62, sh[1] + Math.cos(th)*s*.62];
+      const t2 = th + .35, wr = [el[0] + Math.sin(t2)*s*.58, el[1] + Math.cos(t2)*s*.58]; return [el, wr]; };
+    return { hip, sh, hd, l1: leg(0), l2: leg(Math.PI), a1: arm(0), a2: arm(Math.PI) };
+  }
+  function loop(t){
+    if ($('start').style.display === 'none'){ cancelAnimationFrame(raf); return; }
+    raf = requestAnimationFrame(loop);
+    const w = Math.round(innerWidth), h = Math.round(innerHeight);
+    if (c.width !== w || c.height !== h){ c.width = w; c.height = h; x.fillStyle = '#050505'; x.fillRect(0, 0, w, h); }
+    const ts = (t - t0)/1000;
+    x.fillStyle = 'rgba(5,5,5,.018)'; x.fillRect(0, 0, w, h);
+    const k = Math.floor(ts*10); if (k === last) return; last = k;
+    const p = pose(ts, w, h), lw = Math.max(1, Math.min(w, h)*.0035);
+    x.lineCap = 'round'; x.strokeStyle = 'rgba(243,238,227,.5)'; x.lineWidth = lw;
+    const seg = (a, b) => { x.beginPath(); x.moveTo(a[0], a[1]); x.lineTo(b[0], b[1]); x.stroke(); };
+    seg(p.sh, p.hip); seg(p.sh, p.hd);
+    seg(p.hip, p.l1[0]); seg(p.l1[0], p.l1[1]); seg(p.l1[1], p.l1[2]);
+    seg(p.sh, p.a1[0]); seg(p.a1[0], p.a1[1]);
+    x.strokeStyle = 'rgba(243,238,227,.22)';
+    seg(p.hip, p.l2[0]); seg(p.l2[0], p.l2[1]); seg(p.l2[1], p.l2[2]); seg(p.sh, p.a2[0]); seg(p.a2[0], p.a2[1]);
+    x.fillStyle = 'rgba(243,238,227,.8)'; x.beginPath(); x.arc(p.hd[0], p.hd[1], lw*1.8, 0, Math.PI*2); x.fill();
+    // keep the words on clean black
+    const g = x.createRadialGradient(w/2, h/2, 0, w/2, h/2, Math.min(w, h)*.6);
+    g.addColorStop(0, 'rgba(5,5,5,.35)'); g.addColorStop(1, 'rgba(5,5,5,0)');
+    x.fillStyle = g; x.fillRect(0, 0, w, h);
+  }
+  raf = requestAnimationFrame(loop);
+})();
+
+/* ---------------- UI ---------------- */
+function setPal(i){
+  pal = ((i | 0) % PALS.length + PALS.length) % PALS.length; const L = PALS[pal];
+  document.querySelectorAll('#pals .btn').forEach(b => b.classList.toggle('on', +b.dataset.i === pal));
+  document.documentElement.classList.toggle('light', L.cls === 'light');
+  document.documentElement.classList.toggle('warm', L.cls === 'warm');
+  $('palB').textContent = L.id;
+}
+PALS.forEach((t, i) => {
+  const b = document.createElement('button'); b.className = 'btn'; b.dataset.i = i;
+  const sw = document.createElement('span'); sw.className = 'sw';
+  sw.style.background = 'linear-gradient(115deg,transparent 0 30%,' + t.swl + ' 30% 34%,transparent 34% 52%,' + t.swl + ' 52% 56%,transparent 56% 74%,' + t.swl + ' 74% 78%,transparent 78%),' + t.sw;
+  const lb = document.createElement('span'); lb.className = 'lb'; lb.textContent = t.id;
+  b.appendChild(sw); b.appendChild(lb); b.onclick = () => setPal(i); $('pals').appendChild(b);
+});
+setPal(0);
+const RESCAP = (+new URLSearchParams(location.search).get('px') || 2.0)*1e6;
+function resize(){
+  dpr = Math.min(devicePixelRatio || 1, 2);
+  let w = innerWidth*dpr, h = innerHeight*dpr; const k = Math.min(1, Math.sqrt(RESCAP/(w*h))); w = Math.round(w*k); h = Math.round(h*k);
+  dpr *= k;
+  W = Math.max(2, w); H = Math.max(2, h); S = Math.min(W, H); cv.width = W; cv.height = H; gcv.width = W; gcv.height = H;
+  if (PRL) sizeFB();
+  // the figures are in screen pixels: start them again
+  for (const sl of SLOTS){ sl.init = false; sl.ok = false; sl.hasKept = false; }
+  for (const e of EXP) e.on = false;
+}
+let hinted = false;
+$('go').onclick = async () => {
+  $('go').disabled = true; $('err').textContent = '';
+  try { initAudio(); if (AC && AC.state === 'suspended') AC.resume().catch(() => {}); } catch (e) { console.warn(e); }
+  try { if (!PRL){ initGL(); resize(); } } catch (e) { $('err').textContent = 'この端末では描画できませんでした：' + (e && e.message || e); $('go').disabled = false; return; }
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  $('mode').textContent = '連続写真';
+  setTimeout(() => { if (mode === 'plain') setMode(true); }, 1300);
+  setTimeout(() => { if (!hinted){ hinted = true; say('腕を大きく動かしてみて。\n動いたぶんだけ、線が写し重なる。', 5200); } }, 4000);
+  if (!poser && !visionFailed) initVision();
+};
+$('mode').onclick = () => setMode(!(mode === 'on' || mode === 'opening'));
+$('palB').onclick = () => setPal(pal + 1);
+cv.addEventListener('pointerdown', () => {
+  if (!$('panel').classList.contains('hide')){ $('panel').classList.add('hide'); return; }
+  if (mode !== 'on') return;
+  clearPlate(); click(.5); say('新しい乾板', 1200);
+});
+addEventListener('keydown', e => { if (e.code === 'KeyL') setPal(pal + 1); if (e.code === 'KeyM') setMode(!(mode === 'on' || mode === 'opening')); if (e.code === 'Space') clearPlate(); });
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  lastVT = -1; for (const sl of SLOTS){ sl.init = false; sl.ok = false; sl.hasKept = false; sl.motion = 0; } clearPlate();
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+function showVals(){ $('rateV').textContent = P.rate; const l = lifeSec(); $('lifeV').textContent = l === Infinity ? '∞' : l.toFixed(1) + ' s'; }
+['rate', 'life', 'thick', 'person', 'grain'].forEach(k => { $(k).oninput = e => { P[k] = +e.target.value; showVals(); }; });
+showVals();
+$('marks').onclick = e => { P.marks = !P.marks; e.currentTarget.textContent = P.marks ? '記載 あり' : '記載 なし'; e.currentTarget.classList.toggle('on', P.marks); };
+$('snd').onclick = e => { sndOn = !sndOn; e.currentTarget.textContent = sndOn ? '音 あり' : '音 なし'; };
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'kiseki_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording'){ mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder){ say('このブラウザでは録画できません', 3000); return; }
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracks), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err){ say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext2 = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'kiseki_' + Date.now() + '.' + ext2;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+addEventListener('resize', () => resize());
+if (gl) gcv.addEventListener('webglcontextrestored', () => { PRL = null; try { initGL(); resize(); } catch (e) {} });
+/* test hook: feed poses and masks as MediaPipe would (video-normalised, not mirrored), read state, sample the screen */
+window.__kiseki = {
+  poses: list => { ext.pose = true; return ingestPoses(list, performance.now()); },
+  mask: (data, w, h) => { ext.seg = true; return ingestMask(data, w, h); },
+  state: () => ({ mode, pal: PALS[pal].id, fx: +uFx.toFixed(3), a0: +uA0.toFixed(3), a1: +uA1.toFixed(3), exposures, alive: EXP.filter(e => e.on).length, marks: NI,
+    slots: SLOTS.map(s => ({ ok: s.ok, k: +s.k.toFixed(3), motion: +s.motion.toFixed(3), sw: +s.sw.toFixed(1), head: [+(s.pts[68]/W).toFixed(3), +(s.pts[69]/H).toFixed(3)],
+      wrist: [+(s.pts[30]/W).toFixed(3), +(s.pts[31]/H).toFixed(3)] })),
+    body: +BODY.k.toFixed(3), poser: !!poser, visionFailed, fps: +fpsv.toFixed(1), canvas: [W, H], floatFB, levels: LV.lv.map(v => +v.toFixed(3)) }),
+  sample: (x, y) => { const d = ctx.getImageData(clamp(x*W | 0, 0, W - 1), clamp(y*H | 0, 0, H - 1), 1, 1).data; return [d[0], d[1], d[2]]; },
+  region: (x0, y0, x1, y1) => { const a = clamp(x0*W | 0, 0, W - 1), b = clamp(y0*H | 0, 0, H - 1), w = Math.max(1, (x1 - x0)*W | 0), h = Math.max(1, (y1 - y0)*H | 0);
+    const d = ctx.getImageData(a, b, Math.min(w, W - a), Math.min(h, H - b)).data; let s = 0; for (let i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2]; return s/(d.length/4)/765; },
+  setMode, setPal, clear: clearPlate, set: (k, v) => { P[k] = v; showVals(); }, freeze: t => { freezeT = fin(t) ? t : -1; },
+};
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
