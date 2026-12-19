@@ -1,0 +1,946 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<title>FUKUSHA ─ 複写機のあなた</title>
+<meta name="description" content="FUKUSHA ─ 複写機のあなた。元ネタはブルーノ・ムナーリの「オリジナル・ゼログラフィー」。あなたがコピー機のガラスに押しあてられたトナーの複写になり、光の帯が通るあいだに動くと像がゆがんで引き伸ばされ、速く動けばトナーが尾を引く。">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<!--
+  FUKUSHA ─ 複写機のあなた（2026-12-20）
+
+  ONE LINE   ふたを開けたままのコピー機の真っ黒な闇に、ガラスに押しあてたあなたの顔がざらついたトナーの白黒で刷られている。
+             緑白の光の帯が上から下へ通るあいだに首をかしげれば、その一枚の中で顔がねじれ、のび、筋になって流れる。
+  REFERENCE  ブルーノ・ムナーリ「Xerografie originali（オリジナル・ゼログラフィー）」（1964–）── ランク・ゼロックス 914 の
+             ガラスの上で、走査の光が通るあいだに原稿を動かし、二度と同じものができない歪んだ複写を「原画」にした。
+             追った細部：ふたを開けたコピーの背景は真っ黒（部屋の暗がりがそのまま写る）／ガラスに触れている所だけが鮮明で、
+             ガラスから離れていく縁は闇に沈む／ゼログラフィーの「エッジ効果」── 大きな黒い面は中が抜けてまだらな灰になり、
+             輪郭だけが真っ黒に残る／トナーの粒は均一な網点ではなく、ざらついた塊／ガラスの埃と髪の毛は毎回同じ場所に写る／
+             ドラムの傷が走査方向に一本の細い筋を引く／原稿を光の帯と一緒に動かすと、像が帯の向きに長く引きずられる。
+  MAIN       映った人が、コピー機で複写されたトナーの像になる。像は光の帯が通った行から一行ずつ書き換わる。
+  LAYERS     1 走査：光の帯が画面の長い辺に沿って通り、通った所だけが今のあなたに刷り変わる。帯が通るあいだに動けば、
+               その一枚の中で体がゆがみ、ねじれ、のびる（ムナーリの手法）。じっとしていれば、くっきりした一枚になる。
+             2 引きずり：速く動いた所は、トナーが帯の進む向きに筋になって尾を引く。
+             3 重ね刷り：前の一枚がうっすら残り、その上に次の一枚が刷られる。動けば前の姿が粒の粗い影になって重なり、
+               コピーのコピーのように一枚ごとに荒れていく。
+             4 面付け：1 面／4 面／9 面。4 面・9 面では一枚ずつ順に刷られ、続けて動けば自分のポーズの密着シートができる。
+             5 三つの機械：914（ふたを開けた黒地にトナー）／RISO（蛍光ピンクと青の二つのドラム。二色が少し遅れて刷られるので、
+               動けば色が分かれ、止まれば重なって紫になる）／FAX（感熱紙に網目のディザ。白地に切り抜き。速く動くと行が横に裂ける）。
+             6 音：モーターのうなり、往きの走査のかすれた回転音、戻りの音とがちゃんという止まりの音。
+             7 切り替え：素のカメラにふたが閉まって暗くなり、ランプが二度またたいてから最初の一枚が刷られ始める。
+               戻すときは光の帯が通ったところから素のカメラに戻る。
+  PALETTE    914   闇 #0b0b0a ／ トナー #111110 ／ 紙 #ecebe4 ／ ランプ #b9ffd2
+             RISO  紙 #f1ece0 ／ FLUO PINK #ff48b0 ／ BLUE #2b4ea2 ／ ランプ #fff0f8
+             FAX   感熱紙 #f2eee2 ／ 印字 #2c2532 ／ ランプ #fff6c8
+  TYPE       Archivo Narrow（題）／ Courier Prime（複写機の表示と FAX のヘッダ）／ M PLUS 1p（本文）
+  MOTION     一枚の走査は 2.4 秒（調整できる）、戻りは 0.3 秒。帯の光は細い芯と広いにじみ。フラッシュはランプの点灯の二回だけ。
+  TECH       WebGL2。複写の紙を 2 枚のテクスチャで往復させ、毎フレーム、帯が前のフレームから今までに通った行だけを
+             今のカメラから刷り直す（R と G がそれぞれのドラム）。トナーは輝度・ぼかした輝度・切り抜きから作った濃度を
+             粒の塊のしきい値で二値化。引きずりは一つ手前の行の値を動きの量だけ持ち越す。動きは縮小した映像の差分と切り抜き。
+             人の切り抜きは MediaPipe ImageSegmenter（動的 import）。表示と題字は 2D キャンバスに重ねて録画にも入る。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo+Narrow:wght@400;600;700&family=Courier+Prime:wght@400;700&family=M+PLUS+1p:wght@300;400&display=swap">
+<style>
+  :root{--ink:#ecebe4;--bg:#0b0b0a;--dim:rgba(236,235,228,.55);--line:rgba(236,235,228,.22);--glass:rgba(10,10,9,.55);--acc:#b9ffd2}
+  :root.light{--ink:#1c1820;--bg:#f2eee2;--dim:rgba(28,24,32,.6);--line:rgba(28,24,32,.25);--glass:rgba(242,238,226,.68);--acc:#2c2532}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);overflow:hidden;font-family:"M PLUS 1p","Hiragino Sans",sans-serif;font-weight:300;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #cv{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block;background:#0b0b0a}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  .btn{appearance:none;border:1px solid var(--line);background:var(--glass);color:var(--ink);font:inherit;font-size:11.5px;letter-spacing:.14em;
+    height:34px;padding:0 14px;border-radius:0;cursor:pointer;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);transition:border-color .3s,color .3s,background .3s}
+  .btn:hover,.btn.on{border-color:var(--ink)}
+  .mono{font-family:"Courier Prime",ui-monospace,monospace;letter-spacing:.08em;font-size:11.5px}
+  .tb{position:fixed;top:calc(env(safe-area-inset-top) + 12px);z-index:3;display:none}
+  .live .tb{display:inline-flex;align-items:center}
+  #gear{right:calc(env(safe-area-inset-right) + 16px);width:36px;padding:0;justify-content:center;font-size:14px}
+  #flip{right:calc(env(safe-area-inset-right) + 58px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:6px;align-items:center;z-index:3;
+    padding:0 12px calc(env(safe-area-inset-bottom) + 16px);flex-wrap:wrap}
+  .live #bar{display:flex}
+  #rec.on{color:#fff;background:#a3172c;border-color:#a3172c}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 16px);top:calc(env(safe-area-inset-top) + 56px);z-index:3;width:min(292px,calc(100vw - 32px));
+    background:var(--glass);border:1px solid var(--line);padding:16px 16px 12px;backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+    transition:opacity .3s;max-height:calc(100dvh - 150px);overflow:auto}
+  #panel.hide{opacity:0;pointer-events:none}
+  #panel h4{margin:14px 0 8px;font-weight:400;font-family:"Courier Prime",monospace;font-size:10px;letter-spacing:.3em;color:var(--dim)}
+  #panel h4:first-child{margin-top:0}
+  #panel label{display:block;font-size:11.5px;letter-spacing:.12em;margin:12px 0 2px;color:var(--dim)}
+  #panel input[type=range]{width:100%;accent-color:#8f9a92}
+  #panel .row{display:flex;gap:6px;margin-top:6px}
+  #panel .row .btn{flex:1;height:32px;font-size:11px;padding:0 4px}
+  .grid3{display:grid !important;grid-template-columns:1fr 1fr 1fr}
+  .grid3 .btn{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;height:58px;padding:0}
+  .grid3 .sw{display:block;width:46px;height:20px;box-shadow:inset 0 0 0 1px rgba(128,128,128,.35)}
+  .grid3 .lb{font-family:"Courier Prime",monospace;font-size:10px;letter-spacing:.1em}
+  #panel .note{font-size:11px;line-height:2;color:var(--dim);margin-top:12px}
+  #say{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 70px);transform:translateX(-50%);z-index:4;pointer-events:none;text-align:center;white-space:pre-line;
+    font-size:12.5px;letter-spacing:.18em;line-height:2.1;color:var(--ink);padding:4px 16px;width:max-content;max-width:calc(100vw - 32px);opacity:0;transition:opacity 1s;
+    text-shadow:0 0 12px var(--bg),0 0 4px var(--bg)}
+  #say.show{opacity:1}
+  #start{position:fixed;inset:0;z-index:5;display:flex;align-items:center;justify-content:center;padding:28px;background:#0b0b0a;overflow:hidden;color:#ecebe4}
+  #start canvas{position:absolute;inset:0;width:100%;height:100%}
+  #start .in{position:relative;max-width:540px;text-align:center}
+  #start h1{margin:0;font-family:"Archivo Narrow",sans-serif;font-weight:700;font-size:clamp(46px,14vw,104px);letter-spacing:.06em;line-height:.9;text-transform:uppercase}
+  #start .sub{margin-top:14px;font-family:"Courier Prime",monospace;font-size:clamp(11px,3vw,13px);letter-spacing:.42em;margin-right:-.42em;color:rgba(236,235,228,.7)}
+  #start p{font-size:13px;line-height:2.3;letter-spacing:.14em;margin:34px 0 0;color:rgba(236,235,228,.86)}
+  #start .ref{font-family:"Courier Prime",monospace;font-size:11.5px;color:rgba(236,235,228,.45);letter-spacing:.04em;margin-top:18px;line-height:1.8}
+  #go{display:inline-block;margin-top:30px;height:44px;padding:0 34px;font-family:"Courier Prime",monospace;font-size:12px;letter-spacing:.36em;
+    background:transparent;color:#ecebe4;border-color:rgba(236,235,228,.5)}
+  #go:hover{background:#b9ffd2;color:#0b0b0a;border-color:#b9ffd2}
+  #err{margin-top:18px;font-size:12px;line-height:1.9;color:#f0a39a;white-space:pre-line;min-height:1em}
+  @media (max-width:520px){ .btn{padding:0 10px;letter-spacing:.06em} #bar{gap:4px} #start p{font-size:12px;letter-spacing:.1em} }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<div id="bar">
+  <button class="btn" id="mode">素のカメラ</button>
+  <button class="btn mono" id="palB">914</button>
+  <button class="btn mono" id="upB">1 面</button>
+  <button class="btn mono" id="rec">● REC</button>
+  <button class="btn" id="shot">◉ 保存</button>
+</div>
+<div id="panel" class="hide">
+  <h4>MACHINE</h4>
+  <div class="row grid3" id="pals"></div>
+  <h4>LAYOUT</h4>
+  <div class="row" id="ups"><button class="btn mono" data-n="1">1 面</button><button class="btn mono" data-n="2">4 面</button><button class="btn mono" data-n="3">9 面</button></div>
+  <label for="speed">走査の速さ</label><input id="speed" type="range" min="0" max="1" step="0.01" value="0.5">
+  <label for="dark">濃さ</label><input id="dark" type="range" min="0" max="1" step="0.01" value="0.5">
+  <label for="ghost">重ね刷り</label><input id="ghost" type="range" min="0" max="1" step="0.01" value="0.45">
+  <label for="drag">引きずり</label><input id="drag" type="range" min="0" max="1" step="0.01" value="0.6">
+  <label for="grain">トナーの粒</label><input id="grain" type="range" min="0" max="1" step="0.01" value="0.5">
+  <div class="row"><button class="btn on" id="auto">連続</button><button class="btn" id="snd">音 あり</button></div>
+  <div class="note">光の帯が通るあいだに動くと、その一枚の中で像がゆがみます。じっとしていれば、くっきり刷れます。<br>画面をタップすると、その場から刷り直します（「1 枚ずつ」ではタップで一枚）。</div>
+</div>
+<div id="say"></div>
+<div id="start"><canvas id="sc"></canvas><div class="in">
+  <h1>Fukusha</h1>
+  <div class="sub">複写機のあなた</div>
+  <p>ガラスに顔を押しあてる。<br>光の帯が通るあいだに動けば、<br>あなたはゆがみ、のびる。</p>
+  <div class="ref">— after Bruno Munari, Xerografie originali (1964–)</div>
+  <button class="btn" id="go">COPY ▶</button>
+  <div id="err"></div>
+</div></div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const cv = $('cv'), vid = $('vid'), ctx = cv.getContext('2d');
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const smooth = (a, b, t) => { const x = clamp((t - a)/(b - a), 0, 1); return x*x*(3 - 2*x); };
+const fin = v => typeof v === 'number' && isFinite(v);
+let sayT = 0;
+function say(s, ms){ const e = $('say'); clearTimeout(sayT); if (!s){ e.classList.remove('show'); return; } e.textContent = s; e.classList.add('show'); if (ms) sayT = setTimeout(() => e.classList.remove('show'), ms); }
+
+/* ---------------- machines ---------------- */
+const hex = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)/255);
+// kind 0: one drum on an open-lid black / 1: two drums (pink + blue, the blue one a little behind) / 2: thermal fax, white ground, dither
+const PALS = [
+  { id: '914', kind: 0, paper: hex('#ecebe4'), inkA: hex('#111110'), inkB: hex('#111110'), lamp: hex('#b9ffd2'), ui: [236, 235, 228], acc: [185, 255, 210], light: false, lag: 0 },
+  { id: 'RISO', kind: 1, paper: hex('#f1ece0'), inkA: hex('#ff48b0'), inkB: hex('#2b4ea2'), lamp: hex('#fff0f8'), ui: [255, 120, 196], acc: [255, 72, 176], light: false, lag: .16 },
+  { id: 'FAX', kind: 2, paper: hex('#f2eee2'), inkA: hex('#2c2532'), inkB: hex('#2c2532'), lamp: hex('#fff6c8'), ui: [44, 37, 50], acc: [44, 37, 50], light: true, lag: 0 },
+];
+let pal = 0, nUp = 1;
+const P = { speed: .5, dark: .5, ghost: .45, drag: .6, grain: .5, auto: true };
+
+/* ---------------- GL (offscreen; the visible canvas is 2D so the machine's readout can be drawn over it and recorded) ---------------- */
+const gcv = document.createElement('canvas');
+const gl = gcv.getContext('webgl2', { antialias: false, alpha: false, premultipliedAlpha: false, preserveDrawingBuffer: true });
+let W = 2, H = 2, S = 2, dpr = 1;
+let PW = null, PD = null, vaoQ = null, texCam = null, texMask = null, texMot = null, FB = [null, null], FT = [null, null], fbi = 0;
+const GLSL_COMMON = `
+uniform float uMirror;
+float lum(vec3 c){ return dot(c, vec3(.2126, .7152, .0722)); }
+float hash(vec2 p){ p = fract(p*vec2(443.897, 441.423)); p += dot(p, p.yx + 19.19); return fract((p.x + p.y)*p.x); }
+// an integer hash for the grain and the specks: no lattice
+float ihash(vec2 p){
+  uvec2 q = uvec2(ivec2(floor(p)) + 65536);
+  q = q*1664525u + 1013904223u; q.x += q.y*1664525u; q.y += q.x*1664525u; q ^= q >> 16u;
+  q.x += q.y*1664525u; q.y += q.x*1664525u; q ^= q >> 16u;
+  return float(q.x ^ q.y)*(1./4294967295.);
+}
+vec2 cropUV(vec4 cr, vec2 s){ float u = uMirror > .5 ? 1. - s.x : s.x; return cr.xy + cr.zw*vec2(u, s.y); }`;
+const VS = `#version 300 es
+void main(){ vec2 p = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1))*2. - 1.; gl_Position = vec4(p, 0., 1.); }`;
+// the write pass: copies the sheet, and re-prints the rows the lamp has crossed since the last frame
+const FS_WRITE = `#version 300 es
+precision highp float;
+uniform sampler2D uSheet, uCam, uMask, uMot;
+uniform vec2 uRes; uniform vec4 uCropC;
+uniform float uHasMask, uBody, uN, uNT, uAxis, uKind, uClear, uDpr;
+uniform vec2 uQA, uQB, uLv;
+uniform float uDark, uGhost, uDrag, uGrain, uSeedA, uSeedB, uMotG, uRows;
+${GLSL_COMMON}
+out vec4 o;
+bool band(float g, vec2 q){ float w = q.y - q.x; if (w <= 0.) return false; return mod(q.y - g, uNT) < w; }
+float bayer4(vec2 p){
+  ivec2 i = ivec2(mod(p, 4.));
+  int k = i.x + i.y*4;
+  float B[16] = float[16](0., 8., 2., 10., 12., 4., 14., 6., 3., 11., 1., 9., 15., 7., 13., 5.);
+  return (B[k] + .5)/16.;
+}
+// toner clumps: a fine grain riding on a coarser, blotchy one
+float clump(vec2 fc, float seed){
+  float gs = max(1., uDpr*.85);
+  vec2 o = vec2(floor(seed*131.), floor(seed*71.));
+  float a = ihash(fc/gs + o), b = ihash(fc/(gs*3.2) + o*1.7 + 4111.), c = ihash(fc/(gs*9.) + o*.3 + 9001.);
+  return clamp(.55*a + .3*b + .15*c, 0., 1.);
+}
+void main(){
+  vec2 fc = gl_FragCoord.xy, tuv = fc/uRes, suv = vec2(tuv.x, 1. - tuv.y);
+  vec4 old = texture(uSheet, tuv);
+  float bg = uKind > 1.5 ? 0. : 1.;
+  if (uClear > .5){ o = vec4(bg, bg, 0., 1.); return; }
+  vec2 cc = floor(suv*uN), loc = suv*uN - cc; float ci = cc.y*uN + cc.x;
+  float s = uAxis < .5 ? loc.y : loc.x;
+  bool wa = band(ci + s, uQA), wb = band(ci + s, uQB);
+  if (!wa && !wb){ o = old; return; }
+  // the gutters between the frames of a contact sheet stay paper
+  vec2 cellPx = uRes/uN, dp = min(loc, 1. - loc)*cellPx;
+  if (uN > 1.5 && min(dp.x, dp.y) < 3.*uDpr){ o = vec4(wa ? 0. : old.r, wb ? 0. : old.g, 0., 1.); return; }
+  // FAX: coarse scan lines, and a fast move tears a few of them sideways
+  vec2 lq = loc;
+  if (uKind > 1.5){
+    float row = floor(s*uRows), rs = (row + .5)/uRows;
+    if (uAxis < .5) lq.y = rs; else lq.x = rs;
+    float tear = step(.86, hash(vec2(row, uSeedA))) *(hash(vec2(row*1.7, uSeedA + 3.)) - .5)*.09*clamp(uMotG*1.6, 0., 1.);
+    if (uAxis < .5) lq.x += tear; else lq.y += tear;
+  }
+  vec2 uv = cropUV(uCropC, lq);
+  float inside = step(0., uv.x)*step(uv.x, 1.)*step(0., uv.y)*step(uv.y, 1.);
+  float L = lum(textureLod(uCam, uv, .6).rgb), Lb = lum(textureLod(uCam, uv, 4.).rgb);
+  float r = max(uLv.y - uLv.x, .1);
+  float Ln = (L - uLv.x)/r, Lbn = (Lb - uLv.x)/r, det = Ln - Lbn;
+  float m, mb;
+  if (uHasMask > .5){
+    m = smoothstep(.3, .7, textureLod(uMask, uv, 0.).r)*uBody;
+    mb = (.55*textureLod(uMask, uv, 4.6).r + .45*textureLod(uMask, uv, 3.).r)*uBody;
+  } else {
+    vec2 q = loc - .5; m = 1.; mb = 1. - smoothstep(.25, .75, length(q*vec2(1., .8)));
+  }
+  m *= inside;
+  float mot = texture(uMot, uv).r*inside;
+  // the paper's own exposure: a darker setting lowers everything
+  float E = Ln + det*1.5 + (.5 - uDark)*.55;
+  float dA, dB;
+  if (uKind < 1.5){
+    // open lid: what lifts away from the glass falls into the dark; only the pressed part is sharp and bright
+    float contact = smoothstep(.12, .8, mb);
+    E = E*mix(.3, 1.06, contact) - (1. - contact)*.12;
+    // the edge effect of xerography: big dark solids come out hollow and mottled, their edges stay black
+    float solid = 1. - smoothstep(.12, .42, Lbn), flat_ = 1. - smoothstep(.025, .11, abs(det));
+    if (uKind < .5){
+      dA = 1. - smoothstep(.3, .64, E);
+      dA *= 1. - .42*solid*flat_*m;
+      dB = dA;
+    } else {
+      dA = 1. - smoothstep(.36, .82, E);        // pink: the broad middle tones
+      dB = 1. - smoothstep(.16, .42, E + .04);   // blue: the shadows and the edges
+      dB *= 1. - .3*solid*flat_*m;
+    }
+    // the dark room behind: nearly solid, with a few drop-outs
+    float room = .955 + .05*(hash(floor(fc/(uDpr*40.)) + 4.2) - .5);
+    dA = mix(room, dA, m); dB = mix(room, dB, m);
+  } else {
+    dA = (1. - smoothstep(.12, .86, E))*smoothstep(.15, .55, m*inside);
+    dB = dA;
+  }
+  // overprint: the last sheet is still faintly there. On the open lid it is the light of the last pose that lingers
+  // (the paper stays white where you were); on the fax it is the ink
+  bool lit = uKind < 1.5;
+  if (lit){ dA = min(dA, 1. - (1. - old.r)*uGhost); dB = min(dB, 1. - (1. - old.g)*uGhost); }
+  else { dA = max(dA, old.r*uGhost); dB = max(dB, old.g*uGhost); }
+  // drag: the toner of the row just behind the lamp is carried on where you moved
+  vec2 back = uAxis < .5 ? vec2(0., 1.) : vec2(-1., 0.);
+  float k = clamp(mot*uDrag*2.2, 0., .985);
+  if (k > .01){
+    float wA = (uQA.y - uQA.x)/uN + 1.5/(uAxis < .5 ? uRes.y : uRes.x);
+    float wB = (uQB.y - uQB.x)/uN + 1.5/(uAxis < .5 ? uRes.y : uRes.x);
+    vec2 ta = tuv + back*wA, tb = tuv + back*wB;
+    float pa = texture(uSheet, ta).r, pb = texture(uSheet, tb).g;
+    // what you drag along with the lamp is smeared: the lit body on the open lid, the ink on the fax
+    if (lit){ dA = min(dA, 1. - (1. - pa)*k); dB = min(dB, 1. - (1. - pb)*k); }
+    else { dA = max(dA, pa*k); dB = max(dB, pb*k); }
+  }
+  // to toner
+  float outA, outB;
+  if (uKind > 1.5){
+    float th = bayer4(floor(fc/max(1., uDpr*.9)));
+    outA = step(th, dA*1.02 - .01); outB = outA;
+  } else {
+    float w = mix(.06, .26, uGrain);
+    float nA = clump(fc, uSeedA), nB = clump(fc + 31.7, uSeedB);
+    outA = smoothstep(nA - w, nA + w, dA*1.02);
+    outB = smoothstep(nB - w, nB + w, dB*1.02);
+    // stray toner on the white, and the dust on the glass that is in every copy
+    float sp = step(.99945, ihash(fc/(uDpr*1.3) + vec2(floor(uSeedA*97.), 17.)));
+    float dust = step(.99972, ihash(fc/(uDpr*1.6) + vec2(7777., 313.)));
+    outA = max(outA, max(sp, dust)); outB = max(outB, dust);
+  }
+  // a hair on the glass and a scratch on the drum, the same on every copy
+  {
+    vec2 h = suv*vec2(uRes.x/uRes.y, 1.);
+    float hx = .045 + .018*sin(h.y*26.) + .01*sin(h.y*9.3 + 1.), d = abs(h.x - hx)*uRes.y;
+    float hair = (1. - smoothstep(.3*uDpr, .9*uDpr, d))*smoothstep(.62, .64, suv.y)*(1. - smoothstep(.73, .75, suv.y));
+    float scr = (1. - smoothstep(.3*uDpr, .9*uDpr, abs((uAxis < .5 ? suv.x - .887 : suv.y - .861)*(uAxis < .5 ? uRes.x : uRes.y))))*.3;
+    if (uKind < 1.5){ outA = max(outA, max(hair, scr)); outB = max(outB, hair); }
+    else outA = max(outA, hair*.6);
+    if (uKind > 1.5) outB = outA;
+  }
+  if (uKind < .5) outB = outA;
+  o = vec4(wa ? outA : old.r, wb ? outB : old.g, 0., 1.);
+}`;
+// the print: paper and ink, the lamp, the camera underneath for the plain view and the changes of mode
+const FS_DISP = `#version 300 es
+precision highp float;
+uniform sampler2D uSheet, uCam, uMask;
+uniform vec2 uRes; uniform vec4 uCrop;
+uniform vec3 cPaper, cInkA, cInkB, cLamp;
+uniform float uKind, uN, uAxis, uDpr, uT;
+uniform float uCamMix, uLid, uRev, uFlash, uFx;
+uniform float uBarOn, uBarCell, uBarP, uLive;
+${GLSL_COMMON}
+out vec4 o;
+void main(){
+  vec2 fc = gl_FragCoord.xy, tuv = fc/uRes, suv = vec2(tuv.x, 1. - tuv.y);
+  vec4 sh = texture(uSheet, tuv);
+  // paper: a little fibre and a little uneven fusing
+  float fib = hash(floor(fc/(uDpr*1.5)))*.5 + hash(floor(fc/(uDpr*6.)) + 2.)*.5;
+  vec3 paper = cPaper*(.965 + .035*fib);
+  vec3 col;
+  if (uKind > .5 && uKind < 1.5){
+    // two inks laid one over the other
+    col = paper*mix(vec3(1.), cInkA, sh.r)*mix(vec3(1.), cInkB, sh.g*.96);
+  } else {
+    vec3 ink = cInkA*(1. + .25*(hash(floor(fc/(uDpr*2.))) - .5));
+    col = mix(paper, ink, sh.r);
+  }
+  // the lamp: a hard bright core and a wide soft spill, across the frame it is printing
+  vec2 cc = floor(suv*uN), loc = suv*uN - cc; float ci = cc.y*uN + cc.x;
+  float s = uAxis < .5 ? loc.y : loc.x;
+  float len = (uAxis < .5 ? uRes.y : uRes.x)/uN;
+  float lamp = 0.;
+  if (uBarOn > .001 && abs(ci - uBarCell) < .5){
+    float d = (s - uBarP)*len;
+    float core = exp(-d*d/(2.*uDpr*uDpr*2.2));
+    float sp = len*(d > 0. ? .05 : .022);
+    float glow = exp(-d*d/(sp*sp));
+    lamp = (core + .38*glow)*uBarOn;
+    // under the lamp you see yourself through the glass, lit green
+    vec2 cuv = cropUV(uCrop, suv);
+    float Lc = lum(texture(uCam, cuv).rgb);
+    float mk = texture(uMask, cuv).r;
+    col += cLamp*glow*uBarOn*Lc*mix(.9, .35, uKind > 1.5 ? 1. : 0.)*mk*uLive;
+  }
+  col += cLamp*lamp;
+  // the plain camera, the lid closing over it, the lamp warming up
+  vec2 cuv = cropUV(uCrop, suv);
+  vec3 cam = texture(uCam, cuv).rgb;
+  float sa = uAxis < .5 ? suv.y : suv.x;
+  float lid = smoothstep(sa - .25, sa + .02, uLid*1.3 - .05);
+  cam *= 1. - .97*lid;
+  float rev = uRev > .0001 && sa < uRev ? 1. : 0.;
+  float showCam = max(uCamMix, rev);
+  vec3 outc = mix(col, cam, showCam);
+  // the closing sweep carries its own bar
+  if (uRev > .001 && uRev < .999){ float d = (sa - uRev)*(uAxis < .5 ? uRes.y : uRes.x); outc += cLamp*(exp(-d*d/(2.*uDpr*uDpr*2.2)) + .3*exp(-d*d/pow((uAxis < .5 ? uRes.y : uRes.x)*.04, 2.))); }
+  outc += cLamp*uFlash*.35;
+  // a print, not a screen: a faint vignette of the platen
+  vec2 q = suv - .5; outc *= 1. - .12*dot(q, q)*(1. - showCam);
+  o = vec4(clamp(outc, 0., 1.), 1.);
+}`;
+function compile(type, src){ const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+function program(fs){
+  const p = gl.createProgram(); gl.attachShader(p, compile(gl.VERTEX_SHADER, VS)); gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const U = {}, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++){ const a = gl.getActiveUniform(p, i); U[a.name.replace(/\[0\]$/, '')] = gl.getUniformLocation(p, a.name); }
+  return { p, U };
+}
+function mkTex(filter, mip){
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mip ? gl.LINEAR_MIPMAP_LINEAR : filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+function initGL(){
+  if (!gl) throw new Error('WebGL2 が使えません');
+  PW = program(FS_WRITE); PD = program(FS_DISP);
+  vaoQ = gl.createVertexArray();
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  texCam = mkTex(gl.LINEAR, true); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4)); gl.generateMipmap(gl.TEXTURE_2D);
+  texMask = mkTex(gl.LINEAR, true); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(1)); gl.generateMipmap(gl.TEXTURE_2D);
+  texMot = mkTex(gl.LINEAR, false); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(1));
+}
+function sizeFB(){
+  for (let i = 0; i < 2; i++){
+    if (FT[i]) gl.deleteTexture(FT[i]); if (FB[i]) gl.deleteFramebuffer(FB[i]);
+    FT[i] = mkTex(gl.NEAREST, false); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    FB[i] = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, FB[i]); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, FT[i], 0);
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  clearReq = true;
+}
+
+/* ---------------- camera ---------------- */
+let facing = 'user', stream = null, camOK = false;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+const mirrored = () => facing === 'user';
+// cover-crop of the camera into a w x h box, in video-normalised coordinates
+function cropFor(w, h){
+  const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9;
+  const sc = Math.max(w/vw, h/vh), sw = w/sc/vw, shh = h/sc/vh;
+  return [(1 - sw)/2, (1 - shh)/2, sw, shh];
+}
+
+/* ---------------- tracking: ImageSegmenter (dynamic import) ---------------- */
+const VISION = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
+let segmenter = null, visionFailed = false, lastTs = 0, lastVT = -1;
+const ext = { seg: false };
+async function initVision(){
+  let v, fs;
+  try {
+    v = await import(VISION + '/vision_bundle.mjs');
+    fs = await v.FilesetResolver.forVisionTasks(VISION + '/wasm');
+  } catch (e) {
+    console.warn(e); visionFailed = true;
+    if (!ext.seg) say('人の切り抜きを読み込めませんでした（ネット接続を確認）。\n画面全体を複写します。', 7000);
+    return;
+  }
+  const make = async (C, o) => { try { return await C.createFromOptions(fs, o('GPU')); } catch (e) { return await C.createFromOptions(fs, o('CPU')); } };
+  try { segmenter = await make(v.ImageSegmenter, d => ({ baseOptions: { modelAssetPath: SEG_MODEL, delegate: d }, runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false })); }
+  catch (e) { console.warn(e); visionFailed = true; if (!ext.seg) say('人の切り抜きを読み込めませんでした。\n画面全体を複写します。', 6000); }
+}
+function detect(now){
+  if (!camOK || vid.readyState < 2 || !segmenter || ext.seg) return;
+  const vt = vid.currentTime; if (vt === lastVT) return; lastVT = vt;
+  const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts;
+  try {
+    segmenter.segmentForVideo(vid, ts, r => { const ms = r && r.confidenceMasks; if (!ms || !ms.length) return;
+      const mk = ms[ms.length - 1]; ingestMask(mk.getAsFloat32Array(), mk.width, mk.height); });
+  } catch (e) {}
+}
+// the person mask, camera space (not mirrored), 0..255, lightly blurred so the toner edge is not stair-stepped
+const MK = { buf: null, raw: null, tmp: null, w: 0, h: 0, has: false, at: -1e9, dirty: false, cover: 0 };
+function ingestMask(data, w, h){
+  w = w | 0; h = h | 0;
+  if (!data || !(w > 0) || !(h > 0) || w*h > 4e6 || !(data.length >= w*h)) return false;
+  const N = w*h;
+  if (!MK.buf || MK.buf.length !== N){ MK.buf = new Uint8Array(N); MK.raw = new Float32Array(N); MK.tmp = new Float32Array(N); }
+  const raw = MK.raw; let on = 0;
+  for (let i = 0; i < N; i++){ let m = +data[i]; if (!(m >= 0)) m = 0; else if (m > 1) m = 1; raw[i] = m; on += m > .5 ? 1 : 0; }
+  const r = Math.max(1, Math.round(Math.min(w, h)/240)), t = MK.tmp;
+  for (let y = 0; y < h; y++){ let s = 0, o = y*w; for (let x = -r; x <= r; x++) s += raw[o + clamp(x, 0, w - 1)];
+    for (let x = 0; x < w; x++){ t[o + x] = s/(2*r + 1); s += raw[o + Math.min(w - 1, x + r + 1)] - raw[o + Math.max(0, x - r)]; } }
+  for (let x = 0; x < w; x++){ let s = 0; for (let y = -r; y <= r; y++) s += t[clamp(y, 0, h - 1)*w + x];
+    for (let y = 0; y < h; y++){ MK.buf[y*w + x] = (s/(2*r + 1))*255 + .5; s += t[Math.min(h - 1, y + r + 1)*w + x] - t[Math.max(0, y - r)*w + x]; } }
+  MK.cover = on/N; MK.w = w; MK.h = h; MK.has = true; MK.at = performance.now(); MK.dirty = true;
+  return true;
+}
+
+/* ---------------- motion and levels, from a small copy of the camera ---------------- */
+const MG = { c: document.createElement('canvas'), x: null, w: 0, h: 0, cur: null, prev: null, out: null, val: null, motion: 0, lv: [.08, .85], ok: false, dirty: false, hist: new Float32Array(64) };
+MG.x = MG.c.getContext('2d', { willReadFrequently: true });
+function stepMotion(segOK){
+  const vw = vid.videoWidth, vh = vid.videoHeight; if (!(vw > 0 && vh > 0)) return;
+  const w = 64, h = Math.max(8, Math.round(64*vh/vw));
+  if (w !== MG.w || h !== MG.h){ MG.w = w; MG.h = h; MG.c.width = w; MG.c.height = h; MG.cur = new Float32Array(w*h); MG.prev = new Float32Array(w*h); MG.out = new Uint8Array(w*h); MG.val = new Float32Array(w*h); MG.ok = false; }
+  let d; try { MG.x.drawImage(vid, 0, 0, w, h); d = MG.x.getImageData(0, 0, w, h).data; } catch (e) { return; }
+  const cur = MG.cur, prev = MG.prev, val = MG.val, hist = MG.hist; hist.fill(0);
+  const useM = MK.has && segOK;
+  let sum = 0, wsum = 0, hn = 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++){
+    const i = y*w + x, j = i*4;
+    const L = (.2126*d[j] + .7152*d[j + 1] + .0722*d[j + 2])/255;
+    cur[i] = L;
+    let m = 1;
+    if (useM){ const mx = Math.min(MK.w - 1, ((x + .5)/w*MK.w) | 0), my = Math.min(MK.h - 1, ((y + .5)/h*MK.h) | 0); m = MK.buf[my*MK.w + mx]/255; }
+    else if (MK.has) m = 0;
+    const diff = MG.ok ? Math.abs(L - prev[i]) : 0;
+    const v = clamp((diff - .025)*7, 0, 1)*m;
+    // a moving part keeps dragging for a moment after it stops
+    val[i] = Math.max(val[i]*.72, v);
+    MG.out[i] = val[i]*255;
+    sum += v; wsum += m;
+    if (m > .5){ hist[Math.min(63, (L*64) | 0)]++; hn++; }
+  }
+  const tmp = MG.prev; MG.prev = MG.cur; MG.cur = tmp;
+  MG.ok = true; MG.dirty = true;
+  const mo = wsum > 4 ? sum/wsum : 0;
+  MG.motion += (mo*6 - MG.motion)*.35;
+  // levels from the person (or the whole frame without a cut-out)
+  if (hn > 20){
+    let a = 0, lo = 0, hi = 1, c = 0;
+    for (let i = 0; i < 64; i++){ c += hist[i]; if (!a && c >= hn*.04){ lo = i/64; a = 1; } if (c >= hn*.97){ hi = (i + 1)/64; break; } }
+    lo = Math.min(lo, hi - .2);
+    MG.lv[0] += (lo - MG.lv[0])*.15; MG.lv[1] += (hi - MG.lv[1])*.15;
+  }
+}
+
+/* ---------------- the scan: q runs through the frames of the sheet; the lamp prints while it goes and rests while it returns ---------------- */
+const SC = { q: 0, qB: 0, phase: 'idle', t: 0, pass: 0, seedA: 1, seedB: 2, wantA: [0, 0], wantB: [0, 0] };
+const nT = () => nUp*nUp;
+const scanTime = () => (3.6 - P.speed*2.4)*(nUp === 1 ? 1 : nUp === 2 ? .55 : .4);
+const RET = () => nUp === 1 ? .32 : .2;
+function stepScan(dt){
+  const L = PALS[pal], Ts = scanTime(), lag = L.lag;
+  const q0 = SC.q, qb0 = SC.qB;
+  if (SC.phase === 'scan'){
+    const end = Math.floor(SC.q) + 1;
+    SC.q = Math.min(end, SC.q + dt/Ts);
+    if (SC.q >= end - 1e-6){ SC.q = end; SC.phase = 'ret'; SC.t = 0; clunk(); }
+  } else if (SC.phase === 'ret'){
+    SC.t += dt;
+    if (SC.t > RET()){ if (P.auto || SC.tap){ SC.tap = false; beginPass(); } else SC.phase = 'idle'; }
+  }
+  // the second drum follows the first, and finishes its frame while the first one returns
+  const tgt = SC.q - lag;
+  if (SC.phase === 'scan'){ if (SC.qB < tgt) SC.qB = tgt - SC.qB > .5 ? tgt : Math.min(tgt, SC.qB + 1.5*dt/Ts); }
+  else if (SC.qB < SC.q) SC.qB = Math.min(SC.q, SC.qB + dt/Ts);
+  SC.wantA = [q0, SC.q]; SC.wantB = [qb0, SC.qB];
+}
+function beginPass(){ SC.phase = 'scan'; SC.pass++; SC.seedA = (SC.pass*7.31) % 97; SC.seedB = (SC.pass*3.77 + 11) % 89; whir(); }
+function restartPass(){
+  // tap: the lamp goes back to the start of the frame it is on and prints it again
+  if (SC.phase === 'scan'){ SC.q = Math.floor(SC.q); SC.qB = Math.min(SC.qB, SC.q - PALS[pal].lag); beginPass(); }
+  else if (SC.phase === 'idle'){ beginPass(); }
+  else SC.tap = true;
+}
+function resetSheet(){ clearReq = true; const k = Math.ceil(SC.q - 1e-6); SC.q = k; SC.qB = k - PALS[pal].lag; beginPass(); }
+
+/* ---------------- sound: the motor, the carriage, the stop ---------------- */
+let AC = null, bus = null, recDest = null, sndOn = true, hum = null, car = null, noiseBuf = null;
+function initAudio(){
+  if (AC) return;
+  const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
+  AC = new C(); bus = AC.createGain(); bus.gain.value = .9;
+  const comp = AC.createDynamicsCompressor(); bus.connect(comp); comp.connect(AC.destination);
+  try { recDest = AC.createMediaStreamDestination(); comp.connect(recDest); } catch (e) { recDest = null; }
+  noiseBuf = AC.createBuffer(1, AC.sampleRate*2, AC.sampleRate); const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random()*2 - 1;
+  // the motor: a low mains hum with its overtone, filtered dark
+  const o1 = AC.createOscillator(), o2 = AC.createOscillator(); o1.type = 'sawtooth'; o2.type = 'triangle'; o1.frequency.value = 50; o2.frequency.value = 100.6;
+  const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 240; lp.Q.value = .7;
+  hum = AC.createGain(); hum.gain.value = 0; o1.connect(lp); o2.connect(lp); lp.connect(hum); hum.connect(bus); o1.start(); o2.start();
+  // the carriage: filtered noise whose pitch rises as the lamp travels
+  const n = AC.createBufferSource(); n.buffer = noiseBuf; n.loop = true;
+  const bp = AC.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 700; bp.Q.value = 3;
+  const g = AC.createGain(); g.gain.value = 0; n.connect(bp); bp.connect(g); g.connect(bus); n.start();
+  const o3 = AC.createOscillator(); o3.type = 'square'; o3.frequency.value = 180; const lp3 = AC.createBiquadFilter(); lp3.type = 'lowpass'; lp3.frequency.value = 500;
+  const g3 = AC.createGain(); g3.gain.value = 0; o3.connect(lp3); lp3.connect(g3); g3.connect(bus); o3.start();
+  car = { bp, g, o3, g3 };
+}
+function noiseHit(t, f, q, dur, a, type){
+  if (!AC) return; const n = AC.createBufferSource(); n.buffer = noiseBuf; const b = AC.createBiquadFilter(); b.type = type || 'bandpass'; b.frequency.value = f; b.Q.value = q;
+  const g = AC.createGain(); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(a, t + .004); g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+  n.connect(b); b.connect(g); g.connect(bus); n.start(t, Math.random()); n.stop(t + dur + .05);
+}
+function thump(t, f0, f1, a, dur){
+  const o = AC.createOscillator(); o.type = 'sine'; o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f1, t + dur*.6);
+  const g = AC.createGain(); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(a, t + .006); g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+  o.connect(g); g.connect(bus); o.start(t); o.stop(t + dur + .05);
+}
+function clunk(){ if (!AC || !sndOn || mode !== 'on') return; const t = AC.currentTime; thump(t, 110, 48, .16, .22); noiseHit(t, 2600, 2, .05, .07); noiseHit(t + .05, 900, 3, .12, .05); }
+function whir(){ if (!AC || !sndOn || mode !== 'on') return; const t = AC.currentTime; noiseHit(t, 4200, 4, .03, .04); }
+function lampClick(){ if (!AC || !sndOn) return; const t = AC.currentTime; noiseHit(t, 6000, 6, .02, .05); thump(t, 220, 160, .03, .08); }
+function lidSound(open){ if (!AC || !sndOn) return; const t = AC.currentTime; noiseHit(t, 500, 1, .35, .05, 'lowpass'); thump(t + (open ? 0 : .28), open ? 140 : 90, 50, .14, .3); }
+function stepSound(){
+  if (!AC || !car) return;
+  const t = AC.currentTime, on = sndOn && (mode === 'on' || mode === 'opening') ? 1 : 0;
+  hum.gain.setTargetAtTime(on*(mode === 'on' ? .035 : .02), t, .15);
+  const sc = on && mode === 'on' && SC.phase === 'scan', rt = on && mode === 'on' && SC.phase === 'ret';
+  const p = SC.q - Math.floor(SC.q);
+  // motion on the glass scrapes the carriage a little
+  const mv = clamp(MG.motion, 0, 1.5);
+  car.g.gain.setTargetAtTime(sc ? .05 + .03*mv : rt ? .07 : 0, t, .04);
+  car.bp.frequency.setTargetAtTime(sc ? 600 + p*500 + mv*300 : rt ? 1500 - SC.t*2000 : 700, t, .05);
+  car.g3.gain.setTargetAtTime(sc ? .012 : rt ? .018 : 0, t, .05);
+  car.o3.frequency.setTargetAtTime(sc ? 150 + p*40 : rt ? 320 : 150, t, .05);
+}
+
+/* ---------------- modes: plain camera <-> the copier ---------------- */
+// opening: the lid comes down over the room, the lamp blinks twice, the first copy starts printing
+// closing: the lamp sweeps once more and leaves the plain camera behind it
+let mode = 'plain', modeT = 0, uFx = 0, uLid = 0, uRev = 0, uFlash = 0, freezeT = -1, cued = 0, clearReq = true;
+function setMode(on){
+  const now = performance.now();
+  if (on && (mode === 'plain' || mode === 'closing')){ mode = 'opening'; modeT = now; cued = 0; }
+  else if (!on && (mode === 'on' || mode === 'opening')){ mode = 'closing'; modeT = now; cued = 0; }
+  $('mode').textContent = on ? '素のカメラ' : '複写機';
+}
+function stepMode(now){
+  const t = freezeT >= 0 ? freezeT : (now - modeT)/1000;
+  if (mode === 'opening'){
+    if (!(cued & 1)){ cued |= 1; lidSound(false); }
+    uLid = smooth(0, .55, t); uRev = 0;
+    uFlash = Math.exp(-Math.pow((t - .72)/.035, 2)) + .7*Math.exp(-Math.pow((t - .86)/.03, 2));
+    if (t > .7 && !(cued & 2)){ cued |= 2; lampClick(); }
+    if (t > .85 && !(cued & 4)){ cued |= 4; lampClick(); }
+    uFx = t > 1.05 ? 1 : 0;
+    if (uFx && !(cued & 8)){ cued |= 8; clearReq = true; SC.q = Math.ceil(SC.q); SC.qB = SC.q - PALS[pal].lag; SC.phase = 'idle'; }
+    if (t > 1.15 && freezeT < 0){ mode = 'on'; uFlash = 0; beginPass(); }
+  } else if (mode === 'on'){ uFx = 1; uLid = 1; uRev = 0; uFlash = 0; }
+  else if (mode === 'closing'){
+    if (!(cued & 1)){ cued |= 1; lidSound(true); }
+    uFx = 1; uLid = 0; uFlash = 0; uRev = smooth(0, 1.2, t);
+    if (t > 1.25 && freezeT < 0){ mode = 'plain'; uFx = 0; uRev = 0; }
+  } else { uFx = 0; uLid = 0; uRev = 0; uFlash = 0; }
+}
+
+/* ---------------- frame ---------------- */
+let timeK = 1, fillReq = false;
+let lastT = performance.now(), tStart = performance.now(), fpsv = 30, shotReq = false, lastVidT = -1, fno = 0;
+const BODY = { k: 0 };
+function frame(now){
+  requestAnimationFrame(frame);
+  let dt = (now - lastT)/1000; lastT = now; if (!(dt > 0)) dt = 1/60; const pdt = Math.min(dt, .25);
+  fpsv += (1/Math.max(dt, 1e-3) - fpsv)*.05;
+  if (!camOK || !PW) return;
+  detect(now); stepMode(now);
+  let newFrame = false;
+  if (vid.readyState >= 2){
+    const vt = vid.currentTime;
+    if (vt !== lastVidT){ lastVidT = vt; newFrame = true; gl.bindTexture(gl.TEXTURE_2D, texCam);
+      try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, vid); gl.generateMipmap(gl.TEXTURE_2D); } catch (e) {} }
+  }
+  // the cut-out: fresh, stale (tracking stalled: the glass empties), or never (no MediaPipe: the whole frame is copied)
+  const segOK = MK.has && now - MK.at < 1500;
+  BODY.k += ((segOK ? 1 : 0) - BODY.k)*(1 - Math.exp(-pdt*(segOK ? 6 : 2.5)));
+  if (newFrame) stepMotion(segOK);
+  if (!segOK && MK.has && MG.val){ MG.val.fill(0); MG.out.fill(0); MG.motion *= .8; MG.dirty = true; }
+  if (MK.dirty){ MK.dirty = false; gl.bindTexture(gl.TEXTURE_2D, texMask); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, MK.w, MK.h, 0, gl.RED, gl.UNSIGNED_BYTE, MK.buf); gl.generateMipmap(gl.TEXTURE_2D); }
+  if (MG.dirty && MG.w){ MG.dirty = false; gl.bindTexture(gl.TEXTURE_2D, texMot); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, MG.w, MG.h, 0, gl.RED, gl.UNSIGNED_BYTE, MG.out); }
+  const L = PALS[pal], axis = H > W ? 0 : 1, N = nUp;
+  if (mode === 'on' && freezeT < 0) stepScan(pdt*timeK); else { SC.wantA = [SC.q, SC.q]; SC.wantB = [SC.qB, SC.qB]; }
+  if (fillReq){ fillReq = false; SC.wantA = [SC.q - N*N, SC.q]; SC.wantB = [SC.q - N*N, SC.q]; }
+  stepSound();
+  const T = (now - tStart)/1000;
+  const cropFull = cropFor(W, H), cropC = cropFor(W/N, H/N);
+  const bind = (U, name, unit, t) => { if (U[name] == null) return; gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(U[name], unit); };
+  gl.bindVertexArray(vaoQ);
+  if (uFx > 0 || clearReq){
+    const src = fbi, dst = fbi ^ 1;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, FB[dst]); gl.viewport(0, 0, W, H);
+    gl.useProgram(PW.p); const U = PW.U;
+    bind(U, 'uSheet', 0, FT[src]); bind(U, 'uCam', 1, texCam); bind(U, 'uMask', 2, texMask); bind(U, 'uMot', 3, texMot);
+    gl.uniform2f(U.uRes, W, H); gl.uniform4f(U.uCropC, cropC[0], cropC[1], cropC[2], cropC[3]); gl.uniform1f(U.uMirror, mirrored() ? 1 : 0);
+    gl.uniform1f(U.uHasMask, MK.has ? 1 : 0); gl.uniform1f(U.uBody, MK.has ? BODY.k : 1);
+    gl.uniform1f(U.uN, N); gl.uniform1f(U.uNT, N*N); gl.uniform1f(U.uAxis, axis); gl.uniform1f(U.uKind, L.kind);
+    gl.uniform1f(U.uClear, clearReq ? 1 : 0); gl.uniform1f(U.uDpr, Math.max(1, dpr));
+    gl.uniform2f(U.uQA, SC.wantA[0], SC.wantA[1]); gl.uniform2f(U.uQB, SC.wantB[0], SC.wantB[1]); gl.uniform2f(U.uLv, MG.lv[0], MG.lv[1]);
+    gl.uniform1f(U.uDark, P.dark); gl.uniform1f(U.uGhost, P.ghost*.62); gl.uniform1f(U.uDrag, P.drag); gl.uniform1f(U.uGrain, P.grain);
+    gl.uniform1f(U.uSeedA, SC.seedA); gl.uniform1f(U.uSeedB, SC.seedB); gl.uniform1f(U.uMotG, MG.motion);
+    gl.uniform1f(U.uRows, Math.round((axis === 0 ? H : W)/N/Math.max(2.2, dpr*2.2)));
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    fbi = dst; clearReq = false;
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H);
+  gl.useProgram(PD.p); const C = PD.U;
+  bind(C, 'uSheet', 0, FT[fbi]); bind(C, 'uCam', 1, texCam); bind(C, 'uMask', 2, texMask);
+  gl.uniform2f(C.uRes, W, H); gl.uniform4f(C.uCrop, cropFull[0], cropFull[1], cropFull[2], cropFull[3]); gl.uniform1f(C.uMirror, mirrored() ? 1 : 0);
+  gl.uniform3fv(C.cPaper, L.paper); gl.uniform3fv(C.cInkA, L.inkA); gl.uniform3fv(C.cInkB, L.inkB); gl.uniform3fv(C.cLamp, L.lamp);
+  gl.uniform1f(C.uKind, L.kind); gl.uniform1f(C.uN, N); gl.uniform1f(C.uAxis, axis); gl.uniform1f(C.uDpr, Math.max(1, dpr)); gl.uniform1f(C.uT, T);
+  gl.uniform1f(C.uCamMix, mode === 'plain' || (mode === 'opening' && uFx < .5) ? 1 : 0);
+  gl.uniform1f(C.uLid, mode === 'opening' ? uLid : 0); gl.uniform1f(C.uRev, mode === 'closing' ? uRev : 0); gl.uniform1f(C.uFlash, uFlash); gl.uniform1f(C.uFx, uFx);
+  // the lamp: bright while printing, dim while it runs back
+  let barOn = 0, barCell = 0, barP = 0;
+  if (mode === 'on'){
+    const nt = N*N;
+    if (SC.phase === 'scan'){ barOn = 1; barCell = Math.floor(SC.q) % nt; barP = SC.q - Math.floor(SC.q); }
+    else if (SC.phase === 'ret'){ barOn = .22; barCell = ((Math.round(SC.q) - 1) % nt + nt) % nt; barP = 1 - smooth(0, RET(), SC.t); }
+  }
+  gl.uniform1f(C.uBarOn, barOn); gl.uniform1f(C.uBarCell, barCell); gl.uniform1f(C.uBarP, barP); gl.uniform1f(C.uLive, MK.has ? BODY.k : 1);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.bindVertexArray(null);
+  ctx.globalCompositeOperation = 'copy'; ctx.drawImage(gcv, 0, 0); ctx.globalCompositeOperation = 'source-over';
+  drawReadout(now);
+  fno++;
+  if (shotReq){ shotReq = false; saveShot(); }
+}
+
+/* ---------------- the machine's own lettering ---------------- */
+const pad = (n, k) => String(n).padStart(k, '0');
+const MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+function rgba(c, a){ return 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + a.toFixed(3) + ')'; }
+function drawReadout(now){
+  const a = mode === 'on' ? 1 : mode === 'opening' ? (uFx > .5 ? 1 : 0) : mode === 'closing' ? 1 - uRev : 0;
+  if (a <= .01) return;
+  const L = PALS[pal], sa = Math.min(innerWidth, innerHeight) < 520 ? 1.15 : 1, u = dpr*sa;
+  const x = 18*dpr, y = 30*dpr + 0;
+  ctx.save(); ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+  if (L.kind === 2){
+    // the fax header line, across the top of the page
+    const d = new Date(), ms = Math.round(10*u);
+    ctx.font = '400 ' + ms + 'px "Courier Prime", monospace';
+    ctx.fillStyle = rgba(L.ui, .88*a);
+    const hdr = MONTHS[d.getMonth()] + ' ' + pad(d.getDate(), 2) + ' ' + d.getFullYear() + ' ' + pad(d.getHours(), 2) + ':' + pad(d.getMinutes(), 2);
+    const right = 'P.' + pad(SC.pass, 3);
+    const yy = y + 34*u;
+    ctx.fillText(hdr + '   FROM  FUKUSHA', x, yy);
+    ctx.textAlign = 'right'; ctx.fillText(right, W - x, yy + ms*1.5); ctx.textAlign = 'left';
+    ctx.fillRect(x, yy + ms*.7, W - 2*x, Math.max(1, dpr*.8));
+  }
+  // the title and the copier's counter
+  const ts = Math.round(19*u);
+  ctx.font = '700 ' + ts + 'px "Archivo Narrow", sans-serif';
+  if ('letterSpacing' in ctx) ctx.letterSpacing = (ts*.14) + 'px';
+  ctx.fillStyle = L.kind === 2 ? rgba(L.ui, .95*a) : rgba(L.ui, .95*a);
+  // over the black lid the title reads in paper white; in RISO it is pink
+  ctx.fillText('FUKUSHA', x, y);
+  if ('letterSpacing' in ctx) ctx.letterSpacing = (dpr*1.2) + 'px';
+  const ms = Math.round(9.5*u);
+  ctx.font = '400 ' + ms + 'px "Courier Prime", monospace';
+  ctx.fillStyle = rgba(L.ui, .62*a);
+  const pct = nUp === 1 ? '100%' : nUp === 2 ? ' 50%' : ' 33%';
+  const dk = '▮▮▮▮▮'.slice(0, 1 + Math.round(P.dark*4)) + '▯▯▯▯▯'.slice(0, 4 - Math.round(P.dark*4));
+  if (L.kind !== 2) ctx.fillText((L.kind === 1 ? 'STENCIL 2-DRUM' : 'MODEL 914') + '   COPY ' + pad(SC.pass, 4), x, y + ms*2);
+  ctx.fillText(pct + '   ' + (nUp*nUp) + '-UP   ' + dk, x, y + ms*(L.kind === 2 ? 2 : 3.5));
+  ctx.restore();
+}
+
+/* ---------------- start screen: the lamp going over the black glass ---------------- */
+(function startArt(){
+  const c = $('sc'), x = c.getContext('2d'); let raf = 0; const t0 = performance.now();
+  function loop(t){
+    if ($('start').style.display === 'none'){ cancelAnimationFrame(raf); return; }
+    raf = requestAnimationFrame(loop);
+    const w = Math.round(innerWidth), h = Math.round(innerHeight);
+    if (c.width !== w || c.height !== h){ c.width = w; c.height = h; }
+    x.fillStyle = '#0b0b0a'; x.fillRect(0, 0, w, h);
+    const ph = ((t - t0)/1000) % 3.4, p = ph < 2.6 ? ph/2.6 : 1 - (ph - 2.6)/.8, on = ph < 2.6 ? 1 : .25;
+    const yy = p*h;
+    const g = x.createLinearGradient(0, yy - h*.08, 0, yy + h*.03);
+    g.addColorStop(0, 'rgba(185,255,210,0)'); g.addColorStop(.72, 'rgba(185,255,210,' + (.18*on).toFixed(3) + ')'); g.addColorStop(.73, 'rgba(235,255,242,' + (.9*on).toFixed(3) + ')');
+    g.addColorStop(.75, 'rgba(185,255,210,' + (.16*on).toFixed(3) + ')'); g.addColorStop(1, 'rgba(185,255,210,0)');
+    x.fillStyle = g; x.fillRect(0, yy - h*.08, w, h*.11);
+    // dust on the glass
+    x.fillStyle = 'rgba(236,235,228,.35)';
+    for (let i = 0; i < 60; i++){ const sx = (Math.sin(i*91.7)*.5 + .5)*w, sy = (Math.sin(i*37.1 + 2)*.5 + .5)*h; x.fillRect(sx, sy, 1, 1); }
+  }
+  raf = requestAnimationFrame(loop);
+})();
+
+/* ---------------- UI ---------------- */
+const rgb = c => 'rgb(' + c.map(v => Math.round(clamp(v, 0, 1)*255)).join(',') + ')';
+function setPal(i){
+  const prevLag = PALS[pal].lag;
+  pal = ((i | 0) % PALS.length + PALS.length) % PALS.length; const L = PALS[pal];
+  document.querySelectorAll('#pals .btn').forEach(b => b.classList.toggle('on', +b.dataset.i === pal));
+  document.documentElement.classList.toggle('light', L.light);
+  $('palB').textContent = L.id;
+  // a new machine gets a fresh sheet
+  if (PW && mode === 'on') resetSheet(); else { SC.qB = SC.q - L.lag; clearReq = true; }
+  return prevLag;
+}
+function setUp(n){
+  nUp = n === 2 || n === 3 ? n : 1;
+  document.querySelectorAll('#ups .btn').forEach(b => b.classList.toggle('on', +b.dataset.n === nUp));
+  $('upB').textContent = (nUp*nUp) + ' 面';
+  SC.q = 0; SC.qB = -PALS[pal].lag; clearReq = true;
+  if (mode === 'on'){ SC.phase = 'scan'; beginPass(); }
+}
+PALS.forEach((t, i) => {
+  const b = document.createElement('button'); b.className = 'btn'; b.dataset.i = i;
+  const sw = document.createElement('span'); sw.className = 'sw';
+  sw.style.background = t.kind === 1 ? 'linear-gradient(90deg,' + rgb(t.inkA) + ' 0 45%,' + rgb(t.inkB) + ' 55% 100%)'
+    : t.kind === 2 ? 'repeating-linear-gradient(0deg,' + rgb(t.inkA) + ' 0 1px,' + rgb(t.paper) + ' 1px 3px)'
+    : 'linear-gradient(90deg,#0b0b0a 0 50%,' + rgb(t.paper) + ' 50% 100%)';
+  const lb = document.createElement('span'); lb.className = 'lb'; lb.textContent = t.id;
+  b.appendChild(sw); b.appendChild(lb); b.onclick = () => setPal(i); $('pals').appendChild(b);
+});
+document.querySelectorAll('#ups .btn').forEach(b => { b.onclick = () => setUp(+b.dataset.n); });
+setPal(0); setUp(1);
+const RESCAP = (+new URLSearchParams(location.search).get('px') || 1.8)*1e6;
+function resize(){
+  dpr = Math.min(devicePixelRatio || 1, 2);
+  let w = innerWidth*dpr, h = innerHeight*dpr; const k = Math.min(1, Math.sqrt(RESCAP/(w*h))); w = Math.round(w*k); h = Math.round(h*k);
+  dpr *= k;
+  W = Math.max(2, w); H = Math.max(2, h); S = Math.min(W, H); cv.width = W; cv.height = H; gcv.width = W; gcv.height = H;
+  if (PW) sizeFB();
+}
+let hinted = false;
+$('go').onclick = async () => {
+  $('go').disabled = true; $('err').textContent = '';
+  try { initAudio(); if (AC && AC.state === 'suspended') AC.resume().catch(() => {}); } catch (e) { console.warn(e); }
+  try { if (!PW){ initGL(); resize(); } } catch (e) { $('err').textContent = 'この端末では描画できませんでした：' + (e && e.message || e); $('go').disabled = false; return; }
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  $('mode').textContent = '複写機';
+  setTimeout(() => { if (mode === 'plain') setMode(true); }, 1200);
+  setTimeout(() => { if (!hinted){ hinted = true; say('光の帯が通るあいだに、動いてみる。\nじっとしていれば、くっきり刷れる。', 5200); } }, 4200);
+  if (!segmenter && !visionFailed) initVision();
+};
+$('mode').onclick = () => setMode(!(mode === 'on' || mode === 'opening'));
+$('palB').onclick = () => setPal(pal + 1);
+$('upB').onclick = () => setUp(nUp % 3 + 1);
+cv.addEventListener('pointerdown', () => {
+  if (!$('panel').classList.contains('hide')){ $('panel').classList.add('hide'); return; }
+  if (mode === 'on') restartPass();
+});
+addEventListener('keydown', e => {
+  if (e.code === 'KeyL') setPal(pal + 1); if (e.code === 'KeyM') setMode(!(mode === 'on' || mode === 'opening'));
+  if (e.code === 'KeyN') setUp(nUp % 3 + 1); if (e.code === 'Space' && mode === 'on'){ e.preventDefault(); restartPass(); }
+});
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  lastVT = -1; MG.ok = false; MG.motion = 0; if (MG.val) MG.val.fill(0);
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+['speed', 'dark', 'ghost', 'drag', 'grain'].forEach(k => { $(k).oninput = e => { P[k] = +e.target.value; }; });
+$('auto').onclick = e => { P.auto = !P.auto; e.currentTarget.textContent = P.auto ? '連続' : '1 枚ずつ'; e.currentTarget.classList.toggle('on', P.auto); if (P.auto && SC.phase === 'idle' && mode === 'on') beginPass(); };
+$('snd').onclick = e => { sndOn = !sndOn; e.currentTarget.textContent = sndOn ? '音 あり' : '音 なし'; };
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'fukusha_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording'){ mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder){ say('このブラウザでは録画できません', 3000); return; }
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracks), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err){ say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext2 = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'fukusha_' + Date.now() + '.' + ext2;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+addEventListener('resize', () => resize());
+if (gl) gcv.addEventListener('webglcontextrestored', () => { PW = null; try { initGL(); resize(); } catch (e) {} });
+/* test hook: feed masks as MediaPipe would (video-normalised, not mirrored), drive the scan, read state, sample the screen */
+window.__fukusha = {
+  mask: (data, w, h) => { ext.seg = true; return ingestMask(data, w, h); },
+  state: () => ({ mode, pal: PALS[pal].id, nUp, fx: uFx, q: +SC.q.toFixed(3), qB: +SC.qB.toFixed(3), phase: SC.phase, pass: SC.pass,
+    motion: +MG.motion.toFixed(3), cover: +MK.cover.toFixed(3), body: +BODY.k.toFixed(3), levels: MG.lv.map(v => +v.toFixed(3)),
+    seg: !!segmenter, visionFailed, fps: +fpsv.toFixed(1), canvas: [W, H] }),
+  sample: (x, y) => { const d = ctx.getImageData(clamp(x*W | 0, 0, W - 1), clamp(y*H | 0, 0, H - 1), 1, 1).data; return [d[0], d[1], d[2]]; },
+  region: (x0, y0, x1, y1) => { const a = clamp(x0*W | 0, 0, W - 1), b = clamp(y0*H | 0, 0, H - 1), w = Math.max(1, (x1 - x0)*W | 0), h = Math.max(1, (y1 - y0)*H | 0);
+    const d = ctx.getImageData(a, b, Math.min(w, W - a), Math.min(h, H - b)).data; let s = 0; for (let i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2]; return s/(d.length/4)/765; },
+  setMode, setPal, setUp, set: (k, v) => { P[k] = v; }, freeze: t => { freezeT = fin(t) ? t : -1; }, tap: () => restartPass(),
+  // jump the lamp (for stills): q in frames, phase 'scan' keeps printing from there
+  scanTo: (q, ph) => { if (fin(q)){ SC.q = q; SC.qB = q - PALS[pal].lag; } if (ph) SC.phase = ph; },
+  fill: () => { fillReq = true; }, timeScale: k => { timeK = fin(k) && k > 0 ? k : 1; },
+};
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
