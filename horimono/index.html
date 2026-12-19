@@ -119,6 +119,9 @@ GC.getContext=function(type){
                顎の網を下へのばして首まで続け、首は肌の色のところだけ墨が乗る。
              4 彫りたて：墨は鼻から外へ広がって入り、入った直後のふちだけ赤く腫れる
   PLAY       顔を映す → 墨が入りはじめる／タップ → 図柄を彫り直す（新しい図柄が古い図柄を塗りかえて広がる）
+             「写真から」→ 刺青の入った顔の写真を選ぶと、その刺青をそのまま写す。写真の顔を同じ顔の地図に広げ、
+               まわりより暗い細い線だけを墨として拾う。顔が斜めの写真は、よく見える側を左右両方に写す（⚙ で切り替え）。
+               写真は端末の中だけで使う（ギャラリーには元の絵を入れていない）
   SOUND      墨が入っているあいだだけ、彫りの機械のうなり（⚙ で消せる）
   PALETTE    赤 #c41b1f ／ 墨 #121318 ／ 紙の白 #f2eee6
   TYPE       Anton（題字）と Noto Sans JP
@@ -150,13 +153,15 @@ GC.getContext=function(type){
   .live .tb{display:block}
   #gear{top:calc(env(safe-area-inset-top) + 10px);padding:0;font-size:16px}
   #flip{top:calc(env(safe-area-inset-top) + 58px)}
+  #photo{top:calc(env(safe-area-inset-top) + 106px)}
+  #photo.on{background:var(--paper);color:var(--ink)}
   #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:8px;align-items:center;z-index:3;
     padding:14px 12px calc(env(safe-area-inset-bottom) + 16px);pointer-events:none}
   .live #bar{display:flex}
   #bar .btn{pointer-events:auto}
   #shot{width:46px;height:46px;padding:0;position:relative}
   #shot::after{content:"";position:absolute;inset:9px;border-radius:50%;background:var(--paper)}
-  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 14px);top:calc(env(safe-area-inset-top) + 106px);z-index:3;width:min(280px,calc(100vw - 28px));
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 14px);top:calc(env(safe-area-inset-top) + 154px);z-index:3;width:min(280px,calc(100vw - 28px));
     padding:14px 16px;border:1px solid var(--line);border-radius:16px;background:rgba(18,19,24,.88);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
     display:flex;flex-direction:column;gap:10px;transition:opacity .25s}
   #panel.hide{opacity:0;pointer-events:none}
@@ -188,6 +193,8 @@ GC.getContext=function(type){
 
 <button class="btn tb" id="gear" aria-label="調整">⚙</button>
 <button class="btn tb" id="flip">⟲ カメラ</button>
+<button class="btn tb" id="photo">🖼 写真から</button>
+<input type="file" id="pick" accept="image/*" hidden>
 <div id="bar">
   <button class="btn" id="redo">✎ 彫り直す</button>
   <button class="btn" id="rec">● REC</button>
@@ -195,13 +202,15 @@ GC.getContext=function(type){
   <button class="btn" id="plain">素顔</button>
 </div>
 <div id="panel" class="hide">
+  <label class="sl">写す線の量<input id="thr" type="range" min="0.02" max="0.3" step="0.01" value="0.12" style="direction:rtl"></label>
   <label class="sl">線の細かさ<input id="dens" type="range" min="0.6" max="1.7" step="0.01" value="1"></label>
   <div class="row">
     <button class="btn" id="sym">左右：対称</button>
     <button class="btn" id="bgc">地：赤</button>
     <button class="btn" id="snd">機械の音：あり</button>
+    <button class="btn" id="pmir">写真の左右：自動</button>
   </div>
-  <div class="note">顔を映すと、鼻から外へ墨が入る。画面をタップすると図柄を彫り直す。<br>首は肌の色のところだけ墨が乗る。顔はなるべく明るいところで。</div>
+  <div class="note">顔を映すと、鼻から外へ墨が入る。画面をタップすると図柄を彫り直す。<br>「写真から」で、刺青の入った顔の写真を選ぶと、その刺青をそのまま写す（顔が斜めの写真は、よく見える側を左右両方に写す）。写真はこの端末の中だけで使い、どこにも送らない。<br>首は肌の色のところだけ墨が乗る。顔はなるべく明るいところで。</div>
 </div>
 
 <div id="start">
@@ -280,6 +289,7 @@ in vec2 vUV; in float vT; in float vE; out vec4 o;
 uniform sampler2D uCam, uSeg; uniform vec2 uRes, uCS; uniform float uMir, uHasSeg;
 uniform float uSeed, uFh, uOldSeed, uOldFh, uOldA, uDens, uSym, uReveal, uFade;
 uniform vec4 uCheek; uniform float uCheekLod; uniform vec3 uInk;
+uniform sampler2D uPhoto; uniform float uNewPh, uOldPh, uPMir;
 const float TAU = 6.2831853;
 const vec2 EYE = vec2(2.34, 3.46);
 const float MOY = -3.07;
@@ -323,6 +333,9 @@ float design(vec2 P, float seed, float fh){
   ink = max(ink, lineW(f, .035, aa));                                                       // and between the two, thin
   return ink;
 }
+// a tattoo copied from a photo: the photo's face unwrapped into the same face map; uPMir copies one side onto both
+float photoInk(vec2 uv){ float u = uPMir > .5 ? .5 + abs(uv.x - .5) : (uPMir < -.5 ? .5 - abs(uv.x - .5) : uv.x);
+  return texture(uPhoto, vec2(u, (uv.y + .6)/1.6)).r; }
 void main(){
   vec2 P = vec2((vUV.x - .5)/.0643, (vUV.y - .453)/.0479);
   // where the skin is bare: the lips and around the eyes
@@ -331,9 +344,12 @@ void main(){
   // the needle works outward from the tip of the nose
   float dn = length(P*vec2(1., .85)) + 2.2*(vn(P*.45 + uSeed) - .5);
   float inNew = 1. - smoothstep(uReveal - .5, uReveal, dn);
-  float ink = design(P, uSeed, uFh)*inNew;
-  if (uOldA > 0.) ink = max(ink, design(P, uOldSeed, uOldFh)*uOldA*(1. - inNew));
-  ink *= bare*(.84 + .16*vn(P*4.3 + 3.));
+  float nos = smoothstep(1., 1.15, length(vec2((abs(P.x) - .72)/.72, (P.y + .62)/.48)))     // a photo's nostrils and the shadow under the nose are not ink
+            * smoothstep(1., 1.15, length(vec2(P.x/.5, (P.y + 1.05)/.4)));
+  float nInk = 0.; if (uNewPh > .5) nInk = photoInk(vUV)*nos; else nInk = design(P, uSeed, uFh);
+  float ink = nInk*inNew;
+  if (uOldA > 0.) { float oInk = 0.; if (uOldPh > .5) oInk = photoInk(vUV)*nos; else oInk = design(P, uOldSeed, uOldFh); ink = max(ink, oInk*uOldA*(1. - inNew)); }
+  ink *= bare*mix(.84 + .16*vn(P*4.3 + 3.), 1., uNewPh);
   // only skin takes ink: always the face, and on the neck only what looks like the same skin
   vec2 s = gl_FragCoord.xy/uRes; s.y = 1. - s.y;
   vec2 c = (s - .5)*uCS + .5; if (uMir > .5) c.x = 1. - c.x;
@@ -350,12 +366,38 @@ void main(){
   vec3 M = mix(vec3(1.), uInk, a*.95)*mix(vec3(1.), vec3(1., .52, .48), irr*.45);
   o = vec4(M, 1.);
 }`;
+// 3: unwrap a photo's face into the face map (u, (v + .6)/1.6), the neck included
+const UWVS = `#version 300 es
+in vec2 aUV; in vec2 aSrc; out vec2 vSrc;
+void main(){ vSrc = aSrc; gl_Position = vec4(aUV.x*2. - 1., (aUV.y + .6)/1.6*2. - 1., 0., 1.); }`;
+const UWFS = `#version 300 es
+precision highp float; in vec2 vSrc; out vec4 o; uniform sampler2D uSrc;
+void main(){ float inb = step(0., vSrc.x)*step(vSrc.x, 1.)*step(0., vSrc.y)*step(vSrc.y, 1.);
+  o = vec4(texture(uSrc, clamp(vSrc, 0., 1.)).rgb*inb, inb); }`;
+// 4: lift the ink out of the unwrapped face: what is clearly darker than the skin around it
+const EXFS = `#version 300 es
+precision highp float; in vec2 vUv; out vec4 o; uniform sampler2D uA; uniform float uT, uSkin;
+float L(vec3 c){ return dot(c, vec3(.299, .587, .114)); }
+void main(){
+  vec4 c0 = textureLod(uA, vUv, 0.);
+  if (c0.a < .5) { o = vec4(0., 0., 0., 1.); return; }
+  float l = L(c0.rgb)/c0.a;
+  vec4 s1 = textureLod(uA, vUv, 4.), s2 = textureLod(uA, vUv, 6.);
+  float m1 = L(s1.rgb)/max(s1.a, .02), m2 = L(s2.rgb)/max(s2.a, .02);
+  float r1 = (m1 - l)/max(m1, .03);
+  float ink = smoothstep(uT, uT + .12, r1);                        // fine dark lines, not broad shading
+  float valid = smoothstep(.2, .42, m2/max(uSkin, .05));           // hair and deep shadow are not skin
+  o = vec4(ink*valid, 0., 0., 1.);
+}`;
+const BLFS = `#version 300 es
+precision highp float; in vec2 vUv; out vec4 o; uniform sampler2D uT; void main(){ o = vec4(texture(uT, vUv).rrr, 1.); }`;
 function sh(t, s){ const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x);
   if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) { const m = gl.getShaderInfoLog(x); $('err').textContent = 'shader: ' + m; throw new Error(m); } return x; }
 function prog(vs, fs, attrs){ const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
   attrs.forEach((a, i) => gl.bindAttribLocation(p, i, a)); gl.linkProgram(p);
   if (!gl.getProgramParameter(p, gl.LINK_STATUS)) { const m = gl.getProgramInfoLog(p); $('err').textContent = 'link: ' + m; throw new Error(m); }
   const c = {}; return { p, u: n => (n in c) ? c[n] : (c[n] = gl.getUniformLocation(p, n)) }; }
+const PUW = prog(UWVS, UWFS, ['aUV', 'aSrc']), PEX = prog(QVS, EXFS, ['p']), PBL = prog(QVS, BLFS, ['p']);
 const PBG = prog(QVS, BGFS, ['p']), PD = prog(MVS, DFS, ['aPos', 'aUV', 'aT', 'aE']), PINK = prog(MVS, INKFS, ['aPos', 'aUV', 'aT', 'aE']);
 // full-screen triangle
 const quadVAO = gl.createVertexArray(); gl.bindVertexArray(quadVAO); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
@@ -364,10 +406,17 @@ gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_
 const meshVAO = gl.createVertexArray(); gl.bindVertexArray(meshVAO);
 const posBuf = gl.createBuffer(), posData = new Float32Array(NV*3);
 gl.bindBuffer(gl.ARRAY_BUFFER, posBuf); gl.bufferData(gl.ARRAY_BUFFER, posData, gl.DYNAMIC_DRAW); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
-for (const [loc, data, n] of [[1, aUVd, 2], [2, aTd, 1], [3, aEd, 1]]) { gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+const uvBuf = gl.createBuffer(), idxBuf = gl.createBuffer();
+for (const [loc, data, n] of [[1, aUVd, 2], [2, aTd, 1], [3, aEd, 1]]) { gl.bindBuffer(gl.ARRAY_BUFFER, loc === 1 ? uvBuf : gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
   gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, n, gl.FLOAT, false, 0, 0); }
-gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
 gl.bindVertexArray(null);
+// the photo's mesh: the same face map, read from the photo
+const photoVAO = gl.createVertexArray(); gl.bindVertexArray(photoVAO);
+gl.bindBuffer(gl.ARRAY_BUFFER, uvBuf); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+const srcBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, srcBuf); gl.bufferData(gl.ARRAY_BUFFER, NV*2*4, gl.DYNAMIC_DRAW);
+gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 0, 0);
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf); gl.bindVertexArray(null);
 
 function tex(mip){ const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mip ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -375,6 +424,12 @@ function tex(mip){ const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t
 const camTex = tex(true); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([120, 110, 100, 255])); gl.generateMipmap(gl.TEXTURE_2D);
 const segTex = tex(false); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([255]));
 
+// the face map of a photo, in colour and as ink
+const ATW = 1024, ATH = 2048;
+function atlas(){ const t = tex(true); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, ATW, ATH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.bindTexture(gl.TEXTURE_2D, t); gl.generateMipmap(gl.TEXTURE_2D); return { t, f }; }
+const atCol = atlas(), atInk = atlas(), srcTex = tex(false);
 let W = 0, H = 0;
 function resize(){ const dpr = Math.min(devicePixelRatio || 1, 2); let w = innerWidth*dpr, h = innerHeight*dpr;
   const k = Math.min(1, Math.sqrt(1.6e6/(w*h))); w = Math.round(w*k); h = Math.round(h*k);
@@ -395,12 +450,12 @@ const mirrored = () => facing === 'user';
 function camScale(){ const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, sa = W/H, va = vw/vh; return sa < va ? [sa/va, 1] : [1, va/sa]; }
 
 /* ---------------- models: the face and the person ---------------- */
-let fl = null, seg = null, modelFailed = false, lastVT = -1, lastTs = 0, segTick = 0, hasSeg = false;
+let V = null, FSR = null, flImg = null, fl = null, seg = null, modelFailed = false, lastVT = -1, lastTs = 0, segTick = 0, hasSeg = false;
 const LM = new Float32Array(468*3); let lmOK = false, lmSeen = -1e9, lmInit = false;
 async function initModels(){
   try {
-    const V = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
-    const fs = await V.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    V = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+    const fs = FSR = await V.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
     const fo = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task', delegate: d },
       runningMode: 'VIDEO', numFaces: 1 });
     try { fl = await V.FaceLandmarker.createFromOptions(fs, fo('GPU')); } catch (e) { fl = await V.FaceLandmarker.createFromOptions(fs, fo('CPU')); }
@@ -465,7 +520,92 @@ const newSeed = () => 1 + Math.floor(Math.random()*997);
 const fhOf = s => ((s*7919) % 10) < 6 ? 1 : 0;          // some designs also circle the middle of the brow
 let seed = 41, oldSeed = 41, oldA = 0, reveal = 0, fade = 0, T = 0, frameN = 0, last = performance.now(), shotReq = false, forced = null;
 const R_END = 36, R_BUZZ = 25, SPEED = 5.2;
-function redo(){ if (reveal > 2) { oldSeed = seed; oldA = 1; } seed = newSeed(); reveal = 0; }
+let curPh = false, oldPh = false;
+function handOver(){ if (reveal > 2) { oldSeed = seed; oldPh = curPh; oldA = 1; } reveal = 0; }
+function redo(){ handOver(); seed = newSeed(); curPh = false; $('photo').classList.remove('on'); }
+
+/* ---------------- a tattoo copied from a photo ---------------- */
+let photoTs = 0, photoTry = -1, photoReady = false, photoSide = 1, photoTurned = false, pmir = 0, thr = .12, photoSkin = .6, dbgAtlas = 0;
+const PMIR = ['自動', 'そのまま', '両側を同じに'];
+const pmirNow = () => pmir === 1 ? 0 : (pmir === 2 || photoTurned) ? photoSide : 0;
+function extractInk(){
+  gl.bindFramebuffer(gl.FRAMEBUFFER, atInk.f); gl.viewport(0, 0, ATW, ATH); gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST);
+  gl.useProgram(PEX.p); gl.bindVertexArray(quadVAO); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, atCol.t); gl.uniform1i(PEX.u('uA'), 0);
+  gl.uniform1f(PEX.u('uT'), thr); gl.uniform1f(PEX.u('uSkin'), photoSkin); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.bindTexture(gl.TEXTURE_2D, atInk.t); gl.generateMipmap(gl.TEXTURE_2D); gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+async function loadPhoto(file){
+  if (!V || !FSR) { say(modelFailed ? '顔の検出が使えないので、写真から写せません。' : '顔のモデルを読み込み中です。少し待ってから選んでください。', 4000); return; }
+  say('写真の顔を読み込み中…');
+  let img;
+  try { const url = URL.createObjectURL(file); img = new Image(); img.src = url; await img.decode(); setTimeout(() => URL.revokeObjectURL(url), 2000); }
+  catch (e) { say('写真を開けませんでした。', 4000); return; }
+  const k = Math.min(1, 1600/Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+  const cw = Math.max(1, Math.round(img.naturalWidth*k)), ch = Math.max(1, Math.round(img.naturalHeight*k));
+  const c = document.createElement('canvas'); c.width = cw; c.height = ch; const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(img, 0, 0, cw, ch);
+  try {
+    if (!flImg) { const o = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task', delegate: d }, runningMode: 'VIDEO', numFaces: 1, minFaceDetectionConfidence: .2, minFacePresenceConfidence: .2, minTrackingConfidence: .2 });
+      try { flImg = await V.FaceLandmarker.createFromOptions(FSR, o('GPU')); } catch (e) { flImg = await V.FaceLandmarker.createFromOptions(FSR, o('CPU')); } }
+  } catch (e) { say('写真用の顔の検出を準備できませんでした。', 4000); return; }
+  // a face covered in pattern, or one that fills the frame, is hard to find. Find it on a margined, grey, softened copy,
+  // then keep tracking it while the copy sharpens back to the photo, so the points come from the sharp picture.
+  const okp = p => p && Number.isFinite(p.x) && Number.isFinite(p.y);
+  const prep = (pad, sc, soft, grey) => {
+    const fw = Math.max(1, Math.round(cw*sc)), fh = Math.max(1, Math.round(ch*sc)), ox = Math.round(fw*pad), oy = Math.round(fh*pad);
+    const v = document.createElement('canvas'); v.width = fw + 2*ox; v.height = fh + 2*oy;
+    const vg = v.getContext('2d', { willReadFrequently: true }); vg.fillStyle = '#777'; vg.fillRect(0, 0, v.width, v.height);
+    vg.imageSmoothingEnabled = true; vg.imageSmoothingQuality = 'high';
+    if (soft > 1) { const t = document.createElement('canvas'); t.width = Math.max(1, Math.round(fw/soft)); t.height = Math.max(1, Math.round(fh/soft));
+      const tg = t.getContext('2d'); tg.imageSmoothingQuality = 'high'; tg.drawImage(c, 0, 0, t.width, t.height); vg.drawImage(t, ox, oy, fw, fh); }
+    else vg.drawImage(c, ox, oy, fw, fh);
+    if (grey > 0) { const id = vg.getImageData(ox, oy, fw, fh), d = id.data;
+      for (let i = 0; i < d.length; i += 4) { const l = d[i]*.299 + d[i + 1]*.587 + d[i + 2]*.114, q = (l - 128)*.7 + 128;
+        d[i] = d[i] + (q - d[i])*grey; d[i + 1] = d[i + 1] + (q - d[i + 1])*grey; d[i + 2] = d[i + 2] + (q - d[i + 2])*grey; }
+      vg.putImageData(id, ox, oy); }
+    return { v, ox, oy, fw, fh };
+  };
+  const run = f => { let r = null; try { r = flImg.detectForVideo(f.v, photoTs += 1000); } catch (e) {}
+    const q = r && r.faceLandmarks && r.faceLandmarks[0];
+    return Array.isArray(q) && q.length >= 468 && q.slice(0, 468).every(okp) ? q.slice(0, 468).map(p => ({ x: (p.x*f.v.width - f.ox)/f.fw, y: (p.y*f.v.height - f.oy)/f.fh, z: p.z })) : null; };
+  let lm = null; photoTry = -1;
+  const tries = [[.3, 1, 1, 0], [.3, .6, 1, 1], [.25, .5, 3, 1], [.5, .3, 3, 1], [.25, .5, 5, 1], [0, .5, 4, 1], [.5, .5, 6, 1], [.25, 1, 6, 1]];
+  for (let ti = 0; ti < tries.length && !lm; ti++) {
+    const [pad, sc, soft, grey] = tries[ti];
+    for (let k = 0; k < 2 && !lm; k++) lm = run(prep(pad, sc, soft, grey));      // a fresh tracker sometimes needs a second look
+    if (!lm) continue;
+    photoTry = ti;
+    // sharpen step by step at the same framing, tracking all the way
+    for (const [sf, gr] of [[Math.max(1, soft*.6), grey*.6], [Math.max(1, soft*.35), grey*.3], [1, 0], [1, 0]]) { const q = run(prep(pad, sc, sf, gr)); if (q) lm = q; else break; }
+  }
+  if (!lm) { say('写真の中に顔が見つかりませんでした。\n顔がはっきり写った写真を選んでください。', 6000); return; }
+  // where each point of the face map sits in the photo (the neck hangs from the jaw, as on the live face)
+  const src = new Float32Array(NV*2);
+  for (let i = 0; i < 468; i++) { src[i*2] = lm[i].x; src[i*2 + 1] = lm[i].y; }
+  const tp = lm[10], cn = lm[152]; let dx = (cn.x - tp.x)*cw, dy = (cn.y - tp.y)*ch; const FH = Math.hypot(dx, dy) || 1; dx /= FH; dy /= FH;
+  const rx = dy, ry = -dx, len = FH*NECK_UV/.847;
+  for (let i = 0; i < NJ; i++) { const p = lm[JAW[i]], px = (p.x - cn.x)*cw, py = (p.y - cn.y)*ch, w = px*rx + py*ry, h = px*dx + py*dy;
+    for (let j = 1; j <= RINGS; j++) { const t = j/RINGS, lat = w*(1 - .3*t), hh = h + t*len, v = 468 + (j - 1)*NJ + i;
+      src[v*2] = cn.x + (rx*lat + dx*hh)/cw; src[v*2 + 1] = cn.y + (ry*lat + dy*hh)/ch; } }
+  // a turned face shows one side well: that side is copied to both
+  const sideW = i => Math.hypot((lm[i].x - lm[1].x)*cw, (lm[i].y - lm[1].y)*ch), wA = sideW(234), wB = sideW(454);
+  photoSide = wB >= wA ? 1 : -1; photoTurned = Math.min(wA, wB)/Math.max(wA, wB, 1) < .78;
+  // how bright the bare skin is: a high percentile over the face points
+  try { const d = g.getImageData(0, 0, cw, ch).data, ls = [];
+    for (let i = 0; i < 468; i++) { const x = Math.min(cw - 1, Math.max(0, Math.round(lm[i].x*cw))), y = Math.min(ch - 1, Math.max(0, Math.round(lm[i].y*ch))), o = (y*cw + x)*4;
+      ls.push((d[o]*.299 + d[o + 1]*.587 + d[o + 2]*.114)/255); }
+    ls.sort((a, b) => a - b); photoSkin = Math.max(.08, ls[Math.floor(ls.length*.8)]); } catch (e) { photoSkin = .6; }
+  // unwrap the photo into the face map, then lift the ink
+  gl.bindTexture(gl.TEXTURE_2D, srcTex); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
+  gl.bindBuffer(gl.ARRAY_BUFFER, srcBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, src);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, atCol.f); gl.viewport(0, 0, ATW, ATH); gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.useProgram(PUW.p); gl.bindVertexArray(photoVAO); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, srcTex); gl.uniform1i(PUW.u('uSrc'), 0);
+  gl.drawElements(gl.TRIANGLES, NIDX, gl.UNSIGNED_SHORT, 0); gl.bindVertexArray(null);
+  gl.bindTexture(gl.TEXTURE_2D, atCol.t); gl.generateMipmap(gl.TEXTURE_2D);
+  extractInk();
+  photoReady = true; handOver(); curPh = true; $('photo').classList.add('on');
+  say('写真の刺青を写します。' + (photoTurned ? '\n顔が斜めの写真なので、よく見える側を左右両方に写します（⚙ で変えられます）。' : ''), 7000);
+}
 
 /* ---------------- loop ---------------- */
 function frame(now){
@@ -521,12 +661,16 @@ function frame(now){
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, segTex); gl.uniform1i(u('uSeg'), 1);
     gl.uniform2f(u('uRes'), W, H); gl.uniform2f(u('uCS'), csx, csy); gl.uniform1f(u('uMir'), mir ? 1 : 0); gl.uniform1f(u('uHasSeg'), hasSeg ? 1 : 0);
     gl.uniform1f(u('uSeed'), seed); gl.uniform1f(u('uFh'), fhOf(seed)); gl.uniform1f(u('uOldSeed'), oldSeed); gl.uniform1f(u('uOldFh'), fhOf(oldSeed));
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, atInk.t); gl.uniform1i(u('uPhoto'), 2);
+    gl.uniform1f(u('uNewPh'), curPh ? 1 : 0); gl.uniform1f(u('uOldPh'), oldPh ? 1 : 0); gl.uniform1f(u('uPMir'), pmirNow());
     gl.uniform1f(u('uOldA'), oldA); gl.uniform1f(u('uDens'), dens); gl.uniform1f(u('uSym'), sym ? 1 : 0); gl.uniform1f(u('uReveal'), reveal); gl.uniform1f(u('uFade'), fade);
     gl.uniform4fv(u('uCheek'), cheek); gl.uniform1f(u('uCheekLod'), cheekLod);
     gl.uniform3fv(u('uInk'), bgI === 4 ? [.02, .02, .025] : [.07, .075, .095]);
     gl.drawElements(gl.TRIANGLES, NIDX, gl.UNSIGNED_SHORT, 0);
     gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST); gl.depthMask(true); gl.bindVertexArray(null);
   }
+  if (dbgAtlas) { gl.useProgram(PBL.p); gl.bindVertexArray(quadVAO); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, dbgAtlas === 2 ? atCol.t : atInk.t); gl.uniform1i(PBL.u('uT'), 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H); gl.drawArrays(gl.TRIANGLES, 0, 3); }
   if (shotReq) { shotReq = false; saveShot(); }
 }
 
@@ -546,6 +690,10 @@ $('flip').onclick = async () => {
 $('gear').onclick = () => $('panel').classList.toggle('hide');
 cv.addEventListener('pointerdown', () => { const p = $('panel'); if (!p.classList.contains('hide')) { p.classList.add('hide'); return; } redo(); });
 $('redo').onclick = () => redo();
+$('photo').onclick = () => { if (!V) { say(modelFailed ? '顔の検出が使えないので、写真から写せません。' : '顔のモデルを読み込み中です。少し待ってから選んでください。', 4000); return; } $('pick').click(); };
+$('pick').onchange = e => { const f = e.target.files && e.target.files[0]; e.target.value = ''; if (f) loadPhoto(f); };
+$('pmir').onclick = e => { pmir = (pmir + 1) % 3; e.currentTarget.textContent = '写真の左右：' + PMIR[pmir]; };
+$('thr').oninput = e => { thr = +e.target.value; if (photoReady) extractInk(); };
 $('plain').onclick = e => { plain = !plain; e.currentTarget.classList.toggle('on', plain); };
 $('dens').oninput = e => { dens = +e.target.value; };
 $('sym').onclick = e => { sym = !sym; e.currentTarget.textContent = sym ? '左右：対称' : '左右：ちがう'; };
@@ -574,9 +722,10 @@ $('rec').onclick = e => {
   r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
 };
 window.__horimono = {
-  state: () => ({ face: lmOK, fl: !!fl, seg: hasSeg, modelFailed, seed, reveal: +reveal.toFixed(1), fade: +fade.toFixed(2), facing, sym, bg: BGS[bgI][0], plain,
+  state: () => ({ face: lmOK, fl: !!fl, seg: hasSeg, modelFailed, seed, photo: photoReady, photoTry, curPh, photoSide, photoTurned, pmir: pmirNow(), photoSkin: +photoSkin.toFixed(2), reveal: +reveal.toFixed(1), fade: +fade.toFixed(2), facing, sym, bg: BGS[bgI][0], plain,
     buzz: buzzG ? +buzzG.gain.value.toFixed(3) : -1 }),
-  set: o => { if ('seed' in o) seed = o.seed; if ('reveal' in o) reveal = o.reveal; if ('oldA' in o) oldA = o.oldA; },
+  dbg: v => { dbgAtlas = v; },
+  set: o => { if ('seed' in o) { seed = o.seed; curPh = false; } if ('reveal' in o) reveal = o.reveal; if ('oldA' in o) oldA = o.oldA; },
 };
 requestAnimationFrame(frame);
 </script>
