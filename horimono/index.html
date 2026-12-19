@@ -1,0 +1,584 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#c41b1f">
+<title>HORIMONO ─ 顔をめぐる線の刺青</title>
+<meta name="description" content="赤い地の前で、あなたは白黒の肖像になり、鼻から外へ向かって線の刺青が彫られていく。線は目と口のまわりを巡り、額から首まで流れ、顔の立体に貼りついて動く。左右対称。タップで図柄を彫り直す。撮影と録画ができる。">
+<!--
+  HORIMONO 彫物 ─ 顔をめぐる線の刺青（エフェクト）
+
+  REFERENCE  1981 年のロックバンドのアルバム『Tattoo You』のジャケット ── 赤い地に白黒の顔、
+             その顔から首まで、細い線の紋様がびっしり彫られている。
+             ここでは、その紋様があなたの顔の立体に彫られる。
+  LAYERS     1 赤い地（人物マスクの外）。かすかな刷りムラ
+             2 白黒の肖像（顔の明るさに合わせて自動で露出をそろえ、硬めの調子に）
+             3 刺青。顔の網（四百六十八点）に、顔の地図（UV）で紋様を描く。だから鼻の横、頬のふくらみ、
+               顎の下まで紋様が曲がって貼りつき、首を振っても、口をあけても、皮膚と一緒に動く。
+               紋様は目・口・額の中心をめぐる流れの線（等高線）で帯に分かれ、帯ごとに
+               細い平行線／波／梯子／山形／塗りつぶし／点／鱗、ときどき素肌。帯の境は太い線。
+               左右対称（片側だけ変える設定もある）。目と唇は素肌のまま。
+               顎の網を下へのばして首まで続け、首は肌の色のところだけ墨が乗る。
+             4 彫りたて：墨は鼻から外へ広がって入り、入った直後のふちだけ赤く腫れる
+  PLAY       顔を映す → 墨が入りはじめる／タップ → 図柄を彫り直す（新しい図柄が古い図柄を塗りかえて広がる）
+  SOUND      墨が入っているあいだだけ、彫りの機械のうなり（⚙ で消せる）
+  PALETTE    赤 #c41b1f ／ 墨 #121318 ／ 紙の白 #f2eee6
+  TYPE       Anton（題字）と Noto Sans JP
+  TECH       WebGL2。MediaPipe FaceLandmarker の顔の網を、標準の顔モデルの UV で描き、紋様はシェーダで生成。
+             人物マスクは ImageSegmenter（selfie_segmenter）。網は深度で前後を決めてから、掛け算で墨を乗せる。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anton&family=Noto+Sans+JP:wght@400;700&display=swap">
+<style>
+  :root{--red:#c41b1f;--paper:#f2eee6;--ink:#121318;--dim:rgba(242,238,230,.7);--line:rgba(242,238,230,.28);--glass:rgba(18,19,24,.55)}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--red);color:var(--paper);overflow:hidden;font-family:"Noto Sans JP","Hiragino Sans",sans-serif;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #gl{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  #brand{position:fixed;left:calc(env(safe-area-inset-left) + 16px);top:calc(env(safe-area-inset-top) + 10px);pointer-events:none;
+    font-family:Anton,Impact,sans-serif;font-size:24px;letter-spacing:.06em;line-height:1.1;text-shadow:0 1px 8px rgba(0,0,0,.35)}
+  #brand small{display:block;font-family:"Noto Sans JP",sans-serif;font-size:10px;letter-spacing:.3em;color:var(--dim)}
+  #status{position:fixed;left:calc(env(safe-area-inset-left) + 16px);top:calc(env(safe-area-inset-top) + 58px);font-size:11px;color:var(--paper);
+    pointer-events:none;white-space:pre-line;line-height:1.8;max-width:calc(100vw - 120px);text-shadow:0 1px 6px rgba(0,0,0,.6)}
+  #status:not(:empty){background:rgba(18,19,24,.6);padding:4px 10px;border-radius:10px}
+  .btn{appearance:none;font:inherit;font-size:12px;letter-spacing:.08em;color:var(--paper);background:var(--glass);border:1px solid var(--line);
+    border-radius:999px;height:40px;min-width:40px;padding:0 14px;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);white-space:nowrap}
+  .btn:active{background:rgba(242,238,230,.25)}
+  #rec.on{background:#111;border-color:#fff;color:#fff}
+  #plain.on{background:var(--paper);color:var(--ink)}
+  .tb{position:fixed;right:calc(env(safe-area-inset-right) + 14px);z-index:3;display:none}
+  .live .tb{display:block}
+  #gear{top:calc(env(safe-area-inset-top) + 10px);padding:0;font-size:16px}
+  #flip{top:calc(env(safe-area-inset-top) + 58px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:8px;align-items:center;z-index:3;
+    padding:14px 12px calc(env(safe-area-inset-bottom) + 16px);pointer-events:none}
+  .live #bar{display:flex}
+  #bar .btn{pointer-events:auto}
+  #shot{width:46px;height:46px;padding:0;position:relative}
+  #shot::after{content:"";position:absolute;inset:9px;border-radius:50%;background:var(--paper)}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 14px);top:calc(env(safe-area-inset-top) + 106px);z-index:3;width:min(280px,calc(100vw - 28px));
+    padding:14px 16px;border:1px solid var(--line);border-radius:16px;background:rgba(18,19,24,.88);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+    display:flex;flex-direction:column;gap:10px;transition:opacity .25s}
+  #panel.hide{opacity:0;pointer-events:none}
+  .sl{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px;color:var(--dim)}
+  .sl input{width:150px;accent-color:var(--red)}
+  .row{display:flex;flex-wrap:wrap;gap:8px}
+  .row .btn{height:34px;font-size:11px;padding:0 12px}
+  #panel .note{font-size:10px;line-height:1.9;color:var(--dim)}
+  #start{position:fixed;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px;text-align:center;background:var(--red)}
+  #mark{width:132px;height:132px;border-radius:50%;background:
+    radial-gradient(circle at 34% 42%,var(--paper) 0 9px,transparent 10px),radial-gradient(circle at 66% 42%,var(--paper) 0 9px,transparent 10px),
+    repeating-radial-gradient(circle at 34% 42%,transparent 0 12px,var(--ink) 12px 14px,transparent 14px 19px),
+    repeating-radial-gradient(circle at 66% 42%,transparent 0 12px,var(--ink) 12px 14px,transparent 14px 19px),var(--paper);
+    box-shadow:0 0 0 6px var(--ink)}
+  #start h1{margin:4px 0 0;font-family:Anton,Impact,sans-serif;font-weight:400;font-size:clamp(52px,16vw,96px);letter-spacing:.04em;line-height:1;color:var(--paper)}
+  #start .jp{font-size:13px;letter-spacing:.6em;padding-left:.6em;color:var(--ink);font-weight:700;margin-top:-2px}
+  #start p{margin:0;max-width:330px;font-size:13px;line-height:2.05;color:var(--paper)}
+  #go{appearance:none;font:inherit;font-size:13px;letter-spacing:.5em;padding:14px 40px 14px 46px;border-radius:999px;border:2px solid var(--paper);background:transparent;color:var(--paper);font-weight:700}
+  #go:active{background:var(--paper);color:var(--red)}
+  #err{color:#fff;background:rgba(0,0,0,.35);border-radius:10px;font-size:12px;line-height:1.8;max-width:340px;white-space:pre-line;min-height:1em;padding:0 8px}
+  #err:empty{background:none}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<div id="brand">HORIMONO<small>彫 物 ／ APARTMENT</small></div>
+<div id="status"></div>
+
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<div id="bar">
+  <button class="btn" id="redo">✎ 彫り直す</button>
+  <button class="btn" id="rec">● REC</button>
+  <button class="btn" id="shot" aria-label="いまの画面を保存"></button>
+  <button class="btn" id="plain">素顔</button>
+</div>
+<div id="panel" class="hide">
+  <label class="sl">線の細かさ<input id="dens" type="range" min="0.6" max="1.7" step="0.01" value="1"></label>
+  <div class="row">
+    <button class="btn" id="sym">左右：対称</button>
+    <button class="btn" id="bgc">地：赤</button>
+    <button class="btn" id="snd">機械の音：あり</button>
+  </div>
+  <div class="note">顔を映すと、鼻から外へ墨が入る。画面をタップすると図柄を彫り直す。<br>首は肌の色のところだけ墨が乗る。顔はなるべく明るいところで。</div>
+</div>
+
+<div id="start">
+  <div id="mark"></div>
+  <h1>HORIMONO</h1>
+  <div class="jp">顔をめぐる線の刺青</div>
+  <p>赤い地の前で、あなたは白黒の肖像になる。<br>鼻から外へ、線の刺青が彫られていく。<br>線は目と口をめぐって首まで流れ、<br>顔の立体に貼りついて一緒に動く。</p>
+  <button id="go">START</button>
+  <div id="err"></div>
+</div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const cv = $('gl'), vid = $('vid'), statusEl = $('status');
+const say = (t, ms) => { statusEl.textContent = t; clearTimeout(say.t); if (ms) say.t = setTimeout(() => { if (statusEl.textContent === t) statusEl.textContent = ''; }, ms); };
+
+const gl = cv.getContext('webgl2', { antialias: false, alpha: false, depth: true, preserveDrawingBuffer: false });
+if (!gl) { $('err').textContent = 'この端末では WebGL2 が使えません。新しい Safari か Chrome で開いてください。'; $('go').disabled = true; throw new Error('no webgl2'); }
+
+/* ---------------- the face mesh: 468 points, the canonical face map (UV) and its 898 triangles ---------------- */
+const FUV=[0.5,0.3475,0.5,0.4525,0.5,0.3976,0.4821,0.528,0.5002,0.4728,0.4999,0.5017,0.4995,0.5989,0.2897,0.6192,0.5,0.6876,0.5,0.7301,0.5,0.893,0.5,0.3338,0.5,0.3208,0.5,0.3077,0.5,0.3047,0.5,0.2941,0.5,0.2806,0.5,0.263,0.5,0.2186,0.4998,0.437,0.4738,0.4261,0.1049,0.7459,0.3659,0.5904,0.3388,0.587,0.3111,0.5905,0.2747,0.6109,0.3934,0.5963,0.3452,0.656,0.3701,0.6539,0.3193,0.6527,0.2979,0.6464,0.2478,0.5892,0.3969,0.1572,0.2801,0.6244,0.1063,0.6,0.2099,0.6086,0.3558,0.4656,0.4718,0.3496,0.4742,0.3198,0.4398,0.3428,0.4146,0.3335,0.4504,0.3191,0.4288,0.3173,0.375,0.2722,0.4867,0.4524,0.4853,0.4726,0.2578,0.6855,0.4012,0.5448,0.4298,0.4514,0.4214,0.4663,0.2769,0.4679,0.4834,0.5004,0.3372,0.7171,0.2964,0.7068,0.1693,0.8062,0.4476,0.6974,0.3924,0.6461,0.3545,0.3032,0.0673,0.2699,0.4427,0.4272,0.4571,0.4152,0.382,0.3053,0.3924,0.3058,0.2771,0.7281,0.4226,0.4368,0.3859,0.7186,0.3831,0.7442,0.3314,0.8803,0.2299,0.768,0.3645,0.8109,0.2296,0.7005,0.1733,0.7213,0.4729,0.3338,0.4468,0.3315,0.4228,0.3261,0.4453,0.4199,0.3881,0.306,0.403,0.2935,0.4036,0.306,0.46,0.4429,0.4312,0.3076,0.4522,0.3076,0.4754,0.3076,0.4658,0.2208,0.4723,0.2638,0.4731,0.2821,0.4731,0.2954,0.473,0.3047,0.4279,0.3047,0.4265,0.2965,0.4232,0.2882,0.4183,0.2799,0.3901,0.3604,0.014,0.44,0.4999,0.4199,0.4132,0.3046,0.4096,0.2982,0.4681,0.3985,0.4227,0.414,0.4631,0.4062,0.3721,0.5266,0.3346,0.5039,0.4117,0.453,0.2422,0.8523,0.2908,0.7986,0.3273,0.7435,0.3995,0.2511,0.4417,0.7383,0.4298,0.8122,0.4122,0.8911,0.289,0.601,0.2189,0.5646,0.4128,0.601,0.2571,0.6446,0.4277,0.562,0.4483,0.4631,0.1786,0.5424,0.2473,0.5428,0.2863,0.5323,0.3328,0.5393,0.3688,0.5528,0.399,0.5673,0.4764,0.5942,0.1892,0.4761,0.229,0.651,0.4907,0.4376,0.4047,0.5149,0.0195,0.5984,0.4262,0.5796,0.397,0.4512,0.2665,0.623,0.4391,0.481,0.0323,0.3556,0.4191,0.6128,0.4628,0.4943,0.239,0.2203,0.1982,0.1681,0.1076,0.4592,0.1836,0.2597,0.1344,0.6663,0.3858,0.1168,0.491,0.4206,0.3824,0.4914,0.1744,0.6023,0.3188,0.6038,0.3434,0.5994,0.3961,0.2898,0.1879,0.4115,0.431,0.0559,0.319,0.1017,0.2662,0.1303,0.5,0.8094,0.5,0.0455,0.3662,0.6012,0.3932,0.6045,0.4104,0.6089,0.195,0.6579,0.3887,0.6377,0.366,0.644,0.3434,0.6446,0.3188,0.6417,0.3014,0.6368,0.0581,0.6809,0.3014,0.6126,0.5,0.3816,0.4158,0.3758,0.4457,0.4339,0.4658,0.3794,0.4999,0.6485,0.2887,0.1801,0.3353,0.1472,0.4405,0.0976,0.1283,0.2081,0.4088,0.6261,0.4556,0.5482,0.4999,0.091,0.3754,0.0758,0.1142,0.385,0.4487,0.3047,0.448,0.2954,0.4471,0.2842,0.4448,0.2692,0.43,0.2332,0.4068,0.3143,0.4007,0.3189,0.3924,0.3223,0.3679,0.3361,0.2479,0.3987,0.4528,0.5792,0.4364,0.6401,0.4162,0.6313,0.4134,0.3076,0.228,0.3164,0.4683,0.6473,0.4114,0.1957,0.5,0.5302,0.4792,0.5573,0.5,0.5604,0.4321,0.5064,0.4999,0.1331,0.4999,0.1783,0.4565,0.1808,0.3445,0.2546,0.3789,0.426,0.3743,0.2198,0.3197,0.4293,0.3572,0.3957,0.2953,0.3784,0.4477,0.1375,0.411,0.4913,0.314,0.2247,0.3541,0.1874,0.3245,0.296,0.1891,0.3537,0.2798,0.2853,0.1338,0.3173,0.3368,0.3553,0.4299,0.5335,0.4555,0.4514,0.4371,0.4411,0.4673,0.4701,0.4147,0.6648,0.377,0.6772,0.3441,0.6798,0.3129,0.6777,0.2835,0.6668,0.2412,0.6172,0.103,0.5312,0.2676,0.5754,0.2979,0.5668,0.3334,0.5661,0.3664,0.5739,0.396,0.5833,0.4201,0.5898,0.0076,0.5192,0.4329,0.4305,0.4586,0.5209,0.4735,0.4543,0.4761,0.4362,0.4685,0.4449,0.434,0.4176,0.4835,0.437,0.4825,0.4222,0.4264,0.6102,0.439,0.6035,0.4501,0.5996,0.2897,0.6317,0.2767,0.6366,0.5179,0.5281,0.7103,0.6192,0.5262,0.4261,0.8951,0.7459,0.6341,0.5904,0.6612,0.587,0.6889,0.5905,0.7253,0.6109,0.6066,0.5963,0.6548,0.656,0.6299,0.6539,0.6807,0.6527,0.7021,0.6464,0.7522,0.5892,0.6029,0.1571,0.7199,0.6244,0.8937,0.6,0.7901,0.6086,0.644,0.4655,0.5282,0.3496,0.5259,0.3198,0.5602,0.3428,0.5854,0.3335,0.5496,0.3191,0.5712,0.3173,0.6249,0.2719,0.5131,0.4527,0.5151,0.4727,0.7422,0.6855,0.5986,0.545,0.5703,0.4514,0.5786,0.4664,0.7231,0.4679,0.5164,0.5004,0.6628,0.7171,0.7036,0.7067,0.8307,0.8062,0.5524,0.6974,0.6076,0.6461,0.6454,0.3033,0.9327,0.2699,0.5573,0.4272,0.5429,0.4152,0.618,0.3053,0.6076,0.3058,0.7229,0.728,0.5774,0.4368,0.6141,0.7186,0.6169,0.7441,0.6685,0.8801,0.7701,0.768,0.6355,0.8108,0.7704,0.7004,0.8267,0.7212,0.5271,0.3338,0.5532,0.3315,0.5772,0.3261,0.5547,0.4199,0.6119,0.306,0.597,0.2935,0.5964,0.306,0.54,0.4429,0.5688,0.3076,0.5478,0.3076,0.5246,0.3076,0.5341,0.2209,0.5277,0.2638,0.5269,0.2821,0.5269,0.2954,0.527,0.3047,0.5721,0.3047,0.5735,0.2965,0.5768,0.2882,0.5817,0.2799,0.6099,0.3601,0.986,0.44,0.5868,0.3046,0.5904,0.2982,0.5319,0.3985,0.5773,0.4141,0.5369,0.4062,0.6275,0.5266,0.6656,0.504,0.5884,0.4531,0.7578,0.8523,0.7093,0.7985,0.6727,0.7434,0.6004,0.251,0.5583,0.7383,0.5703,0.8121,0.5882,0.891,0.711,0.601,0.7811,0.5646,0.5872,0.6011,0.7429,0.6446,0.5722,0.5623,0.5519,0.4634,0.8214,0.5424,0.7527,0.5428,0.7138,0.5324,0.6671,0.5393,0.6311,0.5528,0.6009,0.5675,0.5235,0.5944,0.8107,0.4761,0.771,0.651,0.5091,0.4373,0.5953,0.515,0.9805,0.5984,0.5735,0.58,0.603,0.4513,0.7335,0.623,0.5606,0.481,0.9677,0.3556,0.581,0.6128,0.5377,0.4946,0.761,0.2202,0.8018,0.1681,0.8924,0.4592,0.8164,0.2597,0.8656,0.6663,0.6141,0.1168,0.509,0.4206,0.6179,0.4917,0.8256,0.6023,0.6812,0.6038,0.6566,0.5994,0.6039,0.2898,0.8121,0.4115,0.568,0.0554,0.681,0.1017,0.7338,0.1303,0.6338,0.6012,0.6068,0.6045,0.5897,0.6089,0.805,0.6579,0.6113,0.6377,0.634,0.644,0.6566,0.6446,0.6812,0.6417,0.6986,0.6368,0.9419,0.6809,0.6986,0.6126,0.5842,0.3759,0.5543,0.4339,0.5342,0.3794,0.7112,0.18,0.6646,0.1471,0.5591,0.0974,0.8717,0.2081,0.5912,0.6261,0.5443,0.5484,0.6246,0.0758,0.8858,0.385,0.5513,0.3047,0.552,0.2954,0.5529,0.2842,0.5552,0.2692,0.5699,0.233,0.5932,0.3143,0.5993,0.3189,0.6076,0.3223,0.6319,0.3365,0.752,0.3987,0.5472,0.5796,0.5635,0.6402,0.5838,0.6313,0.5866,0.3076,0.7719,0.3164,0.5316,0.6475,0.5884,0.1956,0.5208,0.5574,0.568,0.5065,0.5433,0.1807,0.6553,0.2545,0.621,0.426,0.6256,0.2197,0.6802,0.4293,0.6428,0.3957,0.7047,0.3785,0.552,0.1374,0.5891,0.4914,0.6859,0.2246,0.6457,0.1874,0.6753,0.296,0.8109,0.3537,0.7201,0.2853,0.8662,0.3173,0.6632,0.3554,0.5701,0.5337,0.5446,0.4516,0.5628,0.4412,0.532,0.4699,0.5853,0.6648,0.623,0.6772,0.6559,0.6798,0.6871,0.6777,0.7165,0.6668,0.7588,0.6172,0.897,0.5312,0.7324,0.5755,0.7021,0.5668,0.6665,0.5661,0.6335,0.5739,0.6039,0.5834,0.5797,0.5901,0.9924,0.5192,0.5672,0.4306,0.5414,0.5211,0.5266,0.4539,0.5239,0.4362,0.5315,0.4449,0.566,0.4177,0.5163,0.4369,0.5175,0.4221,0.5736,0.6102,0.5607,0.6047,0.5498,0.6002,0.7103,0.6317,0.7233,0.6366];
+const FIDX=[173,155,133,246,33,7,382,398,362,263,466,249,308,415,324,78,95,191,356,389,264,127,34,162,368,264,389,139,162,34,267,0,302,37,72,0,11,302,0,11,0,72,349,451,350,120,121,231,452,350,451,232,231,121,267,302,269,37,39,72,303,269,302,73,72,39,357,343,350,128,121,114,277,350,343,47,114,121,350,452,357,121,128,232,453,357,452,233,232,128,299,333,297,69,67,104,332,297,333,103,104,67,175,152,396,175,171,152,377,396,152,148,152,171,381,384,382,154,155,157,398,382,384,173,157,155,280,347,330,50,101,118,348,330,347,119,118,101,269,303,270,39,40,73,304,270,303,74,73,40,9,336,151,9,151,107,337,151,336,108,107,151,344,278,360,115,131,48,279,360,278,49,48,131,262,431,418,32,194,211,424,418,431,204,211,194,304,408,270,74,40,184,409,270,408,185,184,40,272,310,407,42,183,80,415,407,310,191,80,183,322,270,410,92,186,40,409,410,270,185,40,186,347,449,348,118,119,229,450,348,449,230,229,119,434,432,430,214,210,212,422,430,432,202,212,210,313,314,18,83,18,84,17,18,314,17,84,18,307,375,306,77,76,146,291,306,375,61,146,76,259,387,260,29,30,160,388,260,387,161,160,30,286,414,384,56,157,190,398,384,414,173,190,157,418,424,406,194,182,204,335,406,424,106,204,182,367,416,364,138,135,192,434,364,416,214,192,135,391,423,327,165,98,203,358,327,423,129,203,98,298,301,284,68,54,71,251,284,301,21,71,54,4,275,5,4,5,45,281,5,275,51,45,5,254,373,253,24,23,144,374,253,373,145,144,23,320,321,307,90,77,91,375,307,321,146,91,77,280,425,411,50,187,205,427,411,425,207,205,187,421,313,200,201,200,83,18,200,313,18,83,200,335,321,406,106,182,91,405,406,321,181,91,182,405,321,404,181,180,91,320,404,321,90,91,180,17,314,16,17,16,84,315,16,314,85,84,16,425,266,426,205,206,36,423,426,266,203,36,206,369,396,400,140,176,171,377,400,396,148,171,176,391,269,322,165,92,39,270,322,269,40,39,92,417,465,413,193,189,245,464,413,465,244,245,189,257,258,386,27,159,28,385,386,258,158,28,159,260,388,467,30,247,161,466,467,388,246,161,247,248,456,419,3,196,236,399,419,456,174,236,196,333,298,332,104,103,68,284,332,298,54,68,103,285,8,417,55,193,8,168,417,8,168,8,193,340,261,346,111,117,31,448,346,261,228,31,117,285,417,441,55,221,193,413,441,417,189,193,221,327,460,326,98,97,240,328,326,460,99,240,97,277,355,329,47,100,126,371,329,355,142,126,100,309,392,438,79,218,166,439,438,392,219,166,218,381,382,256,154,26,155,341,256,382,112,155,26,360,279,420,131,198,49,429,420,279,209,49,198,365,364,379,136,150,135,394,379,364,169,135,150,355,277,437,126,217,47,343,437,277,114,47,217,443,444,282,223,52,224,283,282,444,53,224,52,281,275,363,51,134,45,440,363,275,220,45,134,431,262,395,211,170,32,369,395,262,140,32,170,337,299,338,108,109,69,297,338,299,67,69,109,335,273,321,106,91,43,375,321,273,146,43,91,348,450,349,119,120,230,451,349,450,231,230,120,467,359,342,247,113,130,446,342,359,226,130,113,282,283,334,52,105,53,293,334,283,63,53,105,250,458,462,20,242,238,461,462,458,241,238,242,276,353,300,46,70,124,383,300,353,156,124,70,325,292,324,96,95,62,308,324,292,78,62,95,283,276,293,53,63,46,300,293,276,70,46,63,447,264,345,227,116,34,372,345,264,143,34,116,352,345,346,123,117,116,340,346,345,111,116,117,1,19,274,1,44,19,354,274,19,125,19,44,248,281,456,3,236,51,363,456,281,134,51,236,425,426,427,205,207,206,436,427,426,216,206,207,380,381,252,153,22,154,256,252,381,26,154,22,391,393,269,165,39,167,267,269,393,37,167,39,199,428,200,199,200,208,421,200,428,201,208,200,330,329,266,101,36,100,371,266,329,142,100,36,422,432,273,202,43,212,287,273,432,57,212,43,290,250,328,60,99,20,462,328,250,242,20,99,258,286,385,28,158,56,384,385,286,157,56,158,342,446,353,113,124,226,265,353,446,35,226,124,257,386,259,27,29,159,387,259,386,160,159,29,430,422,431,210,211,202,424,431,422,204,202,211,445,342,276,225,46,113,353,276,342,124,113,46,424,422,335,204,106,202,273,335,422,43,202,106,306,292,307,76,77,62,325,307,292,96,62,77,366,447,352,137,123,227,345,352,447,116,227,123,302,268,303,72,73,38,271,303,268,41,38,73,371,358,266,142,36,129,423,266,358,203,129,36,327,294,460,98,240,64,455,460,294,235,64,240,294,331,278,64,48,102,279,278,331,49,102,48,303,271,304,73,74,41,272,304,271,42,41,74,427,436,434,207,214,216,432,434,436,212,216,214,304,272,408,74,184,42,407,408,272,183,42,184,394,430,395,169,170,210,431,395,430,211,210,170,395,369,378,170,149,140,400,378,369,176,140,149,296,334,299,66,69,105,333,299,334,104,105,69,417,168,351,193,122,168,6,351,168,6,168,122,280,411,352,50,123,187,376,352,411,147,187,123,319,320,325,89,96,90,307,325,320,77,90,96,285,295,336,55,107,65,296,336,295,66,65,107,404,320,403,180,179,90,319,403,320,89,90,179,330,348,329,101,100,119,349,329,348,120,119,100,334,293,333,105,104,63,298,333,293,68,63,104,323,454,366,93,137,234,447,366,454,227,234,137,16,315,15,16,15,85,316,15,315,86,85,15,429,279,358,209,129,49,331,358,279,102,49,129,15,316,14,15,14,86,317,14,316,87,86,14,8,285,9,8,9,55,336,9,285,107,55,9,329,349,277,100,47,120,350,277,349,121,120,47,252,253,380,22,153,23,374,380,253,145,23,153,402,403,318,178,88,179,319,318,403,89,179,88,351,6,419,122,196,6,197,419,6,197,6,196,324,318,325,95,96,88,319,325,318,89,88,96,397,367,365,172,136,138,364,365,367,135,138,136,288,435,397,58,172,215,367,397,435,138,215,172,438,439,344,218,115,219,278,344,439,48,219,115,271,311,272,41,42,81,310,272,311,80,81,42,5,281,195,5,195,51,248,195,281,3,51,195,273,287,375,43,146,57,291,375,287,61,57,146,396,428,175,171,175,208,199,175,428,199,208,175,268,312,271,38,41,82,311,271,312,81,82,41,444,445,283,224,53,225,276,283,445,46,225,53,254,339,373,24,144,110,390,373,339,163,110,144,295,282,296,65,66,52,334,296,282,105,52,66,346,448,347,117,118,228,449,347,448,229,228,118,454,356,447,234,227,127,264,447,356,34,127,227,336,296,337,107,108,66,299,337,296,69,66,108,151,337,10,151,10,108,338,10,337,109,108,10,278,439,294,48,64,219,455,294,439,235,219,64,407,415,292,183,62,191,308,292,415,78,191,62,358,371,429,129,209,142,355,429,371,126,142,209,345,372,340,116,111,143,265,340,372,35,143,111,388,390,466,161,246,163,249,466,390,7,163,246,352,346,280,123,50,117,347,280,346,118,117,50,295,442,282,65,52,222,443,282,442,223,222,52,19,94,354,19,125,94,370,354,94,141,94,125,295,285,442,65,222,55,441,442,285,221,55,222,419,197,248,196,3,197,195,248,197,195,197,3,359,263,255,130,25,33,249,255,263,7,33,25,275,274,440,45,220,44,457,440,274,237,44,220,300,383,301,70,71,156,368,301,383,139,156,71,417,351,465,193,245,122,412,465,351,188,122,245,466,263,467,246,247,33,359,467,263,130,33,247,389,251,368,162,139,21,301,368,251,71,21,139,374,386,380,145,153,159,385,380,386,158,159,153,379,394,378,150,149,169,395,378,394,170,169,149,351,419,412,122,188,196,399,412,419,174,196,188,426,322,436,206,216,92,410,436,322,186,92,216,387,373,388,160,161,144,390,388,373,163,144,161,393,326,164,167,164,97,2,164,326,2,97,164,354,370,461,125,241,141,462,461,370,242,141,241,0,267,164,0,164,37,393,164,267,167,37,164,11,12,302,11,72,12,268,302,12,38,12,72,386,374,387,159,160,145,373,387,374,144,145,160,12,13,268,12,38,13,312,268,13,82,13,38,293,300,298,63,68,70,301,298,300,71,70,68,340,265,261,111,31,35,446,261,265,226,35,31,380,385,381,153,154,158,384,381,385,157,158,154,280,330,425,50,205,101,266,425,330,36,101,205,423,391,426,203,206,165,322,426,391,92,165,206,429,355,420,209,198,126,437,420,355,217,126,198,391,327,393,165,167,98,326,393,327,97,98,167,457,438,440,237,220,218,344,440,438,115,218,220,382,362,341,155,112,133,463,341,362,243,133,112,457,461,459,237,239,241,458,459,461,238,241,239,434,430,364,214,135,210,394,364,430,169,210,135,414,463,398,190,173,243,362,398,463,133,243,173,262,428,369,32,140,208,396,369,428,171,208,140,457,274,461,237,241,44,354,461,274,125,44,241,316,403,317,86,87,179,402,317,403,178,179,87,315,404,316,85,86,180,403,316,404,179,180,86,314,405,315,84,85,181,404,315,405,180,181,85,313,406,314,83,84,182,405,314,406,181,182,84,418,406,421,194,201,182,313,421,406,83,182,201,366,401,323,137,93,177,361,323,401,132,177,93,408,407,306,184,76,183,292,306,407,62,183,76,408,306,409,184,185,76,291,409,306,61,76,185,410,409,287,186,57,185,291,287,409,61,185,57,436,410,432,216,212,186,287,432,410,57,186,212,434,416,427,214,207,192,411,427,416,187,192,207,264,368,372,34,143,139,383,372,368,156,139,143,457,459,438,237,218,239,309,438,459,79,239,218,352,376,366,123,137,147,401,366,376,177,147,137,4,1,275,4,45,1,274,275,1,44,1,45,428,262,421,208,201,32,418,421,262,194,32,201,327,358,294,98,64,129,331,294,358,102,129,64,367,435,416,138,192,215,433,416,435,213,215,192,455,439,289,235,59,219,392,289,439,166,219,59,328,462,326,99,97,242,370,326,462,141,242,97,326,370,2,97,2,141,94,2,370,94,141,2,460,455,305,240,75,235,289,305,455,59,235,75,448,339,449,228,229,110,254,449,339,24,110,229,261,446,255,31,25,226,359,255,446,130,226,25,449,254,450,229,230,24,253,450,254,23,24,230,450,253,451,230,231,23,252,451,253,22,23,231,451,252,452,231,232,22,256,452,252,26,22,232,256,341,452,26,232,112,453,452,341,233,112,232,413,464,414,189,190,244,463,414,464,243,244,190,441,413,286,221,56,189,414,286,413,190,189,56,441,286,442,221,222,56,258,442,286,28,56,222,442,258,443,222,223,28,257,443,258,27,28,223,444,443,259,224,29,223,257,259,443,27,223,29,259,260,444,29,224,30,445,444,260,225,30,224,260,467,445,30,225,247,342,445,467,113,247,225,250,309,458,20,238,79,459,458,309,239,79,238,290,305,392,60,166,75,289,392,305,59,75,166,460,305,328,240,99,75,290,328,305,60,75,99,376,433,401,147,177,213,435,401,433,215,213,177,250,290,309,20,79,60,392,309,290,166,60,79,411,416,376,187,147,192,433,376,416,213,192,147,341,463,453,112,233,243,464,453,463,244,243,233,453,464,357,233,128,244,465,357,464,245,244,128,412,343,465,188,245,114,357,465,343,128,114,245,437,343,399,217,174,114,412,399,343,188,114,174,363,440,360,134,131,220,344,360,440,115,220,131,456,420,399,236,174,198,437,399,420,217,198,174,456,363,420,236,198,134,360,420,363,131,134,198,361,401,288,132,58,177,435,288,401,215,177,58,353,265,383,124,156,35,372,383,265,143,35,156,255,249,339,25,110,7,390,339,249,163,7,110,261,255,448,31,228,25,339,448,255,110,25,228,14,317,13,14,13,87,312,13,317,82,87,13,317,402,312,87,82,178,311,312,402,81,178,82,402,318,311,178,81,88,310,311,318,80,88,81,318,324,310,88,80,95,415,310,324,191,95,80];
+// the jaw, ear to ear: the neck hangs from these
+const JAW = [454,323,361,288,397,365,379,378,400,377,152,148,176,149,150,136,172,58,132,93,234];
+const OVAL = [10,338,297,332,284,251,389,356,454,323,361,288,397,365,379,378,400,377,152,148,176,149,150,136,172,58,132,93,234,127,162,21,54,103,67,109];
+const RINGS = 4, NJ = JAW.length, NV = 468 + RINGS*NJ, NECK_UV = .62;
+const aUVd = new Float32Array(NV*2), aTd = new Float32Array(NV), aEd = new Float32Array(NV);
+for (let i = 0; i < 468; i++) { aUVd[i*2] = FUV[i*2]; aUVd[i*2 + 1] = FUV[i*2 + 1]; }
+for (const i of OVAL) if (!JAW.includes(i) || i === 454 || i === 234) aEd[i] = 1;     // the rim of the face fades out
+for (let j = 1; j <= RINGS; j++) for (let i = 0; i < NJ; i++) {
+  const v = 468 + (j - 1)*NJ + i, src = JAW[i], t = j/RINGS;
+  aUVd[v*2] = FUV[src*2]; aUVd[v*2 + 1] = FUV[src*2 + 1] - t*NECK_UV; aTd[v] = t; aEd[v] = (i === 0 || i === NJ - 1) ? 1 : 0;
+}
+const idx = [...FIDX];
+for (let j = 1; j <= RINGS; j++) for (let i = 0; i < NJ - 1; i++) {
+  const a = j === 1 ? JAW[i] : 468 + (j - 2)*NJ + i, b = j === 1 ? JAW[i + 1] : 468 + (j - 2)*NJ + i + 1;
+  const c = 468 + (j - 1)*NJ + i, d = c + 1; idx.push(a, b, c, b, d, c);
+}
+const NIDX = idx.length;
+
+/* ---------------- shaders ---------------- */
+const QVS = `#version 300 es
+in vec2 p; out vec2 vUv; void main(){ vUv = p*.5+.5; gl_Position = vec4(p,0.,1.); }`;
+// 1: red ground, black-and-white portrait
+const BGFS = `#version 300 es
+precision highp float; in vec2 vUv; out vec4 o;
+uniform sampler2D uCam, uSeg; uniform vec2 uCS, uRes; uniform float uMir, uHasSeg, uPlain, uFrame; uniform vec3 uBg, uAvg;
+float hh(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233)))*43758.5453); }
+void main(){
+  vec2 s = vec2(vUv.x, 1. - vUv.y);
+  vec2 c = (s - .5)*uCS + .5; if (uMir > .5) c.x = 1. - c.x;
+  vec3 col = texture(uCam, c).rgb;
+  if (uPlain > .5) { o = vec4(col, 1.); return; }
+  float avg = dot(textureLod(uCam, uAvg.xy, uAvg.z).rgb, vec3(.299, .587, .114));
+  float gain = clamp(.52/max(avg, .04), .9, 2.6);                 // the face sets the exposure
+  float l = clamp(dot(col, vec3(.299, .587, .114))*gain, 0., 1.2);
+  l = smoothstep(.04, 1.0, l); l = mix(l, l*l*(3. - 2.*l), .55);    // a hard print
+  vec3 bw = mix(vec3(.06, .058, .062), vec3(.955, .935, .9), l);
+  float m = uHasSeg > .5 ? smoothstep(.38, .66, texture(uSeg, c).r) : 1.;
+  float mott = hh(floor(s*uRes/3.)) - .5;
+  vec3 bg = uBg*(1.05 - .45*dot(s - .5, s - .5)) * (1. + .035*mott);
+  vec3 outc = mix(bg, bw, m) + (hh(s*uRes + uFrame) - .5)*.03;
+  o = vec4(outc, 1.);
+}`;
+// 2: the mesh. invariant so the depth pre-pass and the ink pass land on exactly the same pixels
+const MVS = `#version 300 es
+invariant gl_Position;
+in vec3 aPos; in vec2 aUV; in float aT; in float aE;
+out vec2 vUV; out float vT; out float vE;
+void main(){ vUV = aUV; vT = aT; vE = aE; gl_Position = vec4(aPos.x*2. - 1., 1. - aPos.y*2., clamp(aPos.z, -.98, .98), 1.); }`;
+const DFS = `#version 300 es
+precision mediump float; out vec4 o; void main(){ o = vec4(1.); }`;
+const INKFS = `#version 300 es
+precision highp float;
+in vec2 vUV; in float vT; in float vE; out vec4 o;
+uniform sampler2D uCam, uSeg; uniform vec2 uRes, uCS; uniform float uMir, uHasSeg;
+uniform float uSeed, uFh, uOldSeed, uOldFh, uOldA, uDens, uSym, uReveal, uFade;
+uniform vec4 uCheek; uniform float uCheekLod; uniform vec3 uInk;
+const float TAU = 6.2831853;
+const vec2 EYE = vec2(2.34, 3.46);
+const float MOY = -3.07;
+float h11(float n){ return fract(sin(n*91.3458)*47453.5453); }
+float vn(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3. - 2.*f);
+  float a = h11(dot(i, vec2(1., 57.))), b = h11(dot(i + vec2(1., 0.), vec2(1., 57.))),
+        c = h11(dot(i + vec2(0., 1.), vec2(1., 57.))), d = h11(dot(i + vec2(1., 1.), vec2(1., 57.)));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y); }
+// a line every unit of x, half-width w; when the lines get finer than the pixels they turn into an even grey
+float lineW(float x, float w, float aa){ float d = abs(fract(x + .5) - .5); return mix(1. - smoothstep(w - aa, w + aa, d), 2.*w, smoothstep(.22, .48, aa)); }
+
+// the design, in face centimetres (P), for one seed. F flows around the eyes, the mouth and the brow;
+// G runs across it. Each band between two F lines gets its own fill.
+float design(vec2 P, float seed, float fh){
+  vec2 Q = vec2(uSym > .5 ? abs(P.x) : P.x, P.y);
+  vec2 W = Q + 1.25*vec2(vn(Q*.26 + seed*1.31) - .5, vn(Q*.26 + seed*2.07 + 17.3) - .5);
+  vec2 dR = W - EYE, dL = W - vec2(-EYE.x, EYE.y), dM = W - vec2(0., MOY), dF = W - vec2(0., 6.6);
+  float cc = .32 + .16*h11(seed*3.17);
+  float F = log(length(dR)) + log(length(dL)) + log(length(dM)) + fh*log(length(dF)) + cc*W.y;
+  float G = atan(dR.y, dR.x) + atan(dL.y, dL.x) + atan(dM.y, dM.x) + fh*atan(dF.y, dF.x) - cc*W.x;
+  float N = 1.5*uDens;
+  float f = F*N + fract(seed*.618)*3.;
+  float aa = max(fwidth(f), 1e-4);
+  float k = floor(f), fb = fract(f), kk = floor(k*.5);          // bands come in pairs that share a fill
+  float sideK = uSym > .5 ? 0. : step(P.x, 0.)*7.77;
+  float hk = h11(kk*7.13 + seed*1.37 + sideK), he = h11(kk*2.71 + seed*.91 + sideK + 5.);
+  float Kn = 10. + 4.*floor(h11(kk*3.3 + seed*.7 + sideK)*4.);   // 10, 14, 18 or 22 a full turn: whole numbers, so G has no seam
+  float K = Kn/TAU, g = G*K, aaG = aa/N*K;
+  float ty = floor(hk*10.), ink = 0.;
+  if (he < .2) ink = 0.;                                                                   // bare skin
+  else if (ty < 2.) ink = lineW(fb*3., .12, aa*3.);                                         // fine parallel lines
+  else if (ty < 3.) ink = lineW(fb*2. + .22*sin(g*TAU), .13, 2.*aa + 1.4*aaG);             // waves
+  else if (ty < 5.) ink = lineW(g, .1, aaG)*smoothstep(.08, .12, fb)*smoothstep(.92, .88, fb);   // ladder
+  else if (ty < 7.) ink = lineW(fb*2. + abs(fract(g) - .5)*1.6, .14, 2.*aa + 1.6*aaG);     // chevrons
+  else if (ty < 8.) ink = smoothstep(.16 - aa, .16 + aa, fb)*smoothstep(.84 + aa, .84 - aa, fb);   // solid
+  else if (ty < 9.) { vec2 cl = vec2((fract(g) - .5)/K, (fb - .5)/N); float rr = .22*min(1./K, 1./N);
+    ink = 1. - smoothstep(rr - aa/N, rr + aa/N, length(cl)); }                             // dots
+  else { vec2 cl = vec2((fract(g) - .5)/K, fb/N); float d = length(cl), w = .055/N;         // scales
+    ink = max(1. - smoothstep(w - aa/N, w + aa/N, abs(d - .5/K)), 1. - smoothstep(w - aa/N, w + aa/N, abs(d - .27/K))); }
+  ink = max(ink, lineW(f*.5, .045, aa*.5));                                                 // the borders of each pair, bold
+  ink = max(ink, lineW(f, .035, aa));                                                       // and between the two, thin
+  return ink;
+}
+void main(){
+  vec2 P = vec2((vUV.x - .5)/.0643, (vUV.y - .453)/.0479);
+  // where the skin is bare: the lips and around the eyes
+  float lip = length(vec2(P.x/2.25, (P.y - MOY)/1.05)), eye = length(vec2((abs(P.x) - EYE.x)/1.62, (P.y - EYE.y)/1.02));
+  float bare = smoothstep(1., 1.06, lip)*smoothstep(1., 1.06, eye);
+  // the needle works outward from the tip of the nose
+  float dn = length(P*vec2(1., .85)) + 2.2*(vn(P*.45 + uSeed) - .5);
+  float inNew = 1. - smoothstep(uReveal - .5, uReveal, dn);
+  float ink = design(P, uSeed, uFh)*inNew;
+  if (uOldA > 0.) ink = max(ink, design(P, uOldSeed, uOldFh)*uOldA*(1. - inNew));
+  ink *= bare*(.84 + .16*vn(P*4.3 + 3.));
+  // only skin takes ink: always the face, and on the neck only what looks like the same skin
+  vec2 s = gl_FragCoord.xy/uRes; s.y = 1. - s.y;
+  vec2 c = (s - .5)*uCS + .5; if (uMir > .5) c.x = 1. - c.x;
+  vec3 px = texture(uCam, c).rgb, sk = (textureLod(uCam, uCheek.xy, uCheekLod).rgb + textureLod(uCam, uCheek.zw, uCheekLod).rgb)*.5;
+  float lp = dot(px, vec3(.299, .587, .114)), ls = max(dot(sk, vec3(.299, .587, .114)), .03);
+  float chroma = length((px.rb - px.gg)/max(lp, .03) - (sk.rb - sk.gg)/ls);
+  float skin = (1. - smoothstep(.14, .32, chroma))*smoothstep(.22, .45, lp/ls);
+  float seg = uHasSeg > .5 ? smoothstep(.3, .6, texture(uSeg, c).r) : 1.;
+  float keep = mix(1., skin, smoothstep(0., .12, vT)) * mix(1., skin, smoothstep(5.8, 8.6, P.y)*.85) * mix(1., seg, .9);
+  float rim = 1. - smoothstep(.3, 1., vE), tail = 1. - smoothstep(.55, 1., vT);
+  float a = clamp(ink, 0., 1.)*keep*rim*tail*uFade;
+  // fresh ink: the skin just behind the needle is red and swollen
+  float irr = inNew*(1. - smoothstep(0., 2.2, uReveal - dn))*bare*keep*rim*tail*uFade;
+  vec3 M = mix(vec3(1.), uInk, a*.95)*mix(vec3(1.), vec3(1., .52, .48), irr*.45);
+  o = vec4(M, 1.);
+}`;
+function sh(t, s){ const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x);
+  if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) { const m = gl.getShaderInfoLog(x); $('err').textContent = 'shader: ' + m; throw new Error(m); } return x; }
+function prog(vs, fs, attrs){ const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  attrs.forEach((a, i) => gl.bindAttribLocation(p, i, a)); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) { const m = gl.getProgramInfoLog(p); $('err').textContent = 'link: ' + m; throw new Error(m); }
+  const c = {}; return { p, u: n => (n in c) ? c[n] : (c[n] = gl.getUniformLocation(p, n)) }; }
+const PBG = prog(QVS, BGFS, ['p']), PD = prog(MVS, DFS, ['aPos', 'aUV', 'aT', 'aE']), PINK = prog(MVS, INKFS, ['aPos', 'aUV', 'aT', 'aE']);
+// full-screen triangle
+const quadVAO = gl.createVertexArray(); gl.bindVertexArray(quadVAO); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+// mesh
+const meshVAO = gl.createVertexArray(); gl.bindVertexArray(meshVAO);
+const posBuf = gl.createBuffer(), posData = new Float32Array(NV*3);
+gl.bindBuffer(gl.ARRAY_BUFFER, posBuf); gl.bufferData(gl.ARRAY_BUFFER, posData, gl.DYNAMIC_DRAW); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+for (const [loc, data, n] of [[1, aUVd, 2], [2, aTd, 1], [3, aEd, 1]]) { gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, n, gl.FLOAT, false, 0, 0); }
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
+gl.bindVertexArray(null);
+
+function tex(mip){ const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mip ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); return t; }
+const camTex = tex(true); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([120, 110, 100, 255])); gl.generateMipmap(gl.TEXTURE_2D);
+const segTex = tex(false); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([255]));
+
+let W = 0, H = 0;
+function resize(){ const dpr = Math.min(devicePixelRatio || 1, 2); let w = innerWidth*dpr, h = innerHeight*dpr;
+  const k = Math.min(1, Math.sqrt(1.6e6/(w*h))); w = Math.round(w*k); h = Math.round(h*k);
+  if (w === W && h === H) return; W = cv.width = w; H = cv.height = h; }
+addEventListener('resize', resize); resize();
+
+/* ---------------- camera ---------------- */
+let facing = 'user', stream = null, camOK = false, lastCamT = -1;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+const mirrored = () => facing === 'user';
+// how much of the video the screen shows (cover), as a scale on video coordinates
+function camScale(){ const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, sa = W/H, va = vw/vh; return sa < va ? [sa/va, 1] : [1, va/sa]; }
+
+/* ---------------- models: the face and the person ---------------- */
+let fl = null, seg = null, modelFailed = false, lastVT = -1, lastTs = 0, segTick = 0, hasSeg = false;
+const LM = new Float32Array(468*3); let lmOK = false, lmSeen = -1e9, lmInit = false;
+async function initModels(){
+  try {
+    const V = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+    const fs = await V.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    const fo = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task', delegate: d },
+      runningMode: 'VIDEO', numFaces: 1 });
+    try { fl = await V.FaceLandmarker.createFromOptions(fs, fo('GPU')); } catch (e) { fl = await V.FaceLandmarker.createFromOptions(fs, fo('CPU')); }
+    const so = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite', delegate: d },
+      runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false });
+    try { seg = await V.ImageSegmenter.createFromOptions(fs, so('GPU')); } catch (e) { try { seg = await V.ImageSegmenter.createFromOptions(fs, so('CPU')); } catch (e2) { seg = null; } }
+    say('顔を映すと、鼻から外へ墨が入りはじめます。\n画面をタップすると、図柄を彫り直します。', 8000);
+  } catch (e) { console.warn(e); modelFailed = true; say('顔の検出を読み込めませんでした（ネット接続を確認）。\n白黒の肖像だけを映します。', 10000); }
+}
+let segU8 = null;
+function ingestMask(data, w, h){
+  if (!data || !(w > 0) || !(h > 0) || w*h > 4e6 || data.length < w*h) return;
+  if (!segU8 || segU8.length !== w*h) segU8 = new Uint8Array(w*h);
+  for (let i = 0, n = w*h; i < n; i++) { const m = data[i]; segU8[i] = m >= 0 ? (m > 1 ? 255 : m*255) : 0; }
+  gl.bindTexture(gl.TEXTURE_2D, segTex); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, segU8); hasSeg = true;
+}
+function detect(now){
+  if (!camOK || vid.readyState < 2 || vid.currentTime === lastVT) return;
+  lastVT = vid.currentTime; const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts;
+  if (seg && (segTick++ % 3 === 0)) {
+    try { seg.segmentForVideo(vid, ts, r => { const ms = r && r.confidenceMasks; if (!ms || !ms.length) return; const mk = ms[ms.length - 1];
+      try { ingestMask(mk.getAsFloat32Array(), mk.width, mk.height); } catch (e) {} }); } catch (e) {}
+  }
+  if (!fl) return;
+  let r = null; try { r = fl.detectForVideo(vid, ts); } catch (e) { return; }
+  const lm = r && r.faceLandmarks && r.faceLandmarks[0];
+  if (!Array.isArray(lm) || lm.length < 468) { lmOK = false; return; }
+  for (let i = 0; i < 468; i++) { const p = lm[i]; if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) { lmOK = false; return; } }
+  // ease a little: quick when the head moves, steady when it is still
+  let mv = 0; if (lmInit) for (const i of [1, 10, 152, 234, 454]) mv = Math.max(mv, Math.hypot(lm[i].x - LM[i*3], lm[i].y - LM[i*3 + 1]));
+  const k = !lmInit ? 1 : Math.min(1, .45 + mv*90);
+  for (let i = 0; i < 468; i++) { const p = lm[i]; LM[i*3] += (p.x - LM[i*3])*k; LM[i*3 + 1] += (p.y - LM[i*3 + 1])*k; LM[i*3 + 2] += (p.z - LM[i*3 + 2])*k; }
+  lmInit = true; lmOK = true; lmSeen = now;
+}
+
+/* ---------------- the machine ---------------- */
+let AC = null, master = null, recDest = null, buzzG = null, buzzO = [], sndOn = true;
+function initAudio(){
+  AC = new (window.AudioContext || window.webkitAudioContext)();
+  master = AC.createGain(); master.gain.value = .9; const comp = AC.createDynamicsCompressor(); comp.threshold.value = -16; master.connect(comp); comp.connect(AC.destination);
+  recDest = AC.createMediaStreamDestination(); comp.connect(recDest);
+  // a coil machine: a buzzing saw and its sub, through a small body
+  buzzG = AC.createGain(); buzzG.gain.value = 0;
+  const bp = AC.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 1500; bp.Q.value = .8;
+  const hp = AC.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 220;
+  const mix = AC.createGain(); mix.gain.value = .5;
+  const o1 = AC.createOscillator(); o1.type = 'sawtooth'; o1.frequency.value = 118;
+  const o2 = AC.createOscillator(); o2.type = 'square'; o2.frequency.value = 59.2; const g2 = AC.createGain(); g2.gain.value = .35;
+  o1.connect(mix); o2.connect(g2); g2.connect(mix); mix.connect(bp); bp.connect(hp); hp.connect(buzzG); buzzG.connect(master);
+  o1.start(); o2.start(); buzzO = [o1, o2];
+}
+function setBuzz(level, wob){
+  if (!AC || !buzzG) return; const t = AC.currentTime;
+  buzzG.gain.setTargetAtTime(sndOn ? level*.075 : 0, t, .06);
+  buzzO[0].frequency.setTargetAtTime(118 + wob*7, t, .05); buzzO[1].frequency.setTargetAtTime(59.2 + wob*3.5, t, .05);
+}
+
+/* ---------------- state ---------------- */
+const BGS = [['赤', [.77, .105, .12]], ['朱', [.88, .3, .12]], ['群青', [.11, .2, .52]], ['生成り', [.9, .87, .79]], ['黒', [.05, .05, .055]]];
+let bgI = 0, sym = true, dens = 1, plain = false;
+const newSeed = () => 1 + Math.floor(Math.random()*997);
+const fhOf = s => ((s*7919) % 10) < 6 ? 1 : 0;          // some designs also circle the middle of the brow
+let seed = 41, oldSeed = 41, oldA = 0, reveal = 0, fade = 0, T = 0, frameN = 0, last = performance.now(), shotReq = false, forced = null;
+const R_END = 36, R_BUZZ = 25, SPEED = 5.2;
+function redo(){ if (reveal > 2) { oldSeed = seed; oldA = 1; } seed = newSeed(); reveal = 0; }
+
+/* ---------------- loop ---------------- */
+function frame(now){
+  requestAnimationFrame(frame);
+  const dt = Math.min(.05, Math.max(.001, (now - last)/1000)); last = now; T += dt; frameN++; resize();
+  const newFrame = camOK && vid.readyState >= 2 && vid.currentTime !== lastCamT;
+  if (newFrame) { lastCamT = vid.currentTime; gl.bindTexture(gl.TEXTURE_2D, camTex);
+    try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, vid); gl.generateMipmap(gl.TEXTURE_2D); } catch (e) {} }
+  detect(now);
+  const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, [csx, csy] = camScale(), mir = mirrored();
+  const faceOn = lmOK && now - lmSeen < 350;
+  fade += ((faceOn ? 1 : 0) - fade)*Math.min(1, dt*(faceOn ? 5 : 3));
+  if (faceOn || forced) { reveal = Math.min(R_END, reveal + dt*SPEED); if (reveal >= R_END) oldA = 0; }
+  if (camOK && fl && !faceOn && now - lmSeen > 2500 && !statusEl.textContent) say('顔をカメラに向けてください', 2500);
+  const inking = (faceOn && reveal < R_BUZZ && !plain) ? 1 : 0;
+  setBuzz(inking, Math.sin(T*5.3)*.6 + Math.sin(T*13.1)*.4);
+
+  // where to read the exposure and the skin colour
+  let avg = [.5, .5, 9], cheek = [.5, .5, .5, .5], cheekLod = 6;
+  if (lmInit) { const fwPx = Math.hypot((LM[454*3] - LM[234*3])*vw, (LM[454*3 + 1] - LM[234*3 + 1])*vh);
+    avg = [LM[4*3], LM[4*3 + 1], Math.max(0, Math.log2(fwPx*.35))]; cheek = [LM[50*3], LM[50*3 + 1], LM[280*3], LM[280*3 + 1]]; cheekLod = Math.max(0, Math.log2(fwPx*.1)); }
+
+  // 1: the portrait on red
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H);
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.depthMask(true); gl.clearDepth(1); gl.clear(gl.DEPTH_BUFFER_BIT);
+  gl.useProgram(PBG.p); let u = PBG.u; gl.bindVertexArray(quadVAO);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, camTex); gl.uniform1i(u('uCam'), 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, segTex); gl.uniform1i(u('uSeg'), 1);
+  gl.uniform2f(u('uCS'), csx, csy); gl.uniform2f(u('uRes'), W, H); gl.uniform1f(u('uMir'), mir ? 1 : 0); gl.uniform1f(u('uHasSeg'), hasSeg ? 1 : 0);
+  gl.uniform1f(u('uPlain'), plain ? 1 : 0); gl.uniform1f(u('uFrame'), frameN % 97); gl.uniform3fv(u('uBg'), BGS[bgI][1]); gl.uniform3fv(u('uAvg'), avg);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  // 2: the tattoo on the mesh
+  if (lmInit && fade > .01 && !plain) {
+    const L = i => [((mir ? 1 - LM[i*3] : LM[i*3]) - .5)/csx + .5, (LM[i*3 + 1] - .5)/csy + .5, LM[i*3 + 2]];
+    for (let i = 0; i < 468; i++) { const p = L(i); posData[i*3] = p[0]; posData[i*3 + 1] = p[1]; posData[i*3 + 2] = p[2]*1.5/csx; }
+    // the neck hangs down from the jaw, in screen pixels so it keeps its shape
+    const tp = L(10), ch = L(152); let dx = (ch[0] - tp[0])*W, dy = (ch[1] - tp[1])*H; const FH = Math.hypot(dx, dy) || 1; dx /= FH; dy /= FH;
+    const rx = dy, ry = -dx, len = FH*NECK_UV/.847;
+    for (let i = 0; i < NJ; i++) { const p = L(JAW[i]); const px = (p[0] - ch[0])*W, py = (p[1] - ch[1])*H;
+      const w = px*rx + py*ry, h = px*dx + py*dy, z = posData[JAW[i]*3 + 2];
+      for (let j = 1; j <= RINGS; j++) { const t = j/RINGS, lat = w*(1 - .3*t), hh = h + t*len, v = 468 + (j - 1)*NJ + i;
+        posData[v*3] = ch[0] + (rx*lat + dx*hh)/W; posData[v*3 + 1] = ch[1] + (ry*lat + dy*hh)/H; posData[v*3 + 2] = z + .05*t; } }
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, posData);
+    gl.bindVertexArray(meshVAO); gl.enable(gl.DEPTH_TEST);
+    // depth first, so only the nearest skin takes the ink
+    gl.useProgram(PD.p); gl.colorMask(false, false, false, false); gl.depthFunc(gl.LESS); gl.depthMask(true);
+    gl.drawElements(gl.TRIANGLES, NIDX, gl.UNSIGNED_SHORT, 0);
+    gl.colorMask(true, true, true, true); gl.depthFunc(gl.LEQUAL); gl.depthMask(false);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.DST_COLOR, gl.ZERO);         // ink multiplies the skin, so it takes its light
+    gl.useProgram(PINK.p); u = PINK.u;
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, camTex); gl.uniform1i(u('uCam'), 0);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, segTex); gl.uniform1i(u('uSeg'), 1);
+    gl.uniform2f(u('uRes'), W, H); gl.uniform2f(u('uCS'), csx, csy); gl.uniform1f(u('uMir'), mir ? 1 : 0); gl.uniform1f(u('uHasSeg'), hasSeg ? 1 : 0);
+    gl.uniform1f(u('uSeed'), seed); gl.uniform1f(u('uFh'), fhOf(seed)); gl.uniform1f(u('uOldSeed'), oldSeed); gl.uniform1f(u('uOldFh'), fhOf(oldSeed));
+    gl.uniform1f(u('uOldA'), oldA); gl.uniform1f(u('uDens'), dens); gl.uniform1f(u('uSym'), sym ? 1 : 0); gl.uniform1f(u('uReveal'), reveal); gl.uniform1f(u('uFade'), fade);
+    gl.uniform4fv(u('uCheek'), cheek); gl.uniform1f(u('uCheekLod'), cheekLod);
+    gl.uniform3fv(u('uInk'), bgI === 4 ? [.02, .02, .025] : [.07, .075, .095]);
+    gl.drawElements(gl.TRIANGLES, NIDX, gl.UNSIGNED_SHORT, 0);
+    gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST); gl.depthMask(true); gl.bindVertexArray(null);
+  }
+  if (shotReq) { shotReq = false; saveShot(); }
+}
+
+/* ---------------- UI ---------------- */
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  try { initAudio(); if (AC.state === 'suspended') AC.resume().catch(() => {}); } catch (e) { console.warn(e); }
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  if (!fl && !modelFailed) { say('顔と人物のモデルを読み込み中…'); initModels(); }
+};
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  lmOK = false; lmInit = false; lastVT = -1;
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+cv.addEventListener('pointerdown', () => { const p = $('panel'); if (!p.classList.contains('hide')) { p.classList.add('hide'); return; } redo(); });
+$('redo').onclick = () => redo();
+$('plain').onclick = e => { plain = !plain; e.currentTarget.classList.toggle('on', plain); };
+$('dens').oninput = e => { dens = +e.target.value; };
+$('sym').onclick = e => { sym = !sym; e.currentTarget.textContent = sym ? '左右：対称' : '左右：ちがう'; };
+$('bgc').onclick = e => { bgI = (bgI + 1) % BGS.length; e.currentTarget.textContent = '地：' + BGS[bgI][0]; };
+$('snd').onclick = e => { sndOn = !sndOn; e.currentTarget.textContent = sndOn ? '機械の音：あり' : '機械の音：なし'; };
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'horimono_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording') { mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder) { say('このブラウザでは録画できません', 3000); return; }
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracks), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err) { say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'horimono_' + Date.now() + '.' + ext;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+window.__horimono = {
+  state: () => ({ face: lmOK, fl: !!fl, seg: hasSeg, modelFailed, seed, reveal: +reveal.toFixed(1), fade: +fade.toFixed(2), facing, sym, bg: BGS[bgI][0], plain,
+    buzz: buzzG ? +buzzG.gain.value.toFixed(3) : -1 }),
+  set: o => { if ('seed' in o) seed = o.seed; if ('reveal' in o) reveal = o.reveal; if ('oldA' in o) oldA = o.oldA; },
+};
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
