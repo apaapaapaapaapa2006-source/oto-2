@@ -1,0 +1,1106 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#0b0612">
+<title>RAME ─ 紫の暗がりで光るラメの涙</title>
+<meta name="description" content="明かりの落ちたクラブの紫の光の中で、あなたの目もとにラメと石がのる。首を振ればラメが星の光芒できらめき、激しく振れば光の中へ散り、じっとしていればラメの涙が頬をつたう。">
+<!--
+  RAME ラメ ─ 紫の暗がりで光るラメの涙（エフェクト）
+
+  REFERENCE  ドラマ『ユーフォリア』（2019、撮影 Marcell Rév・メイク Doniella Davy）の、クラブとプロムの場面。
+             紫とティールの光だけの暗がりで、目の下のラメ・目頭の石・頬をつたうラメの涙が、
+             顔を動かすたびに一粒ずつ光る。フィルム（エクタクローム）の粒子とにじみ。
+  ONE LINE   「紫の闇で、マゼンタの光に横から彫られた顔。目の下のラメが首の向きで一斉に星を放ち、
+              片方の頬を銀の涙が一筋つたう」
+  LAYERS     1 ラメ（主役）。顔の網（468 点）の三角形に一粒ずつ貼った数千の薄片。薄片はそれぞれ少しずつ違う向きを
+               向いていて、光の反射が目に入る向きの粒だけが光る。だから首を振ると光る粒が顔の上を波のように走る
+             2 石（ラインストーン）。ブリリアントカットの面ごとに光と分光の色が変わり、強く光ると星の光芒（クロスフィルター）
+             3 涙。じっとしていると目の下からラメの涙が一筋、頬をつたって落ちていく（先端に小さな石）
+             4 散るラメ。首を激しく振るとラメがはがれ、光の柱の中をきらめきながら舞い落ちる。止まればまた貼り直る
+             5 光。顔の立体に当たる 2 灯（マゼンタの主光・ティールの返し）がゆっくり巡り、体の縁を光で切る。
+               背景は闇・光の柱の靄・奥のパーティーのぼけた灯り
+             6 仕上げ。光のにじみ（ブルーム）・フィルムの粒子・周辺減光
+  LOOKS      涙 LARMES（銀のラメと涙）／石 CRYSTAL（目の下から目尻へ上がる石の列）／金 OR（鼻筋と頬骨の金箔）／
+             黒 NOIR（黒いラメの跳ね上げと赤い石）。画面をタップで次の顔へ（前のラメは散って新しいラメが目から広がる）
+  SWITCH     素顔 ⇄ ラメ。暗転のあと主光が横から差し込み、隣の部屋の扉が開いたように音楽が一瞬近づき、
+             ラメが目もとから外へ広がって着地する。戻すとラメが全部散って明かりが戻る
+  SOUND      壁ごしのクラブの低音（118 BPM）。ラメが光るたびに高い小さな音、散るときは砂のような音（⚙ で消せる）
+  PALETTE    闇 #0b0612 ／ マゼンタ #ff3fb4 ／ ティール #2fa6f2 ／ 銀 #e6e8f2
+  TYPE       Della Respira（題字）・Red Hat Mono（小さな英字）・Zen Kaku Gothic Antique（日本語）
+  MOTION     光はゆっくり巡り、ラメは向きで瞬き、散ったラメは靄の中をゆらゆら落ちる。派手なのは首を振った瞬間だけ
+  TECH       WebGL2。MediaPipe FaceLandmarker（顔の網）と ImageSegmenter（人物マスク）。薄片の位置と法線は毎フレーム
+             顔の網の三角形から重心座標で求め、鏡面反射の強さで光らせる。最も強い粒だけに光芒を引く。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Della+Respira&family=Red+Hat+Mono:wght@300;400&family=Zen+Kaku+Gothic+Antique:wght@300;400&display=swap">
+<style>
+  :root{--ink:#0b0612;--mag:#ff3fb4;--teal:#2fa6f2;--silver:#e6e8f2;--dim:rgba(230,232,242,.62);--line:rgba(230,232,242,.22);--glass:rgba(11,6,18,.5)}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--ink);color:var(--silver);overflow:hidden;font-family:"Zen Kaku Gothic Antique","Hiragino Sans",sans-serif;font-weight:300;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #gl{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  #brand{position:fixed;left:calc(env(safe-area-inset-left) + 18px);top:calc(env(safe-area-inset-top) + 14px);pointer-events:none;z-index:2;
+    font-family:"Della Respira",Didot,serif;font-size:22px;letter-spacing:.32em;line-height:1;text-shadow:0 1px 10px rgba(0,0,0,.5)}
+  #brand small{display:block;margin-top:7px;font-family:"Red Hat Mono",monospace;font-size:9px;letter-spacing:.34em;color:var(--dim)}
+  #status{position:fixed;left:calc(env(safe-area-inset-left) + 18px);top:calc(env(safe-area-inset-top) + 58px);font-size:11px;letter-spacing:.06em;
+    pointer-events:none;white-space:pre-line;line-height:1.9;max-width:calc(100vw - 120px);text-shadow:0 1px 6px rgba(0,0,0,.7);z-index:2}
+  #status:not(:empty){background:rgba(11,6,18,.55);padding:4px 10px;border-radius:4px}
+  .btn{appearance:none;font:inherit;font-size:11px;letter-spacing:.14em;color:var(--silver);background:var(--glass);border:1px solid var(--line);
+    border-radius:2px;height:38px;min-width:38px;padding:0 14px;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);white-space:nowrap}
+  .btn:active{background:rgba(230,232,242,.2)}
+  .mono{font-family:"Red Hat Mono",monospace}
+  #rec.on{border-color:var(--mag);color:#fff;background:rgba(255,63,180,.25)}
+  #fx{border-color:rgba(255,63,180,.7)}
+  #fx.glow{animation:gl 2.4s ease-in-out infinite}
+  @keyframes gl{50%{box-shadow:0 0 18px rgba(255,63,180,.55);border-color:var(--mag)}}
+  .tb{position:fixed;right:calc(env(safe-area-inset-right) + 14px);z-index:3;display:none}
+  .live .tb{display:block}
+  #gear{top:calc(env(safe-area-inset-top) + 12px);padding:0;font-size:15px}
+  #flip{top:calc(env(safe-area-inset-top) + 58px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:8px;align-items:center;z-index:3;
+    padding:14px 12px calc(env(safe-area-inset-bottom) + 18px);pointer-events:none}
+  .live #bar{display:flex}
+  #bar .btn{pointer-events:auto}
+  #shot{width:44px;height:44px;padding:0;position:relative;border-radius:50%}
+  #shot::after{content:"";position:absolute;inset:10px;border-radius:50%;border:1px solid var(--silver)}
+  #look{min-width:104px}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 14px);top:calc(env(safe-area-inset-top) + 106px);z-index:3;width:min(280px,calc(100vw - 28px));
+    padding:14px 16px;border:1px solid var(--line);border-radius:4px;background:rgba(11,6,18,.88);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+    display:flex;flex-direction:column;gap:10px;transition:opacity .25s}
+  #panel.hide{opacity:0;pointer-events:none}
+  .sl{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px;color:var(--dim)}
+  .sl input{width:150px;accent-color:var(--mag)}
+  .row{display:flex;flex-wrap:wrap;gap:8px}
+  .row .btn{height:32px;font-size:10px;padding:0 10px}
+  #panel .note{font-size:10px;line-height:1.9;color:var(--dim)}
+  #start{position:fixed;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:24px;text-align:center;
+    background:radial-gradient(ellipse at 30% 30%,rgba(255,63,180,.22),transparent 55%),radial-gradient(ellipse at 75% 70%,rgba(47,166,242,.14),transparent 55%),var(--ink)}
+  #mark{position:relative;width:120px;height:120px}
+  #mark i{position:absolute;left:50%;top:50%;width:120px;height:2px;margin:-1px 0 0 -60px;border-radius:2px;
+    background:linear-gradient(90deg,transparent,rgba(255,255,255,.9) 50%,transparent)}
+  #mark i:nth-child(2){transform:rotate(90deg)}
+  #mark i:nth-child(3){transform:rotate(45deg) scaleX(.45);opacity:.6}
+  #mark i:nth-child(4){transform:rotate(-45deg) scaleX(.45);opacity:.6}
+  #mark b{position:absolute;left:50%;top:50%;width:14px;height:14px;margin:-7px;border-radius:50%;background:#fff;box-shadow:0 0 14px 4px rgba(255,63,180,.9),0 0 40px 10px rgba(255,63,180,.35)}
+  #start h1{margin:0;font-family:"Della Respira",Didot,serif;font-weight:400;font-size:clamp(54px,15vw,92px);letter-spacing:.3em;padding-left:.3em;line-height:1}
+  #start .jp{font-size:12px;letter-spacing:.5em;padding-left:.5em;color:var(--mag)}
+  #start p{margin:0;max-width:320px;font-size:13px;line-height:2.1;color:var(--silver)}
+  #go{appearance:none;font:inherit;font-family:"Red Hat Mono",monospace;font-size:12px;letter-spacing:.5em;padding:14px 40px 14px 46px;border-radius:2px;
+    border:1px solid var(--silver);background:transparent;color:var(--silver)}
+  #go:active{background:var(--silver);color:var(--ink)}
+  #err{color:#fff;background:rgba(0,0,0,.4);border-radius:4px;font-size:12px;line-height:1.8;max-width:340px;white-space:pre-line;min-height:1em;padding:0 8px}
+  #err:empty{background:none}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<div id="brand">RAME<small>LARMES ／ 涙</small></div>
+<div id="status"></div>
+
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<div id="bar">
+  <button class="btn" id="look">涙</button>
+  <button class="btn glow" id="fx">✦ ラメをのせる</button>
+  <button class="btn mono" id="rec">● REC</button>
+  <button class="btn" id="shot" aria-label="いまの画面を保存"></button>
+</div>
+<div id="panel" class="hide">
+  <label class="sl">ラメの量<input id="amt" type="range" min="0.4" max="1.8" step="0.05" value="1"></label>
+  <label class="sl">光のめぐり<input id="orbit" type="range" min="0" max="2.5" step="0.05" value="1"></label>
+  <label class="sl">光芒の長さ<input id="star" type="range" min="0" max="2" step="0.05" value="1"></label>
+  <label class="sl">フィルムの粒子<input id="grain" type="range" min="0" max="2" step="0.05" value="1"></label>
+  <div class="row">
+    <button class="btn" id="snd">音：あり</button>
+    <button class="btn" id="tearB">涙：あり</button>
+  </div>
+  <div class="note">首を振るとラメが光る。激しく振るとラメが散り、じっとしていると涙がこぼれる。<br>画面をタップすると、次の顔（涙・石・金・黒）へ。</div>
+</div>
+
+<div id="start">
+  <div id="mark"><i></i><i></i><i></i><i></i><b></b></div>
+  <h1>RAME</h1>
+  <div class="jp">紫の暗がりで光るラメの涙</div>
+  <p>明かりが落ち、目もとにラメと石がのる。<br>首を振れば光がはしり、激しく振れば散る。<br>じっとしていると、涙がこぼれる。</p>
+  <button id="go">START</button>
+  <div id="err"></div>
+</div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const cv = $('gl'), vid = $('vid'), statusEl = $('status');
+const say = (t, ms) => { statusEl.textContent = t; clearTimeout(say.t); if (ms) say.t = setTimeout(() => { if (statusEl.textContent === t) statusEl.textContent = ''; }, ms); };
+
+const gl = cv.getContext('webgl2', { antialias: false, alpha: false, depth: false, preserveDrawingBuffer: false });
+if (!gl) { $('err').textContent = 'この端末では WebGL2 が使えません。新しい Safari か Chrome で開いてください。'; $('go').disabled = true; throw new Error('no webgl2'); }
+const HALF = !!gl.getExtension('EXT_color_buffer_float');
+
+/* ---------------- the canonical face: 468 points (cm, x right, y up, z toward you) and its 898 triangles ---------------- */
+const CV=[0,-3.41,5.98,0,-1.13,7.48,0,-2.09,6.06,-.46,.96,6.63,0,-.46,7.59,0,.37,7.24,0,2.47,5.79,-4.25,2.58,3.28,0,4.02,5.28,0,4.89,5.39,0,8.26,4.48,0,-3.71,5.86,0,-3.92,5.57,0,-3.99,5.22,0,-4.54,5.4,0,-4.75,5.53,0,-5.02,5.6,0,-5.37,5.54,0,-6.15,5.07,0,-1.5,7.11,-.42,-1.47,6.45,-7.09,5.43,.1,-2.63,2.04,3.85,-3.2,1.99,3.8,-3.78,2.04,3.65,-4.47,2.42,3.16,-2.16,2.19,3.85,-3.21,3.22,4.12,-2.67,3.21,4.09,-3.75,3.17,3.97,-4.16,3.06,3.72,-5.06,1.93,2.78,-2.27,-7.43,4.39,-4.45,2.66,3.17,-7.21,2.26,.07,-5.8,2.35,2.2,-2.84,-.72,4.43,-.71,-3.33,5.88,-.61,-3.92,5.44,-1.43,-3.5,5.5,-1.91,-3.8,5.03,-1.13,-3.97,5.19,-1.56,-4.08,4.84,-2.65,-5,4.19,-.43,-1.09,7.36,-.5,-.48,7.44,-5.25,3.88,3.36,-1.72,.97,4.56,-1.61,-.94,5.81,-1.65,-.61,5.58,-4.77,-.7,3.53,-.48,.3,7.1,-3.73,4.51,4.55,-4.59,4.3,4.05,-6.28,6.62,1.43,-1.22,4.14,5.11,-2.19,3.1,4,-3.1,-4.35,4.1,-6.72,-4.79,-1.75,-1.19,-1.31,5.74,-.73,-1.59,5.83,-2.46,-4.34,4.28,-2.2,-4.3,4.16,-4.99,4.8,3.75,-1.59,-1.26,5.46,-2.64,4.52,4.92,-2.76,5.1,5.02,-3.52,8.01,3.73,-5.6,5.72,2.72,-3.06,6.57,4.53,-5.72,4.25,2.83,-6.37,4.79,1.59,-.67,-3.69,5.74,-1.26,-3.79,5.42,-1.73,-3.95,5,-1.04,-1.46,5.66,-2.32,-4.33,4.26,-2.06,-4.48,4.52,-2.15,-4.28,4.04,-.95,-1.04,6.51,-1.47,-4.04,4.6,-1.02,-3.99,4.93,-.53,-3.99,5.14,-.77,-6.1,4.99,-.7,-5.29,5.45,-.67,-4.95,5.51,-.63,-4.7,5.45,-.58,-4.52,5.34,-1.54,-4.42,4.75,-1.62,-4.48,4.81,-1.73,-4.62,4.85,-1.84,-4.83,4.82,-2.37,-3.11,4.87,-7.54,-1.05,-2.43,0,-1.72,6.6,-1.83,-4.4,4.4,-1.93,-4.41,4.5,-.6,-2.01,5.87,-1.41,-1.71,5.24,-.66,-1.82,5.86,-2.34,.57,4.29,-3.33,.1,4.11,-1.73,-.92,5.27,-5.13,7.49,2.66,-4.54,6.32,3.68,-3.99,5.11,4.47,-2.17,-5.44,4.46,-1.4,5.01,5.32,-1.62,6.6,4.92,-1.89,8.24,4.27,-4.2,2.24,3.38,-5.73,1.41,2.43,-1.86,2.36,3.84,-4.99,3.07,3.08,-1.3,1.42,4.83,-1.31,-.67,6.42,-6.47,.94,1.69,-5.26,.95,2.97,-4.43,.72,3.52,-3.3,.86,3.87,-2.43,1.13,4.04,-1.82,1.47,4.22,-.56,2.31,5.57,-6.34,-.53,1.88,-5.59,3.21,2.69,-.24,-1.46,7.07,-1.61,.34,4.9,-7.74,2.36,-2.01,-1.39,1.85,4.45,-1.79,-.98,4.85,-4.67,2.66,3.08,-1.33,-.28,6.1,-7.27,-2.89,-2.25,-1.86,2.59,3.76,-.92,.07,6.67,-5,-6.14,1.89,-5.09,-7.18,.71,-7.16,-.81,-.07,-5.84,-5.25,.92,-6.85,3.66,.72,-2.41,-8.26,4.12,-.18,-1.69,6.57,-2.1,-.16,4.57,-6.41,2.24,1.56,-3.67,2.36,3.64,-3.18,2.29,3.78,-2.2,-4.6,4.48,-6.23,-1.94,1.66,-1.29,-9.3,4.09,-3.21,-8.53,2.8,-4.07,-7.99,1.93,0,6.55,5.03,0,-9.4,4.26,-2.72,2.32,3.78,-2.29,2.4,3.7,-2,2.5,3.69,-6.13,3.4,2.04,-2.29,2.89,3.78,-2.72,2.96,3.87,-3.18,2.96,3.88,-3.67,2.93,3.72,-4.02,2.86,3.48,-7.56,4.11,-.99,-4.02,2.48,3.44,0,-2.52,5.93,-1.78,-2.68,5.21,-1.22,-1.18,5.95,-.73,-2.54,5.82,0,3.27,5.24,-4.14,-7,2.67,-3.31,-7.66,3.38,-1.31,-8.64,4.7,-5.94,-6.22,-.63,-2,2.74,3.74,-.9,1.24,5.75,0,-8.77,4.89,-2.31,-8.97,3.61,-6.95,-2.44,-.13,-1.1,-4.46,5.12,-1.18,-4.58,5.19,-1.26,-4.79,5.24,-1.33,-5.11,5.21,-1.55,-5.82,4.76,-1.95,-4.18,4.43,-2.12,-4.14,4.56,-2.29,-4.05,4.58,-2.85,-3.67,4.48,-5.28,-2.24,2.86,-.95,1.91,5.2,-1.31,3.1,4.23,-1.78,2.86,3.88,-1.85,-4.1,4.25,-5.44,-4.03,2.11,-.77,3.18,4.86,-1.94,-6.61,4.52,0,1.06,6.77,-.52,1.58,6.15,0,1.73,6.32,-1.25,.23,5.68,0,-7.94,5.18,0,-6.99,5.15,-1,-6.93,4.98,-3.29,-5.38,3.8,-2.31,-1.57,4.59,-2.68,-6.11,4.1,-3.83,-1.54,4.14,-2.96,-2.27,4.44,-4.39,-2.68,3.64,-1.22,-7.83,4.97,-1.54,-.14,5.2,-3.88,-6.04,3.31,-3.08,-6.81,3.81,-3.75,-4.5,3.73,-6.09,-3.21,1.47,-4.59,-4.73,2.98,-6.58,-3.94,.07,-3.49,-3.2,4.13,-1.26,.8,5.31,-1.13,-.93,6.54,-1.44,-1.14,5.91,-.92,-.53,7,-1.76,3.53,4.33,-2.63,3.71,4.36,-3.39,3.72,4.31,-4.08,3.68,4.08,-4.62,3.47,3.65,-5.17,2.54,2.67,-7.3,.76,-.05,-4.71,1.65,3.11,-4.07,1.48,3.48,-3.27,1.47,3.73,-2.53,1.62,3.87,-1.97,1.86,3.96,-1.58,2.1,4.08,-7.66,.67,-2.44,-1.4,-1.34,5.63,-.88,.66,6.23,-.77,-.97,7.08,-.46,-1.33,6.79,-.75,-1.07,6.8,-1.24,-1.59,5.48,-.39,-1.41,6.96,-.32,-1.61,6.51,-1.64,2.56,3.86,-1.26,2.47,4.2,-1.03,2.38,4.62,-4.25,2.77,3.32,-4.53,2.91,3.34,.46,.96,6.63,4.25,2.58,3.28,.42,-1.47,6.45,7.09,5.43,.1,2.63,2.04,3.85,3.2,1.99,3.8,3.78,2.04,3.65,4.47,2.42,3.16,2.16,2.19,3.85,3.21,3.22,4.12,2.67,3.21,4.09,3.75,3.17,3.97,4.16,3.06,3.72,5.06,1.93,2.78,2.27,-7.43,4.39,4.45,2.66,3.17,7.21,2.26,.07,5.8,2.35,2.2,2.84,-.72,4.43,.71,-3.33,5.88,.61,-3.92,5.44,1.43,-3.5,5.5,1.91,-3.8,5.03,1.13,-3.97,5.19,1.56,-4.08,4.84,2.65,-5,4.19,.43,-1.09,7.36,.5,-.48,7.44,5.25,3.88,3.36,1.72,.97,4.56,1.61,-.94,5.81,1.65,-.61,5.58,4.77,-.7,3.53,.48,.3,7.1,3.73,4.51,4.55,4.59,4.3,4.05,6.28,6.62,1.43,1.22,4.14,5.11,2.19,3.1,4,3.1,-4.35,4.1,6.72,-4.79,-1.75,1.19,-1.31,5.74,.73,-1.59,5.83,2.46,-4.34,4.28,2.2,-4.3,4.16,4.99,4.8,3.75,1.59,-1.26,5.46,2.64,4.52,4.92,2.76,5.1,5.02,3.52,8.01,3.73,5.6,5.72,2.72,3.06,6.57,4.53,5.72,4.25,2.83,6.37,4.79,1.59,.67,-3.69,5.74,1.26,-3.79,5.42,1.73,-3.95,5,1.04,-1.46,5.66,2.32,-4.33,4.26,2.06,-4.48,4.52,2.15,-4.28,4.04,.95,-1.04,6.51,1.47,-4.04,4.6,1.02,-3.99,4.93,.53,-3.99,5.14,.77,-6.1,4.99,.7,-5.29,5.45,.67,-4.95,5.51,.63,-4.7,5.45,.58,-4.52,5.34,1.54,-4.42,4.75,1.62,-4.48,4.81,1.73,-4.62,4.85,1.84,-4.83,4.82,2.37,-3.11,4.87,7.54,-1.05,-2.43,1.83,-4.4,4.4,1.93,-4.41,4.5,.6,-2.01,5.87,1.41,-1.71,5.24,.66,-1.82,5.86,2.34,.57,4.29,3.33,.1,4.11,1.73,-.92,5.27,5.13,7.49,2.66,4.54,6.32,3.68,3.99,5.11,4.47,2.17,-5.44,4.46,1.4,5.01,5.32,1.62,6.6,4.92,1.89,8.24,4.27,4.2,2.24,3.38,5.73,1.41,2.43,1.86,2.36,3.84,4.99,3.07,3.08,1.3,1.42,4.83,1.31,-.67,6.42,6.47,.94,1.69,5.26,.95,2.97,4.43,.72,3.52,3.3,.86,3.87,2.43,1.13,4.04,1.82,1.47,4.22,.56,2.31,5.57,6.34,-.53,1.88,5.59,3.21,2.69,.24,-1.46,7.07,1.61,.34,4.9,7.74,2.36,-2.01,1.39,1.85,4.45,1.79,-.98,4.85,4.67,2.66,3.08,1.33,-.28,6.1,7.27,-2.89,-2.25,1.86,2.59,3.76,.92,.07,6.67,5,-6.14,1.89,5.09,-7.18,.71,7.16,-.81,-.07,5.84,-5.25,.92,6.85,3.66,.72,2.41,-8.26,4.12,.18,-1.69,6.57,2.1,-.16,4.57,6.41,2.24,1.56,3.67,2.36,3.64,3.18,2.29,3.78,2.2,-4.6,4.48,6.23,-1.94,1.66,1.29,-9.3,4.09,3.21,-8.53,2.8,4.07,-7.99,1.93,2.72,2.32,3.78,2.29,2.4,3.7,2,2.5,3.69,6.13,3.4,2.04,2.29,2.89,3.78,2.72,2.96,3.87,3.18,2.96,3.88,3.67,2.93,3.72,4.02,2.86,3.48,7.56,4.11,-.99,4.02,2.48,3.44,1.78,-2.68,5.21,1.22,-1.18,5.95,.73,-2.54,5.82,4.14,-7,2.67,3.31,-7.66,3.38,1.31,-8.64,4.7,5.94,-6.22,-.63,2,2.74,3.74,.9,1.24,5.75,2.31,-8.97,3.61,6.95,-2.44,-.13,1.1,-4.46,5.12,1.18,-4.58,5.19,1.26,-4.79,5.24,1.33,-5.11,5.21,1.55,-5.82,4.76,1.95,-4.18,4.43,2.12,-4.14,4.56,2.29,-4.05,4.58,2.85,-3.67,4.48,5.28,-2.24,2.86,.95,1.91,5.2,1.31,3.1,4.23,1.78,2.86,3.88,1.85,-4.1,4.25,5.44,-4.03,2.11,.77,3.18,4.86,1.94,-6.61,4.52,.52,1.58,6.15,1.25,.23,5.68,1,-6.93,4.98,3.29,-5.38,3.8,2.31,-1.57,4.59,2.68,-6.11,4.1,3.83,-1.54,4.14,2.96,-2.27,4.44,4.39,-2.68,3.64,1.22,-7.83,4.97,1.54,-.14,5.2,3.88,-6.04,3.31,3.08,-6.81,3.81,3.75,-4.5,3.73,6.09,-3.21,1.47,4.59,-4.73,2.98,6.58,-3.94,.07,3.49,-3.2,4.13,1.26,.8,5.31,1.13,-.93,6.54,1.44,-1.14,5.91,.92,-.53,7,1.76,3.53,4.33,2.63,3.71,4.36,3.39,3.72,4.31,4.08,3.68,4.08,4.62,3.47,3.65,5.17,2.54,2.67,7.3,.76,-.05,4.71,1.65,3.11,4.07,1.48,3.48,3.27,1.47,3.73,2.53,1.62,3.87,1.97,1.86,3.96,1.58,2.1,4.08,7.66,.67,-2.44,1.4,-1.34,5.63,.88,.66,6.23,.77,-.97,7.08,.46,-1.33,6.79,.75,-1.07,6.8,1.24,-1.59,5.48,.39,-1.41,6.96,.32,-1.61,6.51,1.64,2.56,3.86,1.26,2.47,4.2,1.03,2.38,4.62,4.25,2.77,3.32,4.53,2.91,3.34];
+const FIDX=[173,155,133,246,33,7,382,398,362,263,466,249,308,415,324,78,95,191,356,389,264,127,34,162,368,264,389,139,162,34,267,0,302,37,72,0,11,302,0,11,0,72,349,451,350,120,121,231,452,350,451,232,231,121,267,302,269,37,39,72,303,269,302,73,72,39,357,343,350,128,121,114,277,350,343,47,114,121,350,452,357,121,128,232,453,357,452,233,232,128,299,333,297,69,67,104,332,297,333,103,104,67,175,152,396,175,171,152,377,396,152,148,152,171,381,384,382,154,155,157,398,382,384,173,157,155,280,347,330,50,101,118,348,330,347,119,118,101,269,303,270,39,40,73,304,270,303,74,73,40,9,336,151,9,151,107,337,151,336,108,107,151,344,278,360,115,131,48,279,360,278,49,48,131,262,431,418,32,194,211,424,418,431,204,211,194,304,408,270,74,40,184,409,270,408,185,184,40,272,310,407,42,183,80,415,407,310,191,80,183,322,270,410,92,186,40,409,410,270,185,40,186,347,449,348,118,119,229,450,348,449,230,229,119,434,432,430,214,210,212,422,430,432,202,212,210,313,314,18,83,18,84,17,18,314,17,84,18,307,375,306,77,76,146,291,306,375,61,146,76,259,387,260,29,30,160,388,260,387,161,160,30,286,414,384,56,157,190,398,384,414,173,190,157,418,424,406,194,182,204,335,406,424,106,204,182,367,416,364,138,135,192,434,364,416,214,192,135,391,423,327,165,98,203,358,327,423,129,203,98,298,301,284,68,54,71,251,284,301,21,71,54,4,275,5,4,5,45,281,5,275,51,45,5,254,373,253,24,23,144,374,253,373,145,144,23,320,321,307,90,77,91,375,307,321,146,91,77,280,425,411,50,187,205,427,411,425,207,205,187,421,313,200,201,200,83,18,200,313,18,83,200,335,321,406,106,182,91,405,406,321,181,91,182,405,321,404,181,180,91,320,404,321,90,91,180,17,314,16,17,16,84,315,16,314,85,84,16,425,266,426,205,206,36,423,426,266,203,36,206,369,396,400,140,176,171,377,400,396,148,171,176,391,269,322,165,92,39,270,322,269,40,39,92,417,465,413,193,189,245,464,413,465,244,245,189,257,258,386,27,159,28,385,386,258,158,28,159,260,388,467,30,247,161,466,467,388,246,161,247,248,456,419,3,196,236,399,419,456,174,236,196,333,298,332,104,103,68,284,332,298,54,68,103,285,8,417,55,193,8,168,417,8,168,8,193,340,261,346,111,117,31,448,346,261,228,31,117,285,417,441,55,221,193,413,441,417,189,193,221,327,460,326,98,97,240,328,326,460,99,240,97,277,355,329,47,100,126,371,329,355,142,126,100,309,392,438,79,218,166,439,438,392,219,166,218,381,382,256,154,26,155,341,256,382,112,155,26,360,279,420,131,198,49,429,420,279,209,49,198,365,364,379,136,150,135,394,379,364,169,135,150,355,277,437,126,217,47,343,437,277,114,47,217,443,444,282,223,52,224,283,282,444,53,224,52,281,275,363,51,134,45,440,363,275,220,45,134,431,262,395,211,170,32,369,395,262,140,32,170,337,299,338,108,109,69,297,338,299,67,69,109,335,273,321,106,91,43,375,321,273,146,43,91,348,450,349,119,120,230,451,349,450,231,230,120,467,359,342,247,113,130,446,342,359,226,130,113,282,283,334,52,105,53,293,334,283,63,53,105,250,458,462,20,242,238,461,462,458,241,238,242,276,353,300,46,70,124,383,300,353,156,124,70,325,292,324,96,95,62,308,324,292,78,62,95,283,276,293,53,63,46,300,293,276,70,46,63,447,264,345,227,116,34,372,345,264,143,34,116,352,345,346,123,117,116,340,346,345,111,116,117,1,19,274,1,44,19,354,274,19,125,19,44,248,281,456,3,236,51,363,456,281,134,51,236,425,426,427,205,207,206,436,427,426,216,206,207,380,381,252,153,22,154,256,252,381,26,154,22,391,393,269,165,39,167,267,269,393,37,167,39,199,428,200,199,200,208,421,200,428,201,208,200,330,329,266,101,36,100,371,266,329,142,100,36,422,432,273,202,43,212,287,273,432,57,212,43,290,250,328,60,99,20,462,328,250,242,20,99,258,286,385,28,158,56,384,385,286,157,56,158,342,446,353,113,124,226,265,353,446,35,226,124,257,386,259,27,29,159,387,259,386,160,159,29,430,422,431,210,211,202,424,431,422,204,202,211,445,342,276,225,46,113,353,276,342,124,113,46,424,422,335,204,106,202,273,335,422,43,202,106,306,292,307,76,77,62,325,307,292,96,62,77,366,447,352,137,123,227,345,352,447,116,227,123,302,268,303,72,73,38,271,303,268,41,38,73,371,358,266,142,36,129,423,266,358,203,129,36,327,294,460,98,240,64,455,460,294,235,64,240,294,331,278,64,48,102,279,278,331,49,102,48,303,271,304,73,74,41,272,304,271,42,41,74,427,436,434,207,214,216,432,434,436,212,216,214,304,272,408,74,184,42,407,408,272,183,42,184,394,430,395,169,170,210,431,395,430,211,210,170,395,369,378,170,149,140,400,378,369,176,140,149,296,334,299,66,69,105,333,299,334,104,105,69,417,168,351,193,122,168,6,351,168,6,168,122,280,411,352,50,123,187,376,352,411,147,187,123,319,320,325,89,96,90,307,325,320,77,90,96,285,295,336,55,107,65,296,336,295,66,65,107,404,320,403,180,179,90,319,403,320,89,90,179,330,348,329,101,100,119,349,329,348,120,119,100,334,293,333,105,104,63,298,333,293,68,63,104,323,454,366,93,137,234,447,366,454,227,234,137,16,315,15,16,15,85,316,15,315,86,85,15,429,279,358,209,129,49,331,358,279,102,49,129,15,316,14,15,14,86,317,14,316,87,86,14,8,285,9,8,9,55,336,9,285,107,55,9,329,349,277,100,47,120,350,277,349,121,120,47,252,253,380,22,153,23,374,380,253,145,23,153,402,403,318,178,88,179,319,318,403,89,179,88,351,6,419,122,196,6,197,419,6,197,6,196,324,318,325,95,96,88,319,325,318,89,88,96,397,367,365,172,136,138,364,365,367,135,138,136,288,435,397,58,172,215,367,397,435,138,215,172,438,439,344,218,115,219,278,344,439,48,219,115,271,311,272,41,42,81,310,272,311,80,81,42,5,281,195,5,195,51,248,195,281,3,51,195,273,287,375,43,146,57,291,375,287,61,57,146,396,428,175,171,175,208,199,175,428,199,208,175,268,312,271,38,41,82,311,271,312,81,82,41,444,445,283,224,53,225,276,283,445,46,225,53,254,339,373,24,144,110,390,373,339,163,110,144,295,282,296,65,66,52,334,296,282,105,52,66,346,448,347,117,118,228,449,347,448,229,228,118,454,356,447,234,227,127,264,447,356,34,127,227,336,296,337,107,108,66,299,337,296,69,66,108,151,337,10,151,10,108,338,10,337,109,108,10,278,439,294,48,64,219,455,294,439,235,219,64,407,415,292,183,62,191,308,292,415,78,191,62,358,371,429,129,209,142,355,429,371,126,142,209,345,372,340,116,111,143,265,340,372,35,143,111,388,390,466,161,246,163,249,466,390,7,163,246,352,346,280,123,50,117,347,280,346,118,117,50,295,442,282,65,52,222,443,282,442,223,222,52,19,94,354,19,125,94,370,354,94,141,94,125,295,285,442,65,222,55,441,442,285,221,55,222,419,197,248,196,3,197,195,248,197,195,197,3,359,263,255,130,25,33,249,255,263,7,33,25,275,274,440,45,220,44,457,440,274,237,44,220,300,383,301,70,71,156,368,301,383,139,156,71,417,351,465,193,245,122,412,465,351,188,122,245,466,263,467,246,247,33,359,467,263,130,33,247,389,251,368,162,139,21,301,368,251,71,21,139,374,386,380,145,153,159,385,380,386,158,159,153,379,394,378,150,149,169,395,378,394,170,169,149,351,419,412,122,188,196,399,412,419,174,196,188,426,322,436,206,216,92,410,436,322,186,92,216,387,373,388,160,161,144,390,388,373,163,144,161,393,326,164,167,164,97,2,164,326,2,97,164,354,370,461,125,241,141,462,461,370,242,141,241,0,267,164,0,164,37,393,164,267,167,37,164,11,12,302,11,72,12,268,302,12,38,12,72,386,374,387,159,160,145,373,387,374,144,145,160,12,13,268,12,38,13,312,268,13,82,13,38,293,300,298,63,68,70,301,298,300,71,70,68,340,265,261,111,31,35,446,261,265,226,35,31,380,385,381,153,154,158,384,381,385,157,158,154,280,330,425,50,205,101,266,425,330,36,101,205,423,391,426,203,206,165,322,426,391,92,165,206,429,355,420,209,198,126,437,420,355,217,126,198,391,327,393,165,167,98,326,393,327,97,98,167,457,438,440,237,220,218,344,440,438,115,218,220,382,362,341,155,112,133,463,341,362,243,133,112,457,461,459,237,239,241,458,459,461,238,241,239,434,430,364,214,135,210,394,364,430,169,210,135,414,463,398,190,173,243,362,398,463,133,243,173,262,428,369,32,140,208,396,369,428,171,208,140,457,274,461,237,241,44,354,461,274,125,44,241,316,403,317,86,87,179,402,317,403,178,179,87,315,404,316,85,86,180,403,316,404,179,180,86,314,405,315,84,85,181,404,315,405,180,181,85,313,406,314,83,84,182,405,314,406,181,182,84,418,406,421,194,201,182,313,421,406,83,182,201,366,401,323,137,93,177,361,323,401,132,177,93,408,407,306,184,76,183,292,306,407,62,183,76,408,306,409,184,185,76,291,409,306,61,76,185,410,409,287,186,57,185,291,287,409,61,185,57,436,410,432,216,212,186,287,432,410,57,186,212,434,416,427,214,207,192,411,427,416,187,192,207,264,368,372,34,143,139,383,372,368,156,139,143,457,459,438,237,218,239,309,438,459,79,239,218,352,376,366,123,137,147,401,366,376,177,147,137,4,1,275,4,45,1,274,275,1,44,1,45,428,262,421,208,201,32,418,421,262,194,32,201,327,358,294,98,64,129,331,294,358,102,129,64,367,435,416,138,192,215,433,416,435,213,215,192,455,439,289,235,59,219,392,289,439,166,219,59,328,462,326,99,97,242,370,326,462,141,242,97,326,370,2,97,2,141,94,2,370,94,141,2,460,455,305,240,75,235,289,305,455,59,235,75,448,339,449,228,229,110,254,449,339,24,110,229,261,446,255,31,25,226,359,255,446,130,226,25,449,254,450,229,230,24,253,450,254,23,24,230,450,253,451,230,231,23,252,451,253,22,23,231,451,252,452,231,232,22,256,452,252,26,22,232,256,341,452,26,232,112,453,452,341,233,112,232,413,464,414,189,190,244,463,414,464,243,244,190,441,413,286,221,56,189,414,286,413,190,189,56,441,286,442,221,222,56,258,442,286,28,56,222,442,258,443,222,223,28,257,443,258,27,28,223,444,443,259,224,29,223,257,259,443,27,223,29,259,260,444,29,224,30,445,444,260,225,30,224,260,467,445,30,225,247,342,445,467,113,247,225,250,309,458,20,238,79,459,458,309,239,79,238,290,305,392,60,166,75,289,392,305,59,75,166,460,305,328,240,99,75,290,328,305,60,75,99,376,433,401,147,177,213,435,401,433,215,213,177,250,290,309,20,79,60,392,309,290,166,60,79,411,416,376,187,147,192,433,376,416,213,192,147,341,463,453,112,233,243,464,453,463,244,243,233,453,464,357,233,128,244,465,357,464,245,244,128,412,343,465,188,245,114,357,465,343,128,114,245,437,343,399,217,174,114,412,399,343,188,114,174,363,440,360,134,131,220,344,360,440,115,220,131,456,420,399,236,174,198,437,399,420,217,198,174,456,363,420,236,198,134,360,420,363,131,134,198,361,401,288,132,58,177,435,288,401,215,177,58,353,265,383,124,156,35,372,383,265,143,35,156,255,249,339,25,110,7,390,339,249,163,7,110,261,255,448,31,228,25,339,448,255,110,25,228,14,317,13,14,13,87,312,13,317,82,87,13,317,402,312,87,82,178,311,312,402,81,178,82,402,318,311,178,81,88,310,311,318,80,88,81,318,324,310,88,80,95,415,310,324,191,95,80];
+const NT = FIDX.length/3;
+const OVAL = [10,338,297,332,284,251,389,356,454,323,361,288,397,365,379,378,400,377,152,148,176,149,150,136,172,58,132,93,234,127,162,21,54,103,67,109];
+const vEdge = new Float32Array(468).fill(1); for (const i of OVAL) vEdge[i] = 0;
+// the triangles you can see from the front, for placing the make-up
+const FRONT = [];
+for (let t = 0; t < NT; t++) {
+  const a = FIDX[t*3], b = FIDX[t*3 + 1], c = FIDX[t*3 + 2];
+  const ux = CV[b*3] - CV[a*3], uy = CV[b*3 + 1] - CV[a*3 + 1], uz = CV[b*3 + 2] - CV[a*3 + 2];
+  const vx = CV[c*3] - CV[a*3], vy = CV[c*3 + 1] - CV[a*3 + 1], vz = CV[c*3 + 2] - CV[a*3 + 2];
+  const nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx, nl = Math.hypot(nx, ny, nz) || 1;
+  if (Math.abs(nz)/nl > .25) FRONT.push(t);
+}
+// which triangle (front-most) holds the point (X, Y), and where in it
+function locate(X, Y){
+  let best = null, bz = -1e9;
+  for (const t of FRONT) {
+    const a = FIDX[t*3], b = FIDX[t*3 + 1], c = FIDX[t*3 + 2];
+    const ax = CV[a*3], ay = CV[a*3 + 1], bx = CV[b*3], by = CV[b*3 + 1], cx = CV[c*3], cy = CV[c*3 + 1];
+    const d = (by - cy)*(ax - cx) + (cx - bx)*(ay - cy); if (Math.abs(d) < 1e-9) continue;
+    const w0 = ((by - cy)*(X - cx) + (cx - bx)*(Y - cy))/d, w1 = ((cy - ay)*(X - cx) + (ax - cx)*(Y - cy))/d, w2 = 1 - w0 - w1;
+    if (w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4) continue;
+    const z = w0*CV[a*3 + 2] + w1*CV[b*3 + 2] + w2*CV[c*3 + 2];
+    if (z > bz) { bz = z; best = [t, w0, w1, w2]; }
+  }
+  return best;
+}
+
+/* ---------------- shaders ---------------- */
+const QVS = `#version 300 es
+in vec2 p; out vec2 vUv; void main(){ vUv = p*.5 + .5; gl_Position = vec4(p, 0., 1.); }`;
+const COMMON = `
+uniform sampler2D uCam, uSeg; uniform vec2 uCS, uRes; uniform float uMir, uHasSeg, uGain;
+vec2 camUV(vec2 s){ vec2 c = (s - .5)*uCS + .5; if (uMir > .5) c.x = 1. - c.x; return c; }
+float segAt(vec2 s){ return uHasSeg > .5 ? smoothstep(.28, .72, texture(uSeg, camUV(s)).r) : 1.; }
+// the camera, desaturated a little and taken to linear light
+vec3 camBase(vec3 col){ float l = dot(col, vec3(.299, .587, .114)); vec3 b = mix(vec3(l), col, .62)*uGain; return b*b; }
+float hh(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233)))*43758.5453); }
+float vn(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3. - 2.*f);
+  return mix(mix(hh(i), hh(i + vec2(1, 0)), f.x), mix(hh(i + vec2(0, 1)), hh(i + vec2(1, 1)), f.x), f.y); }
+`;
+// 1: the room goes dark; the person is lit from the side and cut by a rim of light; a beam of haze; the party far behind
+const BGFS = `#version 300 es
+precision highp float; in vec2 vUv; out vec4 o;
+${COMMON}
+uniform sampler2D uBok; uniform float uFx, uBlack, uT;
+uniform vec3 uAmb, uK, uF, uL1, uL2; uniform vec2 uFC; uniform float uFW;
+uniform vec2 uBO, uBD;
+void main(){
+  vec2 s = vec2(vUv.x, 1. - vUv.y);
+  vec3 raw = texture(uCam, camUV(s)).rgb;
+  vec3 plain = raw*raw;
+  vec3 b = camBase(raw);
+  float m = segAt(s);
+  vec2 P = s*uRes;
+  // the rim: where the person's edge faces a light
+  float e = max(2., uRes.y/260.)/uRes.y; vec2 ex = vec2(e*uRes.y/uRes.x, 0.), ey = vec2(0., e);
+  vec2 g = vec2(segAt(s + ex) - segAt(s - ex), segAt(s + ey) - segAt(s - ey));
+  float gm = length(g); vec2 nOut = -g/max(gm, 1e-4);
+  vec2 d1 = normalize(uL1.xy + 1e-4), d2 = normalize(uL2.xy + 1e-4);
+  float edge = smoothstep(.04, .5, gm);
+  float r1 = edge*pow(max(0., dot(nOut, d1)), 1.5), r2 = edge*pow(max(0., dot(nOut, d2)), 2.);
+  // a broad wash across the body from the light's side
+  vec2 fromC = (P - uFC)/max(uFW, 1.);
+  float w1 = smoothstep(-1.6, 1.2, dot(fromC, d1)), w2 = smoothstep(-1.2, 1.6, dot(fromC, d2));
+  float body = smoothstep(.0, 1., 1. - length(fromC*vec2(.55, .38))*.35);
+  vec3 lit = b*(uAmb*1.1 + uK*w1*.32*body + uF*w2*.24*body);
+  lit += (uK*r1*1.15 + uF*r2*.8)*(.35 + .65*dot(sqrt(b), vec3(.33)));
+  // the beam: from far off screen on the key light's side
+  vec2 v = P - uBO; float along = dot(v, uBD), perp = abs(v.x*uBD.y - v.y*uBD.x);
+  float wid = .16*max(along, 1.) + .02*uRes.y;
+  float beam = exp(-pow(perp/wid, 2.))*smoothstep(0., .5*uRes.y, along);
+  float haze = .55 + .9*vn(vec2(along*.006 - uT*.08, perp*.012 + uT*.03)) * vn(vec2(along*.002 + uT*.02, perp*.004));
+  vec3 beamC = uK*beam*haze*.16;
+  // the room behind: almost black, a little of itself left, and the blurred lights of the party
+  vec3 bok = texture(uBok, vUv).rgb;
+  vec3 room = b*uAmb*.35 + bok*(1. - m*.92);
+  vec3 fx = mix(room, lit, m) + beamC*(1. - m*.6);
+  vec3 c = mix(plain, fx, uFx)*(1. - uBlack);
+  o = vec4(c, 1.);
+}`;
+// 2: the face, lit by the two lights on its real surface
+const MVS = `#version 300 es
+in vec3 aPos; in vec3 aN; in float aE; out vec3 vN; out float vE;
+uniform vec2 uRes;
+void main(){ vN = aN; vE = aE; gl_Position = vec4(aPos.x/uRes.x*2. - 1., 1. - aPos.y/uRes.y*2., clamp(aPos.z, -.98, .98), 1.); }`;
+const DFS = `#version 300 es
+precision mediump float; out vec4 o; void main(){ o = vec4(0.); }`;
+const MFS = `#version 300 es
+precision highp float; in vec3 vN; in float vE; out vec4 o;
+${COMMON}
+uniform vec3 uK, uF, uL1, uL2; uniform float uFx, uBlack, uFade;
+void main(){
+  vec2 s = gl_FragCoord.xy/uRes; s.y = 1. - s.y;
+  vec3 b = camBase(texture(uCam, camUV(s)).rgb);
+  vec3 n = normalize(vN);
+  float d1 = max(0., dot(n, uL1)), d2 = max(0., dot(n, uL2));
+  vec3 H1 = normalize(uL1 + vec3(0., 0., -1.));
+  float sp = pow(max(0., dot(n, H1)), 28.);
+  vec3 add = b*(uK*pow(d1, 1.7)*1.9 + uF*pow(d2, 1.5)*1.1) + uK*sp*.12*sqrt(dot(b, vec3(.33)));
+  o = vec4(add*smoothstep(0., 1., vE)*uFx*(1. - uBlack)*uFade, 0.);
+}`;
+// 3: every little thing: flakes, glints, stones, flares, falling glitter, the party's lights
+const IVS = `#version 300 es
+in vec2 q; in vec4 iA; in vec4 iC; in vec4 iK;
+uniform vec2 uRes; out vec2 vQ; out vec4 vC; out vec4 vK;
+void main(){
+  vQ = q; vC = iC; vK = iK;
+  bool streak = iK.x > 2.5 && iK.x < 3.5;
+  vec2 h = streak ? vec2(iA.z, iA.z*iK.y) : (iK.x < .5 ? vec2(iA.z, iA.z*iK.y) : vec2(iA.z));
+  float cs = cos(iA.w), sn = sin(iA.w); vec2 o = q*h; o = vec2(o.x*cs - o.y*sn, o.x*sn + o.y*cs);
+  vec2 p = iA.xy + o;
+  gl_Position = vec4(p.x/uRes.x*2. - 1., 1. - p.y/uRes.y*2., 0., 1.);
+}`;
+const IFS = `#version 300 es
+precision highp float; in vec2 vQ; in vec4 vC; in vec4 vK; out vec4 o;
+uniform vec3 uK, uF, uL1, uL2;
+void main(){
+  float k = vK.x; vec2 q = vQ; float d = length(q);
+  if (k < .5) {                                   // a flake, as a tiny tilted chip
+    float a = (1. - smoothstep(.55, 1., max(abs(q.x)*.9 + abs(q.y)*.45, abs(q.y))))*vC.a;
+    o = vec4(vC.rgb*a, a);
+  } else if (k < 1.5) {                           // a glint: a hot core and a small cross
+    float core = exp(-d*d*10.), halo = exp(-d*d*2.5)*.18;
+    float rays = (exp(-abs(q.y)*26.) + exp(-abs(q.x)*26.))*pow(max(0., 1. - d), 3.);
+    o = vec4(vC.rgb*vC.a*(core + halo + .45*rays), 0.);
+  } else if (k < 2.5) {                           // a rhinestone: a brilliant cut, each facet catching the lights
+    float oc = max(max(abs(q.x), abs(q.y)), (abs(q.x) + abs(q.y))*.7071);
+    float a = 1. - smoothstep(.9, 1., oc);
+    vec3 gn = normalize(vec3(vK.y, vK.z, -sqrt(max(.05, 1. - vK.y*vK.y - vK.z*vK.z))));
+    float ang = atan(q.y, q.x), sec = floor((ang + 3.14159)/(3.14159/4.)), mid = (sec + .5)*(3.14159/4.) - 3.14159;
+    float ring = step(.46, oc), outer = step(.74, oc);
+    vec2 dir = vec2(cos(mid), sin(mid));
+    float tw = mod(sec, 2.) < .5 ? 1. : -1.;
+    vec3 fn = normalize(gn + vec3(dir*(.55 + .3*outer) + vec2(-dir.y, dir.x)*.25*tw*outer, 0.)*ring);
+    vec3 H1 = normalize(uL1 + vec3(0., 0., -1.)), H2 = normalize(uL2 + vec3(0., 0., -1.));
+    float s1 = pow(max(0., dot(fn, H1)), 14.), s2 = pow(max(0., dot(fn, H2)), 14.);
+    float hsh = fract(sin((sec + 1.)*(vK.w*13.17 + 1.7))*43758.5);
+    vec3 fire = .5 + .5*cos(6.2832*(hsh + ang*.12 + vec3(0., .33, .67)));
+    vec3 col = vC.rgb*(.1 + .22*hsh) + (uK*s1 + uF*s2*.8)*mix(vec3(1.), fire, .6)*2.2 + fire*vC.rgb*.08*ring;
+    float seam = exp(-pow((oc - .46)/.03, 2.)) + .6*exp(-pow((oc - .74)/.03, 2.)) + .5*exp(-pow((oc - .94)/.04, 2.));
+    col += vec3(.35)*seam*(.2 + s1 + s2);
+    o = vec4(col*a*vC.a, a*vC.a);
+  } else if (k < 3.5) {                           // a star-filter flare
+    float v = exp(-q.y*q.y*9.)*pow(max(0., 1. - abs(q.x)), 2.2);
+    o = vec4(vC.rgb*vC.a*v, 0.);
+  } else if (k < 4.5) {                           // falling glitter
+    float core = exp(-d*d*12.);
+    float rays = (exp(-abs(q.y)*20.) + exp(-abs(q.x)*20.))*pow(max(0., 1. - d), 3.)*vK.y;
+    o = vec4(vC.rgb*vC.a*(core + .5*rays), 0.);
+  } else {                                        // a blurred light far behind
+    float a = 1. - smoothstep(.88, 1., d), rim = smoothstep(.62, .96, d)*a;
+    o = vec4(vC.rgb*vC.a*(.5*a + .55*rim), 0.);
+  }
+}`;
+// 4: bloom
+const BRFS = `#version 300 es
+precision highp float; in vec2 vUv; out vec4 o; uniform sampler2D uS, uG; uniform vec2 uPx; uniform float uFx;
+void main(){ vec3 c = vec3(0.);
+  for (int i = 0; i < 4; i++) { vec2 off = vec2(i == 1 || i == 3 ? 1. : -1., i >= 2 ? 1. : -1.)*uPx;
+    vec3 sc = texture(uS, vUv + off).rgb; c += max(sc - .55, 0.)*.6*uFx + texture(uG, vUv + off).rgb*.7; }
+  o = vec4(c*.25, 1.); }`;
+const BLFS = `#version 300 es
+precision highp float; in vec2 vUv; out vec4 o; uniform sampler2D uT; uniform vec2 uDir;
+void main(){ vec3 c = texture(uT, vUv).rgb*.227;
+  c += (texture(uT, vUv + uDir*1.385).rgb + texture(uT, vUv - uDir*1.385).rgb)*.316;
+  c += (texture(uT, vUv + uDir*3.23).rgb + texture(uT, vUv - uDir*3.23).rgb)*.07;
+  o = vec4(c, 1.); }`;
+const DNFS = `#version 300 es
+precision highp float; in vec2 vUv; out vec4 o; uniform sampler2D uT; uniform vec2 uPx;
+void main(){ o = vec4((texture(uT, vUv + uPx).rgb + texture(uT, vUv - uPx).rgb + texture(uT, vUv + vec2(uPx.x, -uPx.y)).rgb + texture(uT, vUv - vec2(uPx.x, -uPx.y)).rgb)*.25, 1.); }`;
+// 5: the print
+const FINFS = `#version 300 es
+precision highp float; in vec2 vUv; out vec4 o;
+uniform sampler2D uS, uG, uB1, uB2; uniform float uFx, uT, uGrain; uniform vec2 uRes; uniform vec3 uK;
+float hh(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233)))*43758.5453); }
+void main(){
+  vec3 s = texture(uS, vUv).rgb, g = texture(uG, vUv).rgb;
+  vec3 b1 = texture(uB1, vUv).rgb, b2 = texture(uB2, vUv).rgb;
+  vec3 c = s + g + b1*.65*vec3(1., .9, .95) + b2*.55*mix(vec3(1.), uK*.6 + .4, .5);
+  vec3 tm = c*(2.51*c + .03)/(c*(2.43*c + .59) + .14);           // a filmic shoulder: hot glints roll off softly
+  vec3 lin = mix(c, tm*1.08, uFx);
+  vec3 d = sqrt(max(lin, 0.));
+  vec2 q = vUv - .5; float vig = 1. - uFx*.55*smoothstep(.25, .85, length(q*vec2(uRes.x/uRes.y, 1.)*.9));
+  d *= vig;
+  float gr = (hh(vUv*uRes + fract(uT*7.13)*91.) - .5)*.07*uGrain*uFx;
+  d += gr*(1. - d*.6);
+  o = vec4(d, 1.);
+}`;
+function sh(t, s){ const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x);
+  if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) { const m = gl.getShaderInfoLog(x); $('err').textContent = 'shader: ' + m; throw new Error(m); } return x; }
+function prog(vs, fs, attrs){ const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  attrs.forEach((a, i) => gl.bindAttribLocation(p, i, a)); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) { const m = gl.getProgramInfoLog(p); $('err').textContent = 'link: ' + m; throw new Error(m); }
+  const c = {}; return { p, u: n => (n in c) ? c[n] : (c[n] = gl.getUniformLocation(p, n)) }; }
+const PBG = prog(QVS, BGFS, ['p']), PD = prog(MVS, DFS, ['aPos', 'aN', 'aE']), PM = prog(MVS, MFS, ['aPos', 'aN', 'aE']);
+const PI = prog(IVS, IFS, ['q', 'iA', 'iC', 'iK']), PBR = prog(QVS, BRFS, ['p']), PBL = prog(QVS, BLFS, ['p']), PDN = prog(QVS, DNFS, ['p']), PFIN = prog(QVS, FINFS, ['p']);
+
+const quadVAO = gl.createVertexArray(); gl.bindVertexArray(quadVAO); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+// the face mesh
+const meshVAO = gl.createVertexArray(); gl.bindVertexArray(meshVAO);
+const mPos = new Float32Array(468*3), mNrm = new Float32Array(468*3);
+const mPosBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, mPosBuf); gl.bufferData(gl.ARRAY_BUFFER, mPos.byteLength, gl.DYNAMIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+const mNrmBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, mNrmBuf); gl.bufferData(gl.ARRAY_BUFFER, mNrm.byteLength, gl.DYNAMIC_DRAW);
+gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, vEdge, gl.STATIC_DRAW);
+gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 0, 0);
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(FIDX), gl.STATIC_DRAW);
+gl.bindVertexArray(null);
+// instanced quads
+const NI = 12000, IST = 12, inst = new Float32Array(NI*IST);
+const instVAO = gl.createVertexArray(); gl.bindVertexArray(instVAO);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+const instBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, instBuf); gl.bufferData(gl.ARRAY_BUFFER, inst.byteLength, gl.DYNAMIC_DRAW);
+for (let a = 1; a <= 3; a++) { gl.enableVertexAttribArray(a); gl.vertexAttribPointer(a, 4, gl.FLOAT, false, IST*4, (a - 1)*16); gl.vertexAttribDivisor(a, 1); }
+gl.bindVertexArray(null);
+let nInst = 0;
+function put(x, y, size, rot, r, g, b, a, kind, p1, p2, p3){
+  if (nInst >= NI) return; const o = nInst++*IST;
+  inst[o] = x; inst[o + 1] = y; inst[o + 2] = size; inst[o + 3] = rot; inst[o + 4] = r; inst[o + 5] = g; inst[o + 6] = b; inst[o + 7] = a;
+  inst[o + 8] = kind; inst[o + 9] = p1; inst[o + 10] = p2; inst[o + 11] = p3;
+}
+function drawInst(w, h){
+  if (!nInst) return;
+  gl.bindBuffer(gl.ARRAY_BUFFER, instBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, inst, 0, nInst*IST);
+  gl.useProgram(PI.p); gl.uniform2f(PI.u('uRes'), w, h);
+  gl.uniform3fv(PI.u('uK'), LK); gl.uniform3fv(PI.u('uF'), LF); gl.uniform3fv(PI.u('uL1'), L1); gl.uniform3fv(PI.u('uL2'), L2);
+  gl.bindVertexArray(instVAO); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, nInst); gl.bindVertexArray(null); nInst = 0;
+}
+
+/* ---------------- textures and targets ---------------- */
+function tex(mip){ const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mip ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); return t; }
+const camTex = tex(true); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([60, 50, 60, 255])); gl.generateMipmap(gl.TEXTURE_2D);
+const segTex = tex(false); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([255]));
+function target(w, h, depth){
+  const t = tex(false);
+  if (HALF) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+  else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  let rb = null; if (depth) { rb = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, rb); gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb); }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); return { t, f, rb, w, h };
+}
+function freeT(x){ if (!x) return; gl.deleteTexture(x.t); gl.deleteFramebuffer(x.f); if (x.rb) gl.deleteRenderbuffer(x.rb); }
+let W = 0, H = 0, TS = null, TG = null, TB = null, TQ1 = null, TQ2 = null, TE1 = null, TE2 = null;
+function resize(){ const dpr = Math.min(devicePixelRatio || 1, 2); let w = innerWidth*dpr, h = innerHeight*dpr;
+  const k = Math.min(1, Math.sqrt(1.5e6/(w*h))); w = Math.max(16, Math.round(w*k)); h = Math.max(16, Math.round(h*k));
+  if (w === W && h === H) return; W = cv.width = w; H = cv.height = h;
+  for (const x of [TS, TG, TB, TQ1, TQ2, TE1, TE2]) freeT(x);
+  TS = target(W, H, true); TG = target(W, H, false); TB = target(W >> 1, H >> 1, false);
+  const qw = Math.max(4, Math.ceil(W/4)), qh = Math.max(4, Math.ceil(H/4)), ew = Math.max(2, Math.ceil(W/16)), eh = Math.max(2, Math.ceil(H/16));
+  TQ1 = target(qw, qh); TQ2 = target(qw, qh); TE1 = target(ew, eh); TE2 = target(ew, eh); }
+addEventListener('resize', resize); resize();
+
+/* ---------------- camera ---------------- */
+let facing = 'user', stream = null, camOK = false, lastCamT = -1;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+const mirrored = () => facing === 'user';
+function camScale(){ const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, sa = W/H, va = vw/vh; return sa < va ? [sa/va, 1] : [1, va/sa]; }
+
+/* ---------------- models ---------------- */
+let fl = null, seg = null, modelFailed = false, lastVT = -1, lastTs = 0, segTick = 0, hasSeg = false;
+const LM = new Float32Array(468*3); let lmOK = false, lmSeen = -1e9, lmInit = false, obsN = 0;
+async function initModels(){
+  try {
+    const V = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+    const fs = await V.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    const fo = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task', delegate: d },
+      runningMode: 'VIDEO', numFaces: 1 });
+    try { fl = await V.FaceLandmarker.createFromOptions(fs, fo('GPU')); } catch (e) { fl = await V.FaceLandmarker.createFromOptions(fs, fo('CPU')); }
+    const so = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite', delegate: d },
+      runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false });
+    try { seg = await V.ImageSegmenter.createFromOptions(fs, so('GPU')); } catch (e) { try { seg = await V.ImageSegmenter.createFromOptions(fs, so('CPU')); } catch (e2) { seg = null; } }
+    say(fx ? '首を振るとラメが光ります。' : '顔を映して、下の「✦ ラメをのせる」を押してください。', 7000);
+  } catch (e) { console.warn(e); modelFailed = true; say('顔の検出を読み込めませんでした（ネット接続を確認）。\n光と暗がりだけを映します。', 10000); }
+}
+let segU8 = null;
+function ingestMask(data, w, h){
+  if (!data || !(w > 0) || !(h > 0) || w*h > 4e6 || data.length < w*h) return;
+  if (!segU8 || segU8.length !== w*h) segU8 = new Uint8Array(w*h);
+  for (let i = 0, n = w*h; i < n; i++) { const m = data[i]; segU8[i] = m >= 0 ? (m > 1 ? 255 : m*255) : 0; }
+  gl.bindTexture(gl.TEXTURE_2D, segTex); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, segU8); hasSeg = true;
+}
+function detect(now){
+  if (!camOK || vid.readyState < 2 || vid.currentTime === lastVT) return false;
+  lastVT = vid.currentTime; const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts;
+  if (seg && (segTick++ % 2 === 0)) {
+    try { seg.segmentForVideo(vid, ts, r => { const ms = r && r.confidenceMasks; if (!ms || !ms.length) return; const mk = ms[ms.length - 1];
+      try { ingestMask(mk.getAsFloat32Array(), mk.width, mk.height); } catch (e) {} }); } catch (e) {}
+  }
+  if (!fl) return false;
+  let r = null; try { r = fl.detectForVideo(vid, ts); } catch (e) { return false; }
+  const lm = r && r.faceLandmarks && r.faceLandmarks[0];
+  if (!Array.isArray(lm) || lm.length < 468) { lmOK = false; return false; }
+  for (let i = 0; i < 468; i++) { const p = lm[i]; if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z) || Math.abs(p.x) > 4 || Math.abs(p.y) > 4) { lmOK = false; return false; } }
+  // ease a little: quick when the head moves, steady when it is still
+  let mv = 0; if (lmInit) for (const i of [1, 10, 152, 234, 454]) mv = Math.max(mv, Math.hypot(lm[i].x - LM[i*3], lm[i].y - LM[i*3 + 1]));
+  const k = !lmInit ? 1 : Math.min(1, .5 + mv*80);
+  for (let i = 0; i < 468; i++) { const p = lm[i]; LM[i*3] += (p.x - LM[i*3])*k; LM[i*3 + 1] += (p.y - LM[i*3 + 1])*k; LM[i*3 + 2] += (p.z - LM[i*3 + 2])*k; }
+  lmInit = true; lmOK = true; lmSeen = now; obsN++;
+  return true;
+}
+
+/* ---------------- the looks ---------------- */
+// lights: ambient, key, fill. flakes: colour, how much rainbow in a glint. stones: tint
+const LOOKS = [
+  { id: 'LARMES', jp: '涙', amb: [.12, .05, .2], K: [1.0, .22, .72], F: [.14, .6, .98], flake: [.86, .88, .96], holo: .7, stone: [.85, .9, 1.0], tear: [.9, .92, 1.0], bok: [[1, .25, .7], [.2, .5, 1], [.6, .3, 1]] },
+  { id: 'CRYSTAL', jp: '石', amb: [.06, .06, .2], K: [.78, .72, 1.0], F: [.18, .32, 1.0], flake: [.74, .62, 1.0], holo: .35, stone: [.8, .86, 1.0], tear: [.8, .82, 1.0], bok: [[.6, .55, 1], [.2, .35, 1], [.9, .8, 1]] },
+  { id: 'OR', jp: '金', amb: [.1, .055, .07], K: [1.0, .6, .28], F: [.06, .46, .52], flake: [1.0, .74, .34], holo: 0, stone: [1.0, .8, .45], tear: [1.0, .78, .4], bok: [[1, .55, .2], [.1, .5, .5], [1, .8, .5]] },
+  { id: 'NOIR', jp: '黒', amb: [.07, .02, .03], K: [1.0, .1, .09], F: [.75, .78, .9], flake: [.05, .045, .06], holo: 0, stone: [1.0, .12, .14], tear: [.07, .06, .08], bok: [[1, .1, .1], [.7, .7, .8], [.6, .05, .1]] },
+];
+let lookI = 0;
+const EX = 3.15, EY = 2.62, EW = 1.3;
+const lidLow = u => EY - .33*(1 - u*u), lidUp = u => EY + .34*(1 - u*u);
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+let rnd = Math.random;
+function gauss(){ let u = 0, v = 0; while (u === 0) u = rnd(); v = rnd(); return Math.sqrt(-2*Math.log(u))*Math.cos(6.2832*v); }
+// a flake: where it sits on the mesh, which way it is tilted, how big, what it is
+const MAXF = 5200;
+const F = []; for (let i = 0; i < MAXF; i++) F.push({ t: 0, b0: 0, b1: 0, b2: 0, rx: 0, ry: 0, size: 0, kind: 0, hue: 0, rev: 0, att: 1, s: 0, side: 1, pI: 0, sx: 0, sy: 0, vis: 0, col: [1, 1, 1], seed: 0, rot: 0, asp: 1 });
+let nF = 0;
+function addFlake(X, Y, kind, size, col, extra){
+  if (nF >= MAXF) return null; const hit = locate(X, Y); if (!hit) return null;
+  const f = F[nF++]; f.t = hit[0]; f.b0 = hit[1]; f.b1 = hit[2]; f.b2 = hit[3];
+  const sp = kind === 1 ? .12 : .62;
+  f.rx = gauss()*sp; f.ry = gauss()*sp; f.size = size; f.kind = kind; f.hue = rnd(); f.att = 1; f.pI = 0; f.vis = 0;
+  f.col[0] = col[0]; f.col[1] = col[1]; f.col[2] = col[2]; f.seed = rnd()*10; f.rot = rnd()*6.283; f.asp = .45 + rnd()*.55;
+  f.side = X < 0 ? -1 : 1; f.rev = Math.hypot(Math.abs(X) - EX, Y - EY); f.s = 0;
+  if (extra) Object.assign(f, extra);
+  return f;
+}
+// scatter n flakes in a box, each kept with the probability dens(X, Y), mirrored to both eyes
+function scatter(n, x0, x1, y0, y1, dens, kind, size, col, sizeVar){
+  let made = 0, tries = 0;
+  while (made < n && tries < n*40) { tries++;
+    const X = x0 + (x1 - x0)*rnd(), Y = y0 + (y1 - y0)*rnd(); const d = dens(X, Y); if (d <= 0 || rnd() > d) continue;
+    const side = made % 2 ? 1 : -1;
+    if (addFlake(X*side, Y, kind, size*(1 + (sizeVar || .5)*(rnd() - .5)), col)) made++; }
+}
+function stone(X, Y, size, col){ for (const side of [-1, 1]) addFlake(X*side, Y, 1, size*1.55, col); }
+// the tear: a path down the cheek from under the eye
+const TEARN = 64, tearPath = [[], []], TEARS = [{ side: -1, lag: 0 }, { side: 1, lag: .35 }];
+function buildTearPaths(){
+  for (let k = 0; k < 2; k++) {
+    const s = TEARS[k].side, pts = [[EX - .22, 2.16], [EX - .3, 1.55], [EX - .36, .8], [EX - .35, .05], [EX - .3, -.8], [EX - .22, -1.7], [EX - .14, -2.65], [EX - .08, -3.5]];
+    tearPath[k].length = 0;
+    for (let i = 0; i < TEARN; i++) {
+      const u = i/(TEARN - 1)*(pts.length - 1), j = Math.min(pts.length - 2, Math.floor(u)), f = u - j;
+      const X = (pts[j][0] + (pts[j + 1][0] - pts[j][0])*f + .06*Math.sin(u*2.1))*s, Y = pts[j][1] + (pts[j + 1][1] - pts[j][1])*f;
+      tearPath[k].push({ X, Y, hit: locate(X, Y) });
+    }
+  }
+}
+buildTearPaths();
+let amt = 1, tearOn = true;
+function buildLook(i){
+  nF = 0; const L = LOOKS[i], fc = L.flake, sc = L.stone;
+  const A = amt;
+  const band = (X, Y) => { const u = (X - EX)/EW; if (Math.abs(u) > 1.12) return 0; const dep = lidLow(clamp(u, -1, 1)) - .08 - Y; if (dep < 0) return 0;
+    return Math.exp(-dep/(.32 + .22*(1 - u*u)))*(1 - .25*Math.abs(u)); };
+  const lid = (X, Y) => { const u = (X - EX)/(EW*1.05); if (Math.abs(u) > 1) return 0; const up = lidUp(u) + .02, dep = Y - up; if (dep < 0) return 0; return dep < .55 - .25*u*u ? 1 : 0; };
+  if (L.id === 'LARMES') {
+    scatter(2300*A, 1.5, 4.9, .6, 2.7, band, 0, .085, fc);
+    scatter(520*A, 1.6, 4.8, 2.7, 3.8, (X, Y) => lid(X, Y)*.75, 0, .07, fc);
+    stone(1.72, 2.45, .2, sc); stone(4.3, 2.12, .13, sc); stone(3.75, 1.86, .1, sc); stone(2.6, 1.84, .085, sc);
+  } else if (L.id === 'CRYSTAL') {
+    const arc = [[1.95, 1.98], [2.55, 1.78], [3.15, 1.7], [3.75, 1.76], [4.3, 1.98], [4.8, 2.36], [5.2, 2.86], [5.5, 3.42], [5.7, 4.0]];
+    arc.forEach((p, j) => stone(p[0], p[1], .1 + .02*j, sc));
+    [[4.75, 4.62], [5.2, 4.4], [5.55, 4.75]].forEach((p, j) => stone(p[0], p[1], .09 + .02*j, sc));
+    stone(1.7, 2.48, .16, sc);
+    scatter(800*A, 1.6, 4.9, 2.7, 3.9, lid, 0, .065, fc);
+    scatter(700*A, 1.6, 6.0, 1.2, 4.3, (X, Y) => { let d = 9; for (let j = 0; j < arc.length - 1; j++) { const a = arc[j], b = arc[j + 1], vx = b[0] - a[0], vy = b[1] - a[1];
+      const t = clamp(((X - a[0])*vx + (Y - a[1])*vy)/(vx*vx + vy*vy), 0, 1); d = Math.min(d, Math.hypot(X - a[0] - vx*t, Y - a[1] - vy*t)); } return Math.exp(-d*d/.05)*.9; }, 0, .06, fc);
+  } else if (L.id === 'OR') {
+    const cyl = X => 1.1 + .28*(X/5)*(X/5);
+    scatter(760*A, 0, 5.4, -.2, 2.6, (X, Y) => (X < 5.3 ? 1 : 0)*Math.exp(-Math.pow((Y - cyl(X))/.42, 2))*(X < 1.2 ? .8 : X < 2.2 ? .45 : 1), 0, .16, fc, 1.1);
+    scatter(700*A, 1.6, 4.8, 2.7, 3.8, lid, 0, .075, fc);
+    scatter(240*A, 0, 1.0, 1.6, 4.6, (X, Y) => .5*Math.exp(-X*X/.25), 0, .12, fc, 1);
+    stone(4.6, 2.8, .17, sc); stone(1.72, 2.46, .12, sc);
+  } else {
+    const wing = (X, Y) => { if (lid(X, Y) > 0) return 1;
+      // the flick: from the outer corner up and out
+      const ax = 4.3, ay = 2.55, bx = 6.25, by = 3.95, cx = 4.55, cy = 3.35;
+      const d = (by - cy)*(ax - cx) + (cx - bx)*(ay - cy), w0 = ((by - cy)*(X - cx) + (cx - bx)*(Y - cy))/d, w1 = ((cy - ay)*(X - cx) + (ax - cx)*(Y - cy))/d;
+      return (w0 >= 0 && w1 >= 0 && w0 + w1 <= 1) ? 1 : 0; };
+    scatter(1800*A, 1.6, 6.3, 2.5, 4.0, wing, 0, .07, fc);
+    scatter(380*A, 1.6, 4.8, 1.4, 2.6, (X, Y) => band(X, Y)*.8, 0, .06, fc);
+    stone(6.05, 3.82, .15, sc); stone(1.7, 2.46, .17, sc); stone(4.42, 2.2, .1, sc); stone(5.4, 3.4, .1, sc);
+  }
+  // the tears: flakes that wait along the path, shown as the tear runs down
+  if (tearOn) for (let k = 0; k < 2; k++) {
+    const path = tearPath[k], n = k === 0 ? 320 : 220;
+    for (let j = 0; j < n; j++) {
+      const s = Math.pow(rnd(), .85), u = s*(TEARN - 1), a = Math.min(TEARN - 2, Math.floor(u)), f = u - a;
+      const X = path[a].X + (path[a + 1].X - path[a].X)*f, Y = path[a].Y + (path[a + 1].Y - path[a].Y)*f;
+      const w = .07 + .07*s; addFlake(X + gauss()*w, Y + gauss()*w*.4, 2, .07, L.tear, { s, side: TEARS[k].side, rev: 0 });
+    }
+  }
+  for (let j = 0; j < nF; j++) if (F[j].kind === 1) { F[j].rx = gauss()*.3; F[j].ry = gauss()*.3; }
+}
+
+/* ---------------- per frame: the face in screen pixels, its normals ---------------- */
+const P = new Float32Array(468*3), TN = new Float32Array(NT*3), TT = new Float32Array(NT*3), VN = new Float32Array(468*3);
+let fw = 300, fcx = 0, fcy = 0, yaw = 0, pitch = 0, faceSeen = false;
+function facePixels(csx, csy, mir){
+  for (let i = 0; i < 468; i++) {
+    const x = mir ? 1 - LM[i*3] : LM[i*3];
+    P[i*3] = ((x - .5)/csx + .5)*W; P[i*3 + 1] = ((LM[i*3 + 1] - .5)/csy + .5)*H; P[i*3 + 2] = LM[i*3 + 2]*W/csx;
+  }
+  let sz = 0;
+  for (let t = 0; t < NT; t++) {
+    const a = FIDX[t*3]*3, b = FIDX[t*3 + 1]*3, c = FIDX[t*3 + 2]*3;
+    const ux = P[b] - P[a], uy = P[b + 1] - P[a + 1], uz = P[b + 2] - P[a + 2], vx = P[c] - P[a], vy = P[c + 1] - P[a + 1], vz = P[c + 2] - P[a + 2];
+    const nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx;
+    TN[t*3] = nx; TN[t*3 + 1] = ny; TN[t*3 + 2] = nz; sz += nz;
+    const ul = Math.hypot(ux, uy, uz) || 1; TT[t*3] = ux/ul; TT[t*3 + 1] = uy/ul; TT[t*3 + 2] = uz/ul;
+  }
+  const sg = sz > 0 ? -1 : 1;           // the face looks at the camera: normals point toward it (z < 0)
+  VN.fill(0);
+  for (let t = 0; t < NT; t++) {
+    const nx = TN[t*3]*sg, ny = TN[t*3 + 1]*sg, nz = TN[t*3 + 2]*sg;
+    for (let k = 0; k < 3; k++) { const v = FIDX[t*3 + k]*3; VN[v] += nx; VN[v + 1] += ny; VN[v + 2] += nz; }
+    const l = Math.hypot(nx, ny, nz) || 1; TN[t*3] = nx/l; TN[t*3 + 1] = ny/l; TN[t*3 + 2] = nz/l;
+  }
+  for (let i = 0; i < 468; i++) { const l = Math.hypot(VN[i*3], VN[i*3 + 1], VN[i*3 + 2]) || 1; mNrm[i*3] = VN[i*3]/l; mNrm[i*3 + 1] = VN[i*3 + 1]/l; mNrm[i*3 + 2] = VN[i*3 + 2]/l;
+    mPos[i*3] = P[i*3]; mPos[i*3 + 1] = P[i*3 + 1]; mPos[i*3 + 2] = LM[i*3 + 2]*1.5/csx; }
+  fw = Math.max(20, Math.hypot(P[454*3] - P[234*3], P[454*3 + 1] - P[234*3 + 1], P[454*3 + 2] - P[234*3 + 2]));
+  fcx = P[6*3]; fcy = P[6*3 + 1];
+  const mx = (P[234*3] + P[454*3])*.5, my = (P[10*3 + 1] + P[152*3 + 1])*.5;
+  yaw = (P[1*3] - mx)/fw; pitch = (P[1*3 + 1] - my)/fw;
+}
+
+/* ---------------- falling glitter ---------------- */
+const NP = 3000, pX = new Float32Array(NP), pY = new Float32Array(NP), pVX = new Float32Array(NP), pVY = new Float32Array(NP), pLife = new Float32Array(NP),
+  pAge = new Float32Array(NP), pSz = new Float32Array(NP), pR = new Float32Array(NP), pG = new Float32Array(NP), pB = new Float32Array(NP), pPh = new Float32Array(NP), pSp = new Float32Array(NP);
+let pHead = 0, pAlive = 0;
+function spawn(x, y, vx, vy, sz, r, g, b){
+  const i = pHead; pHead = (pHead + 1) % NP;
+  pX[i] = x; pY[i] = y; pVX[i] = vx; pVY[i] = vy; pLife[i] = 2.4 + rnd()*3.2; pAge[i] = 0; pSz[i] = sz; pR[i] = r; pG[i] = g; pB[i] = b;
+  pPh[i] = rnd()*6.283; pSp[i] = 4 + rnd()*14;
+}
+
+/* ---------------- sound: the club through the wall, the glitter ---------------- */
+let AC = null, master = null, recDest = null, sndOn = true, club = null, clubLP = null, rustleG = null, nextBeat = 0, beatN = 0;
+const BPM = 118, SPB = 60/BPM;
+function initAudio(){
+  AC = new (window.AudioContext || window.webkitAudioContext)();
+  master = AC.createGain(); master.gain.value = .9; const comp = AC.createDynamicsCompressor(); comp.threshold.value = -18; comp.ratio.value = 3;
+  master.connect(comp); comp.connect(AC.destination); recDest = AC.createMediaStreamDestination(); comp.connect(recDest);
+  club = AC.createGain(); club.gain.value = 0; clubLP = AC.createBiquadFilter(); clubLP.type = 'lowpass'; clubLP.frequency.value = 300; clubLP.Q.value = .9;
+  club.connect(clubLP); clubLP.connect(master);
+  // a chord held somewhere in the next room
+  const pad = AC.createGain(); pad.gain.value = .05; pad.connect(club);
+  for (const [f, d] of [[110, -6], [130.81, 5], [164.81, -4], [196, 7], [246.94, -8]]) { const o = AC.createOscillator(); o.type = 'sawtooth'; o.frequency.value = f; o.detune.value = d; o.connect(pad); o.start(); }
+  // the rustle of glitter coming off
+  const nb = AC.createBuffer(1, AC.sampleRate*2, AC.sampleRate), nd = nb.getChannelData(0); for (let i = 0; i < nd.length; i++) nd[i] = (Math.random()*2 - 1)*(Math.random() < .2 ? 1 : .15);
+  const ns = AC.createBufferSource(); ns.buffer = nb; ns.loop = true; const hp = AC.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 5200;
+  rustleG = AC.createGain(); rustleG.gain.value = 0; ns.connect(hp); hp.connect(rustleG); rustleG.connect(master); ns.start();
+  nextBeat = AC.currentTime + .1;
+}
+function kick(t){
+  const o = AC.createOscillator(), g = AC.createGain(); o.frequency.setValueAtTime(130, t); o.frequency.exponentialRampToValueAtTime(42, t + .13);
+  g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(.95, t + .005); g.gain.exponentialRampToValueAtTime(.001, t + .42);
+  o.connect(g); g.connect(club); o.start(t); o.stop(t + .45);
+  if (beatN % 2 === 1) { const b = AC.createOscillator(), bg = AC.createGain(); b.type = 'sawtooth'; b.frequency.value = beatN % 8 < 4 ? 55 : 49;
+    bg.gain.setValueAtTime(0, t + SPB*.5); bg.gain.linearRampToValueAtTime(.3, t + SPB*.5 + .01); bg.gain.exponentialRampToValueAtTime(.001, t + SPB*.5 + .22);
+    b.connect(bg); bg.connect(club); b.start(t + SPB*.5); b.stop(t + SPB*.5 + .25); }
+}
+const PENTA = [1567.98, 1760, 2093, 2349.3, 2637, 3136, 3520, 4186];
+let pingBucket = 0;
+function ping(x, amp){
+  if (!AC || !sndOn || pingBucket < 1) return; pingBucket -= 1;
+  const t = AC.currentTime + rnd()*.02, f = PENTA[Math.floor(rnd()*PENTA.length)];
+  const o = AC.createOscillator(), g = AC.createGain(); o.frequency.value = f; o.type = 'sine';
+  const pn = AC.createStereoPanner ? AC.createStereoPanner() : null;
+  g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(.03*Math.min(1.5, amp), t + .003); g.gain.exponentialRampToValueAtTime(.0005, t + .25 + rnd()*.5);
+  o.connect(g); if (pn) { pn.pan.value = clamp(x*2 - 1, -1, 1)*.8; g.connect(pn); pn.connect(master); } else g.connect(master);
+  o.start(t); o.stop(t + .9);
+}
+function audioTick(dt){
+  if (!AC) return;
+  pingBucket = Math.min(4, pingBucket + dt*16);
+  const t = AC.currentTime;
+  while (nextBeat < t + .15) { kick(nextBeat); nextBeat += SPB; beatN++; }
+  club.gain.setTargetAtTime(sndOn ? .55*(.35 + .65*fxMix) : 0, t, .3);
+}
+function doorOpen(){ if (!AC || !clubLP) return; const t = AC.currentTime; clubLP.frequency.cancelScheduledValues(t); clubLP.frequency.setValueAtTime(clubLP.frequency.value, t);
+  clubLP.frequency.exponentialRampToValueAtTime(2400, t + .25); clubLP.frequency.setTargetAtTime(300, t + .9, .5); }
+function beatPhase(){ if (!AC) return (performance.now()/1000/SPB) % 1; return ((AC.currentTime - (nextBeat - SPB*beatN))/SPB) % 1; }
+
+/* ---------------- state ---------------- */
+let fx = false, fxMix = 0, black = 0, swT = 99, sweep = 0, revealR = 99, T = 0, frameN = 0, last = performance.now(), shotReq = false;
+let energy = 0, lastObsT = 0, lastNoseX = 0, lastNoseY = 0, lastYaw = 0, lastPitch = 0, velX = 0, velY = 0, haveLast = false;
+let tearP = 0, stillT = 0, orbitK = 1, starK = 1, grainK = 1, theta = .4, faceFade = 0, detachAcc = 0, shimmer = 0;
+const L1 = new Float32Array(3), L2 = new Float32Array(3); let LK = new Float32Array(3), LF = new Float32Array(3); const AMB = new Float32Array(3);
+const curK = [1, .22, .72], curF = [.14, .6, .98], curA = [.12, .05, .2];
+const E_STILL = .14, E_SHAKE = 1.05;
+buildLook(lookI);
+
+function blowAll(frac){ // everything on the face comes off into the air
+  if (!faceSeen) return;
+  for (let j = 0; j < nF; j++) { const f = F[j]; if (f.kind === 1 || f.vis < .05 || f.att < .1) continue; if (rnd() > frac) continue;
+    spawn(f.sx, f.sy, velX*.4 + gauss()*fw*.8, velY*.3 - fw*(.2 + rnd()*.8), Math.max(1, f.size*fw/15.3*1.1), f.col[0], f.col[1], f.col[2]); f.att = 0; }
+}
+function setFx(on){
+  if (on === fx) return; fx = on; swT = 0;
+  if (on) { revealR = -1; sweep = 1; doorOpen(); say(''); setTimeout(() => { if (fx && !statusEl.textContent) say('首を振るとラメが光る。じっとしていると涙がこぼれる。\n画面をタップで次の顔へ。', 6000); }, 1800); }
+  else { blowAll(1); if (AC && rustleG && sndOn) { const t = AC.currentTime; rustleG.gain.setTargetAtTime(.09, t, .02); rustleG.gain.setTargetAtTime(0, t + .5, .4); } }
+  $('fx').textContent = on ? '素顔にもどす' : '✦ ラメをのせる'; $('fx').classList.toggle('glow', !on);
+}
+function nextLook(){
+  if (fx) blowAll(.5);
+  lookI = (lookI + 1) % LOOKS.length; buildLook(lookI); revealR = -1; tearP = 0; stillT = 0;
+  const L = LOOKS[lookI]; $('look').textContent = L.jp; $('brand').innerHTML = 'RAME<small>' + L.id + ' ／ ' + L.jp + '</small>';
+}
+
+/* ---------------- loop ---------------- */
+const TOP = 34, topI = new Float32Array(TOP), topJ = new Int32Array(TOP);
+function frame(now){
+  requestAnimationFrame(frame);
+  const dt = Math.min(.1, Math.max(.001, (now - last)/1000)); last = now; T += dt; frameN++; resize();
+  const newFrame = camOK && vid.readyState >= 2 && vid.currentTime !== lastCamT;
+  if (newFrame) { lastCamT = vid.currentTime; gl.bindTexture(gl.TEXTURE_2D, camTex);
+    try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, vid); gl.generateMipmap(gl.TEXTURE_2D); } catch (e) {} }
+  const gotObs = detect(now);
+  const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, [csx, csy] = camScale(), mir = mirrored();
+  const faceOn = lmOK && now - lmSeen < 400;
+  if (lmInit) facePixels(csx, csy, mir);
+  faceSeen = faceOn;
+  faceFade += ((faceOn ? 1 : 0) - faceFade)*Math.min(1, dt*(faceOn ? 6 : 2.5));
+
+  // how much the head moves: measured between observations, in face widths a second
+  if (gotObs && faceOn) {
+    const tObs = now/1000;
+    if (haveLast) { const d = tObs - lastObsT;
+      if (d > 1e-3 && d < .6) {
+        const nx = P[3], ny = P[4];
+        const vx = (nx - lastNoseX)/d, vy = (ny - lastNoseY)/d;
+        velX += (vx - velX)*.5; velY += (vy - velY)*.5;
+        const v = Math.hypot(vx, vy)/fw + (Math.abs(yaw - lastYaw) + Math.abs(pitch - lastPitch))/d*1.6;
+        energy += (v - energy)*(1 - Math.exp(-d*5));
+      } else { velX = velY = 0; energy *= .5; } }
+    lastObsT = tObs; lastNoseX = P[3]; lastNoseY = P[4]; lastYaw = yaw; lastPitch = pitch; haveLast = true;
+  } else if (!faceOn) { haveLast = false; velX = velY = 0; energy *= Math.exp(-dt*4); stillT = 0; }
+
+  // the transition
+  swT += dt;
+  if (fx) { black = swT < .22 ? swT/.22 : Math.max(0, 1 - (swT - .38)/.45); fxMix = swT < .3 ? 0 : 1;
+    sweep = swT < .38 ? 1 : Math.max(0, 1 - (swT - .38)/1.1); sweep = sweep*sweep*(3 - 2*sweep); }
+  else { black = 0; fxMix = Math.max(0, fxMix - dt*1.4); sweep = 0; }
+  if (revealR < 12 && (fx ? swT > .55 : false)) revealR += dt*7; else if (!fx) revealR = 99;
+  if (fx && revealR > 11) revealR = 99;
+
+  // the lights: they drift slowly round; the beat breathes in them
+  theta += dt*.32*orbitK;
+  const L = LOOKS[lookI], kk = 1 - Math.exp(-dt*2.5);
+  for (let c = 0; c < 3; c++) { curK[c] += (L.K[c] - curK[c])*kk; curF[c] += (L.F[c] - curF[c])*kk; curA[c] += (L.amb[c] - curA[c])*kk; }
+  const bp = beatPhase(), pulse = 1 + .1*Math.exp(-bp*7)*fxMix;
+  for (let c = 0; c < 3; c++) { LK[c] = curK[c]*pulse; LF[c] = curF[c]; AMB[c] = curA[c]; }
+  { let x = -.84 + .3*Math.sin(theta) + sweep*1.9, y = -.38 + .14*Math.cos(theta*1.3), z = -.46; const l = Math.hypot(x, y, z); L1[0] = x/l; L1[1] = y/l; L1[2] = z/l;
+    x = .9 - .15*Math.sin(theta*.8); y = .02 + .1*Math.sin(theta*.6); z = -.4; const l2 = Math.hypot(x, y, z); L2[0] = x/l2; L2[1] = y/l2; L2[2] = z/l2; }
+
+  // still → a tear; shaking → the glitter flies
+  const show = fxMix*faceFade;
+  if (faceOn && fx && revealR > 10) {
+    if (energy < E_STILL) stillT += dt; else stillT = Math.max(0, stillT - dt*3);
+    if (stillT > 1.2 && tearOn) tearP = Math.min(1.25, tearP + dt*.11*(1 + .6*tearP));
+  }
+  const shaking = faceOn && fx && energy > E_SHAKE;
+  let detached = 0;
+
+  // render 0: the party's lights, far behind
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, TB.f); gl.viewport(0, 0, TB.w, TB.h); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  {
+    nInst = 0;
+    const hb = TB.h, wb = TB.w, sm = Math.min(wb, hb);
+    for (let i = 0; i < 18; i++) {
+      const sx = ((i*.618034 + .07) % 1), sy = ((i*.381966*1.7 + .13) % 1);
+      const x = (sx + .02*Math.sin(T*.11 + i*2.1))*wb, y = (sy*.85 + .03*Math.sin(T*.09 + i))*hb;
+      const c = L.bok[i % 3], fl_ = .55 + .45*Math.sin(T*(.4 + .13*(i % 5)) + i*1.7);
+      put(x, y, sm*(.03 + .06*((i*7) % 5)/4), 0, c[0], c[1], c[2], .1*fl_*(i % 4 === 0 ? pulse : 1), 5, 0, 0, 0);
+    }
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); drawInst(wb, hb); gl.disable(gl.BLEND);
+  }
+
+  // ---- the flakes ----
+  const H1x = L1[0], H1y = L1[1], H1z = L1[2] - 1, h1l = Math.hypot(H1x, H1y, H1z), h1x = H1x/h1l, h1y = H1y/h1l, h1z = H1z/h1l;
+  const H2x = L2[0], H2y = L2[1], H2z = L2[2] - 1, h2l = Math.hypot(H2x, H2y, H2z), h2x = H2x/h2l, h2y = H2y/h2l, h2z = H2z/h2l;
+  const ppc = fw/15.3;          // pixels per face centimetre
+  const holo = L.holo;
+  for (let j = 0; j < TOP; j++) { topI[j] = 0; topJ[j] = -1; }
+  let crossings = 0, sumX = 0;
+  // pass A (into the scene): the flakes' bodies and the stones
+  nInst = 0;
+  if (lmInit && show > .003) {
+    for (let j = 0; j < nF; j++) {
+      const f = F[j], t = f.t, a = FIDX[t*3]*3, b = FIDX[t*3 + 1]*3, c = FIDX[t*3 + 2]*3;
+      const x = P[a]*f.b0 + P[b]*f.b1 + P[c]*f.b2, y = P[a + 1]*f.b0 + P[b + 1]*f.b1 + P[c + 1]*f.b2;
+      f.sx = x; f.sy = y;
+      const nx = TN[t*3], ny = TN[t*3 + 1], nz = TN[t*3 + 2], face = -nz;
+      let vis = clamp((face - .12)/.2, 0, 1)*show;
+      if (revealR < 50) vis *= clamp((revealR - f.rev)/.5, 0, 1);
+      if (f.kind === 2) { const k = f.side < 0 ? 0 : 1, p = tearP - TEARS[k].lag*.6; vis *= clamp((p - f.s)/.035, 0, 1); }
+      // shaking: loose glitter comes away
+      if (f.kind !== 1) {
+        if (shaking && f.att > .5 && vis > .3 && rnd() < dt*(energy - E_SHAKE)*1.4) {
+          spawn(x, y, velX*.6 + gauss()*fw*.8, velY*.4 - fw*(.2 + rnd()*.8), Math.max(1, f.size*ppc*1.1), f.col[0], f.col[1], f.col[2]); f.att = 0; detached++; }
+        else if (!shaking && energy < .6) f.att = Math.min(1, f.att + dt/3.5);
+      }
+      vis *= f.kind === 1 ? 1 : f.att*f.att;
+      f.vis = vis;
+      if (vis < .01) { f.pI = 0; continue; }
+      // the flake's own tilt on its triangle
+      const tx = TT[t*3], ty = TT[t*3 + 1], tz = TT[t*3 + 2];
+      const bx = ny*tz - nz*ty, by = nz*tx - nx*tz, bz = nx*ty - ny*tx;
+      let mx = nx + tx*f.rx + bx*f.ry, my = ny + ty*f.rx + by*f.ry, mz = nz + tz*f.rx + bz*f.ry; const ml = Math.hypot(mx, my, mz) || 1; mx /= ml; my /= ml; mz /= ml;
+      const sh1 = Math.max(0, mx*h1x + my*h1y + mz*h1z), sh2 = Math.max(0, mx*h2x + my*h2y + mz*h2z);
+      const d1 = Math.max(0, nx*L1[0] + ny*L1[1] + nz*L1[2]), d2 = Math.max(0, nx*L2[0] + ny*L2[1] + nz*L2[2]);
+      const isStone = f.kind === 1, shin = isStone ? 14 : 240;
+      let I1 = Math.pow(sh1, shin), I2 = Math.pow(sh2, shin)*.7;
+      if (revealR < 50) { const fr = revealR - f.rev; I1 += .9*Math.exp(-fr*fr*4)*(.3 + .7*rnd()); }
+      const I = (I1 + I2)*vis;
+      const sz = f.size*ppc;
+      if (isStone) {
+        put(x, y, sz, f.rot*.2, f.col[0], f.col[1], f.col[2], vis, 2, mx, my, f.seed);
+      } else {
+        // the body of the flake: lit a little by both lights
+        const amb = .18, lr = AMB[0] + LK[0]*d1*.55 + LF[0]*d2*.35 + amb*.1, lg = AMB[1] + LK[1]*d1*.55 + LF[1]*d2*.35 + amb*.1, lb = AMB[2] + LK[2]*d1*.55 + LF[2]*d2*.35 + amb*.1;
+        put(x, y, Math.max(.8, sz), f.rot, f.col[0]*lr*1.4, f.col[1]*lg*1.4, f.col[2]*lb*1.4, vis*.9, 0, f.asp, 0, 0);
+      }
+      // the brightest go on the list for star flares
+      const rank = I*(isStone ? 2.2 : 1);
+      if (rank > topI[TOP - 1]) { let k = TOP - 1; while (k > 0 && topI[k - 1] < rank) { topI[k] = topI[k - 1]; topJ[k] = topJ[k - 1]; k--; } topI[k] = rank; topJ[k] = j; }
+      if (I > .55 && f.pI <= .55) { crossings++; sumX += x/W; }
+      f.pI = I;
+    }
+  }
+
+  // render 1: the room, the person, the beam
+  gl.bindFramebuffer(gl.FRAMEBUFFER, TS.f); gl.viewport(0, 0, W, H);
+  gl.useProgram(PBG.p); let u = PBG.u; gl.bindVertexArray(quadVAO);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, camTex); gl.uniform1i(u('uCam'), 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, segTex); gl.uniform1i(u('uSeg'), 1);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, TB.t); gl.uniform1i(u('uBok'), 2);
+  // the exposure: the face (or the middle of the picture) is brought to a steady level
+  let gain = 1;
+  { const ax = lmInit && faceOn ? LM[4*3] : .5, ay = lmInit && faceOn ? LM[4*3 + 1] : .45; expo.x = ax; expo.y = ay; gain = expo.g; }
+  const setCommon = (u) => { gl.uniform2f(u('uCS'), csx, csy); gl.uniform2f(u('uRes'), W, H); gl.uniform1f(u('uMir'), mir ? 1 : 0);
+    gl.uniform1f(u('uHasSeg'), hasSeg ? 1 : 0); gl.uniform1f(u('uGain'), gain); };
+  setCommon(u);
+  gl.uniform1f(u('uFx'), fxMix); gl.uniform1f(u('uBlack'), black); gl.uniform1f(u('uT'), T);
+  gl.uniform3fv(u('uAmb'), AMB); gl.uniform3fv(u('uK'), LK); gl.uniform3fv(u('uF'), LF); gl.uniform3fv(u('uL1'), L1); gl.uniform3fv(u('uL2'), L2);
+  const cx0 = lmInit && faceFade > .05 ? fcx : W*.5, cy0 = lmInit && faceFade > .05 ? fcy : H*.42, fw0 = lmInit && faceFade > .05 ? fw : Math.min(W, H)*.3;
+  gl.uniform2f(u('uFC'), cx0, cy0); gl.uniform1f(u('uFW'), fw0*1.2);
+  { const lx = L1[0], ly = L1[1], ll = Math.hypot(lx, ly) || 1, R = Math.max(W, H)*1.25;
+    gl.uniform2f(u('uBO'), cx0 + lx/ll*R, cy0 + ly/ll*R); gl.uniform2f(u('uBD'), -lx/ll, -ly/ll); }
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  // render 2: the face, lit on its surface
+  if (lmInit && show > .003) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, mPosBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, mPos);
+    gl.bindBuffer(gl.ARRAY_BUFFER, mNrmBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, mNrm);
+    gl.bindVertexArray(meshVAO); gl.enable(gl.DEPTH_TEST); gl.clearDepth(1); gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.useProgram(PD.p); gl.uniform2f(PD.u('uRes'), W, H); gl.colorMask(false, false, false, false); gl.depthFunc(gl.LESS); gl.depthMask(true);
+    gl.drawElements(gl.TRIANGLES, FIDX.length, gl.UNSIGNED_SHORT, 0);
+    gl.colorMask(true, true, true, true); gl.depthFunc(gl.LEQUAL); gl.depthMask(false);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+    gl.useProgram(PM.p); u = PM.u;
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, camTex); gl.uniform1i(u('uCam'), 0);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, segTex); gl.uniform1i(u('uSeg'), 1);
+    setCommon(u); gl.uniform3fv(u('uK'), LK); gl.uniform3fv(u('uF'), LF); gl.uniform3fv(u('uL1'), L1); gl.uniform3fv(u('uL2'), L2);
+    gl.uniform1f(u('uFx'), fxMix); gl.uniform1f(u('uBlack'), black); gl.uniform1f(u('uFade'), faceFade);
+    gl.drawElements(gl.TRIANGLES, FIDX.length, gl.UNSIGNED_SHORT, 0);
+    gl.disable(gl.DEPTH_TEST); gl.depthMask(true); gl.bindVertexArray(null);
+  }
+  // render 3: flake bodies and stones on the face
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  drawInst(W, H);
+
+  // render 4: the light: glints, flares, the tear's stone, falling glitter
+  gl.bindFramebuffer(gl.FRAMEBUFFER, TG.f); gl.viewport(0, 0, W, H); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.blendFunc(gl.ONE, gl.ONE);
+  nInst = 0;
+  if (lmInit && show > .003) {
+    for (let j = 0; j < nF; j++) {
+      const f = F[j]; if (f.vis < .01 || f.pI < .02) continue;
+      const I = f.pI, isStone = f.kind === 1, sz = f.size*ppc;
+      const isBlack = f.col[0] + f.col[1] + f.col[2] < .4;
+      // the colour of a glint: the light that made it, a little rainbow for holographic glitter
+      const hu = f.hue + yaw*1.5 + pitch;
+      const rr = .5 + .5*Math.cos(6.2832*hu), rg = .5 + .5*Math.cos(6.2832*(hu - .333)), rb = .5 + .5*Math.cos(6.2832*(hu - .667));
+      const w1 = Math.pow(Math.max(0, I), 1);
+      const tintMix = isBlack ? 0 : .35;
+      let cr = LK[0]*.65 + LF[0]*.35 + .35, cg = LK[1]*.65 + LF[1]*.35 + .35, cb = LK[2]*.65 + LF[2]*.35 + .35;
+      cr = cr*(1 - tintMix) + f.col[0]*tintMix*1.4; cg = cg*(1 - tintMix) + f.col[1]*tintMix*1.4; cb = cb*(1 - tintMix) + f.col[2]*tintMix*1.4;
+      cr = cr*(1 - holo) + rr*holo*1.2; cg = cg*(1 - holo) + rg*holo*1.2; cb = cb*(1 - holo) + rb*holo*1.2;
+      const g = Math.min(4, w1)*(isStone ? 2.2 : 1.6);
+      put(f.sx, f.sy, Math.max(1.5, sz*(isStone ? 2.2 : 2.6))*(.7 + .5*Math.min(1, w1)), .35, cr, cg, cb, g, 1, 0, 0, 0);
+    }
+    // the star flares: one filter, the same angle for every star
+    const fl0 = .35, len = Math.min(W, H)*.11*starK;
+    if (len > 1) for (let k = 0; k < TOP; k++) {
+      const j = topJ[k]; if (j < 0 || topI[k] < .3) break;
+      const f = F[j], s = Math.min(2.2, topI[k]);
+      const isStone = f.kind === 1, L_ = len*s*(isStone ? 1.25 : .75)*(.85 + .15*Math.sin(T*9 + j));
+      const cr = .65 + LK[0]*.35, cg = .65 + LK[1]*.35, cb = .65 + LK[2]*.35, a = .55*s*f.vis;
+      put(f.sx, f.sy, L_, fl0, cr, cg, cb, a, 3, .018, 0, 0);
+      put(f.sx, f.sy, L_, fl0 + 1.5708, cr, cg, cb, a, 3, .018, 0, 0);
+      if (isStone) { put(f.sx, f.sy, L_*.45, fl0 + .785, cr, cg, cb, a*.6, 3, .03, 0, 0); put(f.sx, f.sy, L_*.45, fl0 - .785, cr, cg, cb, a*.6, 3, .03, 0, 0); }
+    }
+    // the tear's leading stone
+    if (tearOn && tearP > .04) for (let k = 0; k < 2; k++) {
+      const p = clamp(tearP - TEARS[k].lag*.6, 0, 1); if (p <= .04 || p >= 1) continue;
+      const path = tearPath[k], uu = p*(TEARN - 1), a0 = Math.min(TEARN - 2, Math.floor(uu)), fr = uu - a0, h0 = path[a0].hit, h1 = path[a0 + 1].hit; if (!h0 || !h1) continue;
+      const at = h => { const t = h[0], a = FIDX[t*3]*3, b = FIDX[t*3 + 1]*3, c = FIDX[t*3 + 2]*3; return [P[a]*h[1] + P[b]*h[2] + P[c]*h[3], P[a + 1]*h[1] + P[b + 1]*h[2] + P[c + 1]*h[3], TN[t*3 + 2]]; };
+      const q0 = at(h0), q1 = at(h1), x = q0[0] + (q1[0] - q0[0])*fr, y = q0[1] + (q1[1] - q0[1])*fr, vis = clamp((-q0[2] - .12)/.2, 0, 1)*show;
+      if (vis < .02) continue;
+      const tw = .6 + .4*Math.sin(T*6 + k*2), tc = LOOKS[lookI].tear;
+      put(x, y, ppc*.5, 0, .7 + tc[0]*.3, .7 + tc[1]*.3, .7 + tc[2]*.3, vis*1.6*tw, 1, 0, 0, 0);
+      put(x, y, Math.min(W, H)*.05*starK*tw, fl0, 1, 1, 1, vis*.5, 3, .02, 0, 0); put(x, y, Math.min(W, H)*.05*starK*tw, fl0 + 1.5708, 1, 1, 1, vis*.5, 3, .02, 0, 0);
+    }
+  }
+  // shaking hard: the tears come off too
+  if (shaking && tearP > .05) { for (let j = 0; j < nF; j++) { const f = F[j]; if (f.kind === 2 && f.vis > .2) { spawn(f.sx, f.sy, velX*.5 + gauss()*fw*.7, velY*.4 - fw*(.1 + rnd()*.6), Math.max(1, f.size*ppc*1.1), f.col[0], f.col[1], f.col[2]); detached++; } } tearP = 0; stillT = 0; }
+  // falling glitter: drifts down through the haze, flashing as it turns
+  {
+    const grav = Math.max(40, fw*.55), dk = Math.exp(-dt*2.4); pAlive = 0;
+    const lx = L1[0], ly = L1[1], ll = Math.hypot(lx, ly) || 1;
+    for (let i = 0; i < NP; i++) {
+      if (pAge[i] >= pLife[i]) continue; pAge[i] += dt; if (pAge[i] >= pLife[i]) continue; pAlive++;
+      pVY[i] = pVY[i]*dk + grav*dt*.6; pVX[i] = pVX[i]*dk + Math.sin(T*2.3 + pPh[i]*3)*fw*.25*dt;
+      pX[i] += pVX[i]*dt; pY[i] += pVY[i]*dt;
+      if (pY[i] > H + 20 || pX[i] < -40 || pX[i] > W + 40) { pAge[i] = pLife[i]; continue; }
+      const life = 1 - pAge[i]/pLife[i], fade = Math.min(1, pAge[i]*8)*Math.min(1, life*3);
+      const tw = Math.pow(Math.max(0, Math.sin(pPh[i] + T*pSp[i])), 26);
+      // brighter inside the beam of the key light
+      const ox = pX[i] - (cx0 + lx/ll*Math.max(W, H)*1.25), oy = pY[i] - (cy0 + ly/ll*Math.max(W, H)*1.25);
+      const along = -(ox*lx + oy*ly)/ll, perp = Math.abs(ox*(-ly/ll) - oy*(-lx/ll)), wid = .16*Math.max(along, 1) + .02*H;
+      const inBeam = .35 + 1.3*Math.exp(-(perp/wid)*(perp/wid));
+      const isBlack = pR[i] + pG[i] + pB[i] < .4;
+      const cr = isBlack ? .9 : pR[i]*.6 + LK[0]*.5, cg = isBlack ? .9 : pG[i]*.6 + LK[1]*.5, cb = isBlack ? .95 : pB[i]*.6 + LK[2]*.5;
+      put(pX[i], pY[i], pSz[i]*(.6 + 1.9*tw), pPh[i], cr, cg, cb, fade*(.1 + 2.2*tw)*inBeam, 4, tw, 0, 0);
+    }
+  }
+  drawInst(W, H);
+  gl.disable(gl.BLEND);
+
+  // the sound of it
+  if (AC && sndOn) {
+    if (crossings > 0 && show > .2) { const n = Math.min(3, crossings); for (let k = 0; k < n; k++) ping(sumX/crossings + (rnd() - .5)*.2, .5 + .2*n); }
+    detachAcc = detachAcc*Math.exp(-dt*5) + detached;
+    rustleG.gain.setTargetAtTime(Math.min(.12, detachAcc*.0016), AC.currentTime, .04);
+  }
+  audioTick(dt);
+
+  // render 5: bloom
+  gl.bindVertexArray(quadVAO);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, TQ1.f); gl.viewport(0, 0, TQ1.w, TQ1.h);
+  gl.useProgram(PBR.p); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, TS.t); gl.uniform1i(PBR.u('uS'), 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, TG.t); gl.uniform1i(PBR.u('uG'), 1); gl.uniform2f(PBR.u('uPx'), 1/W, 1/H); gl.uniform1f(PBR.u('uFx'), fxMix);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const blur = (A, B) => { gl.useProgram(PBL.p); gl.activeTexture(gl.TEXTURE0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, B.f); gl.viewport(0, 0, B.w, B.h); gl.bindTexture(gl.TEXTURE_2D, A.t); gl.uniform1i(PBL.u('uT'), 0); gl.uniform2f(PBL.u('uDir'), 1/A.w, 0); gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, A.f); gl.viewport(0, 0, A.w, A.h); gl.bindTexture(gl.TEXTURE_2D, B.t); gl.uniform2f(PBL.u('uDir'), 0, 1/A.h); gl.drawArrays(gl.TRIANGLES, 0, 3); };
+  blur(TQ1, TQ2);
+  gl.useProgram(PDN.p); gl.bindFramebuffer(gl.FRAMEBUFFER, TE1.f); gl.viewport(0, 0, TE1.w, TE1.h); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, TQ1.t);
+  gl.uniform1i(PDN.u('uT'), 0); gl.uniform2f(PDN.u('uPx'), 1.5/TQ1.w, 1.5/TQ1.h); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  blur(TE1, TE2); blur(TE1, TE2);
+
+  // render 6: to the screen
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H);
+  gl.useProgram(PFIN.p); u = PFIN.u;
+  const tx = [[TS, 'uS'], [TG, 'uG'], [TQ1, 'uB1'], [TE1, 'uB2']];
+  tx.forEach(([t, n], i) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t.t); gl.uniform1i(u(n), i); });
+  gl.uniform1f(u('uFx'), fxMix); gl.uniform1f(u('uT'), T); gl.uniform1f(u('uGrain'), grainK); gl.uniform2f(u('uRes'), W, H); gl.uniform3fv(u('uK'), LK);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.bindVertexArray(null);
+
+  if (frameN % 6 === 0) measureExposure();
+  if (camOK && fl && !faceOn && now - lmSeen > 2500 && !statusEl.textContent) say('顔をカメラに向けてください', 2500);
+  if (shotReq) { shotReq = false; saveShot(); }
+}
+// the exposure: read a few pixels of the camera around the face on a small canvas, now and then
+const expo = { x: .5, y: .45, g: 1 }, eC = document.createElement('canvas'); eC.width = eC.height = 16; const eG = eC.getContext('2d', { willReadFrequently: true });
+function measureExposure(){
+  if (!camOK || vid.readyState < 2) return;
+  const vw = vid.videoWidth, vh = vid.videoHeight; if (!vw || !vh) return;
+  const s = Math.min(vw, vh)*.22, sx = clamp(expo.x*vw - s/2, 0, vw - s), sy = clamp(expo.y*vh - s/2, 0, vh - s);
+  try { eG.drawImage(vid, sx, sy, s, s, 0, 0, 16, 16); const d = eG.getImageData(0, 0, 16, 16).data; let l = 0;
+    for (let i = 0; i < d.length; i += 4) l += (d[i]*.299 + d[i + 1]*.587 + d[i + 2]*.114)/255;
+    l /= 256; const g = clamp(.4/Math.max(l, .05), .7, 2.2); expo.g += (g - expo.g)*.3; } catch (e) {}
+}
+
+/* ---------------- UI ---------------- */
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  try { initAudio(); if (AC.state === 'suspended') AC.resume().catch(() => {}); } catch (e) { console.warn(e); }
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  if (!fl && !modelFailed) { say('顔と人物のモデルを読み込み中…'); initModels(); }
+};
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  lmOK = false; lmInit = false; lastVT = -1; haveLast = false; energy = 0;
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+cv.addEventListener('pointerdown', () => { const p = $('panel'); if (!p.classList.contains('hide')) { p.classList.add('hide'); return; } if (fx) nextLook(); else setFx(true); });
+$('look').onclick = () => nextLook();
+$('fx').onclick = () => setFx(!fx);
+let amtT = 0;
+$('amt').oninput = e => { amt = +e.target.value; clearTimeout(amtT); amtT = setTimeout(() => { buildLook(lookI); revealR = 99; }, 160); };
+$('orbit').oninput = e => { orbitK = +e.target.value; };
+$('star').oninput = e => { starK = +e.target.value; };
+$('grain').oninput = e => { grainK = +e.target.value; };
+$('snd').onclick = e => { sndOn = !sndOn; e.currentTarget.textContent = sndOn ? '音：あり' : '音：なし'; if (AC && !sndOn && rustleG) rustleG.gain.value = 0; };
+$('tearB').onclick = e => { tearOn = !tearOn; e.currentTarget.textContent = tearOn ? '涙：あり' : '涙：なし'; tearP = 0; buildLook(lookI); revealR = 99; };
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'rame_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording') { mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder) { say('このブラウザでは録画できません', 3000); return; }
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracks), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err) { say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'rame_' + Date.now() + '.' + ext;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+window.__rame = {
+  state: () => { let glints = 0, vis = 0, att = 0; for (let j = 0; j < nF; j++) { if (F[j].pI > .3) glints++; if (F[j].vis > .1) vis++; att += F[j].att; }
+    let sx = 0, sy = 0, sn = 0; for (let j = 0; j < nF; j++) if (F[j].vis > .1) { sx += F[j].sx; sy += F[j].sy; sn++; }
+    return { face: lmOK, faceOn: faceSeen, fl: !!fl, seg: hasSeg, modelFailed, fx, fxMix: +fxMix.toFixed(2), look: LOOKS[lookI].id, nF, glints, vis, att: +(att/Math.max(1, nF)).toFixed(2),
+      energy: +energy.toFixed(3), tearP: +tearP.toFixed(2), stillT: +stillT.toFixed(2), particles: pAlive, revealR: +revealR.toFixed(1), W, H, fw: +fw.toFixed(1),
+      flakeCX: sn ? +(sx/sn).toFixed(1) : null, flakeCY: sn ? +(sy/sn).toFixed(1) : null, noseX: +P[3].toFixed(1), noseY: +P[4].toFixed(1), half: HALF, facing,
+      club: club ? +club.gain.value.toFixed(3) : -1 }; },
+  set: o => { if ('fx' in o) setFx(!!o.fx); if ('look' in o) { for (let k = 0; k < 4 && LOOKS[lookI].id !== o.look; k++) nextLook(); revealR = 99; } if ('tearP' in o) tearP = o.tearP;
+    if ('theta' in o) theta = o.theta; if ('orbit' in o) orbitK = o.orbit; if ('settle' in o) { swT = 9; revealR = 99; fxMix = fx ? 1 : 0; black = 0; } if ('seed' in o) { let s = o.seed >>> 0; rnd = () => ((s = (s*1664525 + 1013904223) >>> 0)/4294967296); } },
+};
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
