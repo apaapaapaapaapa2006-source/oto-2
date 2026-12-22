@@ -1,0 +1,752 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#01040a">
+<title>YAKOU ─ 夜光虫の海に立つ</title>
+<meta name="description" content="明かりが消え、夜の海に立つ。動いたところから夜光虫が青く光り、その光だけがあなたを照らす。止まれば闇に沈み、手を叩くと海ぜんぶが一度だけ光る。">
+<!--
+  YAKOU 夜光 ─ 夜光虫の海に立つ（エフェクト）
+
+  REFERENCE  映画『ライフ・オブ・パイ』（2012、撮影 Claudio Miranda）の夜光の海の場面と、
+             夜光虫の湾で泳ぐ人を撮った長時間露光の写真（モルディブ・ヴァードゥ島、プエルトリコのモスキート湾）。
+             追いかけた細部：光るのは「かき乱された水」だけ（静かな水は真っ黒）／光は体の縁と動きの先端に集まる／
+             一粒ずつの点が瞬いて 1 秒ほどで消える／何度もかき回すと光が弱る（発光の疲れ）／
+             その青い光が、泳ぐ人の肌を下から冷たく照らす。
+  ONE LINE   「真っ黒な海に、青い光の粒が渦を巻き、その光だけに下から照らされた人の顔と手が浮かぶ」
+  LAYERS     1 夜光（主役）。動いた体の縁から、水に漂う一万あまりの光の粒が青く閃いて消える。止まれば闇に沈む
+             2 流れ。体に押されて粒が流れ、速く払えば光がしぶきになって飛び、通ったあとに渦が残る
+             3 照り返し。あなたを照らす光は、まわりで光った粒の光だけ（ぼかした光の地図で肌を照らす）。
+               ほかは月明かりほどのかすかな青
+             4 疲れ。同じ所を何度もかき回すと粒の光が弱り、しばらく休むと戻る。だから動く場所を変えたくなる
+             5 一撃。手を一度叩く（マイク）か画面をタップすると、そこから光の輪が海いっぱいに広がる
+             6 四つの海：夜光 NOCTILUCA（青）／蛍 UMIHOTARU（深い青の光の雲が長く漂う）／
+               翠 JADE（緑がかった光）／銀 ARGENT（白黒の写真）
+  SWITCH     素のカメラ ⇄ 夜光。明かりが落ちて部屋が闇に沈み、一拍おいてあなたの足もとから最初の光の輪が広がる。
+             戻すと光が引いて、明かりがつく
+  SOUND      遠い波の低い音。光るたびに小さな高い音、動くと水を切る音、一撃は低い響き（⚙ で消せる）
+  PALETTE    闇 #01040a ／ 夜の海 #04101f ／ 夜光 #2fc4ff ／ 光の芯 #dff8ff
+  TYPE       Tenor Sans（題字）・Xanh Mono（小さな英字）・BIZ UDPMincho（日本語）
+  MOTION     光は一瞬で閃いてゆっくり消える。粒は体に押されて流れ、渦を巻き、静かに漂う
+  TECH       WebGL2。MediaPipe ImageSegmenter の人物マスク。マスクの縁の動き（法線方向の速度）と明るさの変化から
+             「水のかき乱され方」の場を作り、CPU で動かす粒がそこを通ると光る。粒の光をぼかした地図で人物を照らす。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Tenor+Sans&family=Xanh+Mono&family=BIZ+UDPMincho&display=swap">
+<style>
+  :root{--ink:#01040a;--sea:#04101f;--glow:#2fc4ff;--core:#dff8ff;--dim:rgba(223,248,255,.6);--line:rgba(223,248,255,.2);--glass:rgba(1,4,10,.5)}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--ink);color:var(--core);overflow:hidden;font-family:"BIZ UDPMincho","Hiragino Mincho ProN",serif;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #gl{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  #brand{position:fixed;left:calc(env(safe-area-inset-left) + 18px);top:calc(env(safe-area-inset-top) + 15px);pointer-events:none;z-index:2;
+    font-family:"Tenor Sans",sans-serif;font-size:19px;letter-spacing:.42em;line-height:1;text-shadow:0 1px 10px rgba(0,0,0,.6)}
+  #brand small{display:block;margin-top:8px;font-family:"Xanh Mono",monospace;font-size:10px;letter-spacing:.3em;color:var(--dim)}
+  #status{position:fixed;left:calc(env(safe-area-inset-left) + 18px);top:calc(env(safe-area-inset-top) + 60px);font-size:11px;letter-spacing:.06em;
+    pointer-events:none;white-space:pre-line;line-height:1.9;max-width:calc(100vw - 130px);text-shadow:0 1px 6px rgba(0,0,0,.8);z-index:2}
+  #status:not(:empty){background:rgba(1,4,10,.55);padding:4px 10px;border-radius:3px}
+  .btn{appearance:none;font:inherit;font-size:11px;letter-spacing:.14em;color:var(--core);background:var(--glass);border:1px solid var(--line);
+    border-radius:2px;height:38px;min-width:38px;padding:0 14px;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);white-space:nowrap}
+  .btn:active{background:rgba(223,248,255,.18)}
+  .mono{font-family:"Xanh Mono",monospace}
+  #rec.on{border-color:#ff5a6a;color:#fff;background:rgba(255,90,106,.22)}
+  #fx{border-color:rgba(47,196,255,.65)}
+  #fx.glow{animation:gl 2.6s ease-in-out infinite}
+  @keyframes gl{50%{box-shadow:0 0 18px rgba(47,196,255,.55);border-color:var(--glow)}}
+  .tb{position:fixed;right:calc(env(safe-area-inset-right) + 14px);z-index:3;display:none}
+  .live .tb{display:block}
+  #gear{top:calc(env(safe-area-inset-top) + 12px);padding:0;font-size:15px}
+  #flip{top:calc(env(safe-area-inset-top) + 58px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:8px;align-items:center;z-index:3;
+    padding:14px 12px calc(env(safe-area-inset-bottom) + 18px);pointer-events:none}
+  .live #bar{display:flex}
+  #bar .btn{pointer-events:auto}
+  #shot{width:44px;height:44px;padding:0;position:relative;border-radius:50%}
+  #shot::after{content:"";position:absolute;inset:10px;border-radius:50%;border:1px solid var(--core)}
+  #look{min-width:96px}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 14px);top:calc(env(safe-area-inset-top) + 106px);z-index:3;width:min(280px,calc(100vw - 28px));
+    padding:14px 16px;border:1px solid var(--line);border-radius:3px;background:rgba(1,4,10,.88);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+    display:flex;flex-direction:column;gap:10px;transition:opacity .25s}
+  #panel.hide{opacity:0;pointer-events:none}
+  .sl{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px;color:var(--dim)}
+  .sl input{width:150px;accent-color:var(--glow)}
+  .row{display:flex;flex-wrap:wrap;gap:8px}
+  .row .btn{height:32px;font-size:10px;padding:0 10px}
+  #panel .note{font-size:10px;line-height:1.9;color:var(--dim)}
+  #start{position:fixed;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:24px;text-align:center;
+    background:radial-gradient(ellipse at 50% 92%,rgba(47,196,255,.16),transparent 52%),linear-gradient(#01040a,#04101f)}
+  #dots{position:absolute;inset:0;pointer-events:none;overflow:hidden}
+  #dots i{position:absolute;width:3px;height:3px;border-radius:50%;background:#dff8ff;box-shadow:0 0 6px 2px rgba(47,196,255,.8),0 0 18px 6px rgba(47,196,255,.25);
+    opacity:0;animation:tw 4s ease-out infinite}
+  @keyframes tw{0%{opacity:0}6%{opacity:1}60%{opacity:.08}100%{opacity:0}}
+  #start h1{margin:0;font-family:"Tenor Sans",sans-serif;font-weight:400;font-size:clamp(52px,14vw,90px);letter-spacing:.38em;padding-left:.38em;line-height:1;position:relative}
+  #start .jp{font-size:12px;letter-spacing:.6em;padding-left:.6em;color:var(--glow);position:relative}
+  #start p{margin:0;max-width:320px;font-size:13px;line-height:2.2;color:var(--core);position:relative}
+  #go{appearance:none;font:inherit;font-family:"Xanh Mono",monospace;font-size:13px;letter-spacing:.5em;padding:14px 40px 14px 46px;border-radius:2px;
+    border:1px solid var(--core);background:transparent;color:var(--core);position:relative}
+  #go:active{background:var(--core);color:var(--ink)}
+  #err{color:#fff;background:rgba(0,0,0,.4);border-radius:3px;font-size:12px;line-height:1.8;max-width:340px;white-space:pre-line;min-height:1em;padding:0 8px;position:relative}
+  #err:empty{background:none}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<div id="brand">YAKOU<small>NOCTILUCA ／ 夜光</small></div>
+<div id="status"></div>
+
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<div id="bar">
+  <button class="btn" id="look">夜光</button>
+  <button class="btn glow" id="fx">◐ 明かりを消す</button>
+  <button class="btn mono" id="rec">● REC</button>
+  <button class="btn" id="shot" aria-label="いまの画面を保存"></button>
+</div>
+<div id="panel" class="hide">
+  <label class="sl">光りやすさ<input id="sens" type="range" min="0.3" max="2.5" step="0.05" value="1"></label>
+  <label class="sl">光の余韻<input id="tau" type="range" min="0.3" max="3" step="0.05" value="1"></label>
+  <label class="sl">粒の数<input id="dens" type="range" min="0.3" max="1.6" step="0.05" value="1"></label>
+  <label class="sl">月明かり<input id="amb" type="range" min="0" max="3" step="0.05" value="1"></label>
+  <label class="sl">フィルムの粒子<input id="grain" type="range" min="0" max="2" step="0.05" value="1"></label>
+  <div class="row">
+    <button class="btn" id="snd">音：あり</button>
+    <button class="btn" id="clap">手拍子：あり</button>
+  </div>
+  <div class="note">動いたところの水が光る。同じ所ばかりかき回すと光は疲れて弱り、休むと戻る。<br>手を一度叩くか画面をタップすると、そこから光の輪が広がる。</div>
+</div>
+
+<div id="start">
+  <div id="dots"></div>
+  <h1>YAKOU</h1>
+  <div class="jp">夜光虫の海に立つ</div>
+  <p>明かりが消え、夜の海に立つ。<br>動くと、まわりの水が青く光る。<br>その光だけが、あなたを照らす。</p>
+  <button id="go">START</button>
+  <div id="err"></div>
+</div>
+<script>
+// the start screen: a few plankton blink in the dark
+(() => { const d = document.getElementById('dots'); for (let i = 0; i < 46; i++) { const e = document.createElement('i');
+  const y = 40 + 60*Math.pow(Math.random(), .6); e.style.left = (Math.random()*100) + '%'; e.style.top = y + '%';
+  e.style.animationDelay = (Math.random()*4).toFixed(2) + 's'; e.style.animationDuration = (2.5 + Math.random()*3).toFixed(2) + 's';
+  const s = .6 + Math.random()*1.4; e.style.transform = 'scale(' + s.toFixed(2) + ')'; d.appendChild(e); } })();
+</script>
+<script type="module">
+const $ = id => document.getElementById(id);
+const cv = $('gl'), vid = $('vid'), statusEl = $('status');
+const say = (t, ms) => { statusEl.textContent = t; clearTimeout(say.t); if (ms) say.t = setTimeout(() => { if (statusEl.textContent === t) statusEl.textContent = ''; }, ms); };
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+let rnd = Math.random;
+
+const gl = cv.getContext('webgl2', { antialias: false, alpha: false, depth: false, preserveDrawingBuffer: false });
+if (!gl) { $('err').textContent = 'この端末では WebGL2 が使えません。新しい Safari か Chrome で開いてください。'; $('go').disabled = true; throw new Error('no webgl2'); }
+const HALF = !!gl.getExtension('EXT_color_buffer_float');
+
+/* ---------------- shaders ---------------- */
+function prog(vs, fs){
+  const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o)); return o; };
+  const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const cache = {}; return { p, u: n => (n in cache) ? cache[n] : (cache[n] = gl.getUniformLocation(p, n)) };
+}
+const VQ = `#version 300 es
+out vec2 vUv; void main(){ vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); vUv = p; gl_Position = vec4(p*2. - 1., 0., 1.); }`;
+const VP = `#version 300 es
+layout(location=0) in vec4 aP;
+uniform vec2 uRes; uniform float uSize;
+uniform float uBok;
+out float vB; out float vZ; out float vK;
+void main(){ vec2 c = aP.xy/uRes*2. - 1.; gl_Position = vec4(c.x, -c.y, 0., 1.);
+  vK = step(.955, aP.w);
+  gl_PointSize = max(1., uSize*(.45 + aP.w*1.1)*(1. + vK*uBok)); vB = aP.z; vZ = aP.w; }`;
+// the glow of one plankton: a soft round light
+const FGLOW = `#version 300 es
+precision mediump float; in float vB; in float vZ; in float vK; uniform vec3 uCol; out vec4 o;
+void main(){ vec2 d = gl_PointCoord*2. - 1.; float r2 = dot(d, d); if (r2 > 1.) discard;
+  float g = (exp(-r2*3.2) - .04)*(.4 + vZ*.45);
+  // an out-of-focus disc: flat, a slightly brighter rim, soft edge
+  float bk = (smoothstep(1., .82, r2)*(.55 + .45*smoothstep(.3, .95, r2)))*.11;
+  o = vec4(uCol*vB*mix(g, bk, vK), 1.); }`;
+// its core: a sharp point that whitens as it flares
+const FCORE = `#version 300 es
+precision mediump float; in float vB; in float vZ; in float vK; uniform vec3 uCol; uniform float uK; out vec4 o;
+void main(){ vec2 d = gl_PointCoord*2. - 1.; float r2 = dot(d, d); if (r2 > 1. || vK > .5) discard;
+  float g = exp(-r2*5.5); vec3 c = mix(uCol, vec3(1.), clamp(vB*.55 - .15, 0., .85));
+  o = vec4(c*min(vB, 2.2)*smoothstep(.18, .8, vB)*g*uK*(.5 + vZ*.7), 1.); }`;
+const FDN = `#version 300 es
+precision mediump float; in vec2 vUv; uniform sampler2D uT; uniform vec2 uPx; out vec4 o;
+void main(){ vec3 c = texture(uT, vUv).rgb*.25;
+  c += (texture(uT, vUv + vec2(uPx.x, uPx.y)).rgb + texture(uT, vUv + vec2(-uPx.x, uPx.y)).rgb + texture(uT, vUv + vec2(uPx.x, -uPx.y)).rgb + texture(uT, vUv - uPx).rgb)*.1875;
+  o = vec4(c, 1.); }`;
+const FBL = `#version 300 es
+precision mediump float; in vec2 vUv; uniform sampler2D uT; uniform vec2 uDir; out vec4 o;
+void main(){ vec3 c = texture(uT, vUv).rgb*.2270;
+  c += (texture(uT, vUv + uDir*1.3846).rgb + texture(uT, vUv - uDir*1.3846).rgb)*.3162;
+  c += (texture(uT, vUv + uDir*3.2308).rgb + texture(uT, vUv - uDir*3.2308).rgb)*.0703;
+  o = vec4(c, 1.); }`;
+// the picture: the dark sea, you lit only by the light of the plankton, and the glow
+const FFIN = `#version 300 es
+precision highp float; in vec2 vUv;
+uniform sampler2D uV, uS, uG, uQ, uE;
+uniform vec2 uRes, uCS; uniform float uMir, uSegOK, uFx, uPlain, uAmb, uExpo, uT, uGrain, uMono, uSkin, uWarm;
+uniform vec3 uMoon, uDeep0, uDeep1, uTint;
+out vec4 o;
+float hash(vec2 p){ p = fract(p*vec2(443.897, 441.423)); p += dot(p, p.yx + 19.19); return fract((p.x + p.y)*p.x); }
+void main(){
+  vec2 suv = vec2(vUv.x, 1. - vUv.y);
+  vec2 cuv = .5 + (suv - .5)*uCS; if (uMir > .5) cuv.x = 1. - cuv.x;
+  vec3 cam = texture(uV, cuv).rgb;
+  float lum = dot(cam, vec3(.299, .587, .114));
+  float m = uSegOK > .5 ? smoothstep(.45, .88, texture(uS, cuv).r) : 1.;
+  vec3 G = texture(uG, vUv).rgb, Q = texture(uQ, vUv).rgb, E = texture(uE, vUv).rgb;
+  // light that falls on you: the wide and the near glow of the plankton around you, plus a trace of moon
+  vec3 light = E*1.9 + Q*.75;
+  float a = clamp(lum*uExpo, 0., 1.3);
+  vec3 alb = min(mix(vec3(a), clamp(cam*uExpo, 0., 1.3), uSkin), vec3(1.));
+  float moon = uAmb*pow(a*.78, 3.)*(.5 + .9*smoothstep(.9, .1, suv.y));
+  vec3 person = uMoon*moon + alb*light + a*a*a*light*.3;
+  // the sea: black, a little deep blue toward the bottom, faintly lit where the water glows
+  vec3 sea = mix(uDeep0, uDeep1, smoothstep(.15, 1., suv.y)) + light*.045;
+  vec3 fx = mix(sea, person, m) + G*.85 + Q*.3 + E*.32;
+  fx = 1. - exp(-fx*1.12);
+  if (uMono > .5) fx = vec3(dot(fx, vec3(.3, .55, .15)))*uTint;
+  // film grain and the fall-off of the lens
+  float n = hash(gl_FragCoord.xy + fract(uT*7.13)*vec2(91.7, 37.3)) - .5;
+  fx += n*uGrain*.05*(.35 + fx);
+  vec2 q = suv - .5; q.x *= uRes.x/uRes.y; fx *= 1. - .55*smoothstep(.35, 1.15, length(q));
+  // the plain camera (lights going down during the switch)
+  vec3 plain = cam*uPlain*mix(vec3(1.), vec3(.72, .82, 1.), uWarm);
+  o = vec4(mix(plain, max(fx, 0.), uFx), 1.);
+}`;
+const PGL = prog(VP, FGLOW), PCO = prog(VP, FCORE), PDN = prog(VQ, FDN), PBL = prog(VQ, FBL), PFIN = prog(VQ, FFIN);
+
+/* ---------------- textures and targets ---------------- */
+function tex(nearest){ const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, nearest ? gl.NEAREST : gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, nearest ? gl.NEAREST : gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); return t; }
+const vidTex = tex(false); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+const segTex = tex(false); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([0]));
+function target(w, h){
+  const t = tex(false);
+  if (HALF) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+  else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); return { t, f, w, h };
+}
+function freeT(x){ if (!x) return; gl.deleteTexture(x.t); gl.deleteFramebuffer(x.f); }
+const quadVAO = gl.createVertexArray();
+const ptVAO = gl.createVertexArray(), ptBuf = gl.createBuffer();
+gl.bindVertexArray(ptVAO); gl.bindBuffer(gl.ARRAY_BUFFER, ptBuf); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, 0); gl.bindVertexArray(null);
+
+/* ---------------- the analysis grid (screen space, square cells on the short edge) ---------------- */
+const MAXG = 26000;
+const gL = new Float32Array(MAXG), gLp = new Float32Array(MAXG), gM = new Float32Array(MAXG), gMp = new Float32Array(MAXG);
+const gE = new Float32Array(MAXG), gT = new Float32Array(MAXG), gVX = new Float32Array(MAXG), gVY = new Float32Array(MAXG), gTmp = new Float32Array(MAXG), gTurb = new Float32Array(MAXG);
+const gVid = new Int32Array(MAXG), gMsk = new Int32Array(MAXG);
+let GW = 1, GH = 1, GS = 8, NG = 1, mapKey = '', mskKey = '';
+
+let W = 0, H = 0, SH = 1, TG = null, TQ1 = null, TQ2 = null, TE1 = null, TE2 = null;
+function resize(){ const dpr = Math.min(devicePixelRatio || 1, 2); let w = innerWidth*dpr, h = innerHeight*dpr;
+  const k = Math.min(1, Math.sqrt(1.6e6/(w*h))); w = Math.max(16, Math.round(w*k)); h = Math.max(16, Math.round(h*k));
+  if (w === W && h === H) return; W = cv.width = w; H = cv.height = h; SH = Math.min(W, H);
+  for (const x of [TG, TQ1, TQ2, TE1, TE2]) freeT(x);
+  TG = target(W >> 1, H >> 1);
+  const qw = Math.max(4, Math.ceil(W/6)), qh = Math.max(4, Math.ceil(H/6)), ew = Math.max(2, Math.ceil(W/20)), eh = Math.max(2, Math.ceil(H/20));
+  TQ1 = target(qw, qh); TQ2 = target(qw, qh); TE1 = target(ew, eh); TE2 = target(ew, eh);
+  GS = SH/92; GW = Math.max(8, Math.ceil(W/GS)); GH = Math.max(8, Math.ceil(H/GS));
+  while (GW*GH > MAXG) { GS *= 1.1; GW = Math.ceil(W/GS); GH = Math.ceil(H/GS); }
+  NG = GW*GH; mapKey = ''; mskKey = ''; gE.fill(0); gVX.fill(0); gVY.fill(0); gTurb.fill(0); haveL = false; haveM = false;
+  wrapAll(); }
+addEventListener('resize', resize);
+
+/* ---------------- camera ---------------- */
+let facing = 'user', stream = null, camOK = false;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+const mirrored = () => facing === 'user';
+function camScale(){ const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, sa = W/H, va = vw/vh; return sa < va ? [sa/va, 1] : [1, va/sa]; }
+// for each grid cell, where in an image of size (w, h) it falls (cover fit, mirrored for the selfie camera)
+function buildMap(out, w, h){
+  const [cx, cy] = camScale(), mir = mirrored();
+  for (let gy = 0; gy < GH; gy++) { const sv = Math.min(1, (gy + .5)*GS/H), v = .5 + (sv - .5)*cy, iy = clamp(Math.floor(v*h), 0, h - 1);
+    for (let gx = 0; gx < GW; gx++) { const su = Math.min(1, (gx + .5)*GS/W); let u = .5 + (su - .5)*cx; if (mir) u = 1 - u;
+      out[gy*GW + gx] = iy*w + clamp(Math.floor(u*w), 0, w - 1); } }
+}
+// a small copy of the camera for the brightness of each cell
+const sC = document.createElement('canvas'), sG = sC.getContext('2d', { willReadFrequently: true });
+let sW = 0, sH = 0, lastVT = -1, lastLT = 0, haveL = false;
+function readLuma(now){
+  if (!camOK || vid.readyState < 2 || !vid.videoWidth) return false;
+  if (vid.currentTime === lastVT) return false; lastVT = vid.currentTime;
+  const vw = vid.videoWidth, vh = vid.videoHeight, s = 200/Math.max(vw, vh), w = Math.max(8, Math.round(vw*s)), h = Math.max(8, Math.round(vh*s));
+  if (w !== sW || h !== sH) { sW = sC.width = w; sH = sC.height = h; mapKey = ''; }
+  const key = sW + 'x' + sH + ':' + W + 'x' + H + ':' + facing + ':' + vw + 'x' + vh; if (key !== mapKey) { buildMap(gVid, sW, sH); mapKey = key; haveL = false; }
+  let d; try { sG.drawImage(vid, 0, 0, sW, sH); d = sG.getImageData(0, 0, sW, sH).data; } catch (e) { return false; }
+  const dtv = haveL ? clamp((now - lastLT)/1000, 1/90, .6) : 1/30; lastLT = now;
+  // brightness change inside the body stirs the water (a scale that does not depend on the frame rate)
+  const rate = Math.min(1.6, (1/30)/dtv), segK = segLive(now);
+  let sum = 0, sn = 0;
+  for (let i = 0; i < NG; i++) { const j = gVid[i]*4, L = (d[j]*.299 + d[j + 1]*.587 + d[j + 2]*.114)/255;
+    if (haveL) { const dl = Math.abs(L - gLp[i]) - .045; if (dl > 0) { const inside = segK ? gM[i] : 1; const e = dl*rate*5.5*inside*inside; if (e > gT[i]) gT[i] = e; } }
+    gLp[i] = L; gL[i] = L; if (gM[i] > .5) { sum += L; sn++; } }
+  haveL = true;
+  if (sn > 30) { const g = clamp(.42/Math.max(sum/sn, .04), .7, 2.1); expoG += (g - expoG)*.15; }
+  return true;
+}
+
+/* ---------------- the body mask ---------------- */
+let seg = null, segFailed = false, segLoading = false, hasSeg = false, lastMaskAt = -1e9, lastMaskT = 0, segTick = 0, lastTs = 0, haveM = false;
+let segU8 = null, mW = 0, mH = 0;
+const segLive = now => hasSeg && now - lastMaskAt < 700;
+async function initSeg(){
+  if (segLoading || seg) return; segLoading = true;
+  if (typeof window.__yakouTestSeg === 'function') { seg = { test: true }; segLoading = false; if (!fx) say('下の「◐ 明かりを消す」を押してください。', 6000); return; }
+  try {
+    const V = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+    const fs = await V.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    const so = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite', delegate: d },
+      runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false });
+    try { seg = await V.ImageSegmenter.createFromOptions(fs, so('GPU')); } catch (e) { seg = await V.ImageSegmenter.createFromOptions(fs, so('CPU')); }
+    if (!fx) say('下の「◐ 明かりを消す」を押してください。', 6000);
+  } catch (e) { console.warn(e); segFailed = true; say('人物の切り抜きを読み込めませんでした（ネット接続を確認）。\n動いたところだけが光ります。', 10000); }
+  segLoading = false;
+}
+function ingestMask(data, w, h, now){
+  if (!data || !(w > 0) || !(h > 0) || w*h > 4e6 || data.length < w*h) return;
+  if (!segU8 || segU8.length !== w*h) segU8 = new Uint8Array(w*h);
+  for (let i = 0, n = w*h; i < n; i++) { const m = data[i]; segU8[i] = m >= 0 ? (m > 1 ? 255 : m*255) : 0; }
+  gl.bindTexture(gl.TEXTURE_2D, segTex); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, segU8);
+  const key = w + 'x' + h + ':' + W + 'x' + H + ':' + facing + ':' + (vid.videoWidth || 0) + 'x' + (vid.videoHeight || 0);
+  if (key !== mskKey) { buildMap(gMsk, w, h); mskKey = key; haveM = false; }
+  mW = w; mH = h;
+  const dtm = haveM ? clamp((now - lastMaskT)/1000, 1/90, .6) : 1/30; lastMaskT = now; lastMaskAt = now; hasSeg = true;
+  for (let i = 0; i < NG; i++) { gMp[i] = gM[i]; gM[i] = segU8[gMsk[i]]/255; }
+  if (haveM) maskMotion(dtm);
+  haveM = true;
+}
+// how the edge of the body moved: the leading edge pushes into the water and stirs it; its speed along the normal pushes the plankton
+let massX = .5, massY = .5, massN = 0;
+function maskMotion(dtm){
+  const rate = Math.min(1.6, (1/30)/dtm), vmax = SH*1.3, eps = .02;
+  let sx = 0, sy = 0, sn = 0;
+  for (let y = 1; y < GH - 1; y++) for (let x = 1; x < GW - 1; x++) {
+    const i = y*GW + x, m = gM[i], dm = m - gMp[i];
+    if (m > .5) { sx += x; sy += y; sn++; }
+    const ad = Math.abs(dm); if (ad < .06) continue;
+    // leading edge (body arrives) stirs more than the trailing edge
+    const e = (dm > 0 ? ad : ad*.6)*rate*2.4; if (e > gT[i]) gT[i] = e;
+    const gx = (gM[i + 1] - gM[i - 1])*.5, gy = (gM[i + GW] - gM[i - GW])*.5, g2 = gx*gx + gy*gy + eps;
+    // normal flow: -dm/dt * grad m / |grad m|^2 (cells per mask interval) -> px per second
+    let vx = -dm*gx/g2*GS/dtm, vy = -dm*gy/g2*GS/dtm; const vl = Math.hypot(vx, vy); if (vl > vmax) { vx *= vmax/vl; vy *= vmax/vl; }
+    gVX[i] += (vx - gVX[i])*.7; gVY[i] += (vy - gVY[i])*.7;
+  }
+  massN = sn; if (sn > 0) { massX = (sx/sn + .5)*GS; massY = (sy/sn + .5)*GS; }
+}
+function blurGrid(a, n){
+  for (let k = 0; k < n; k++) {
+    for (let y = 0; y < GH; y++) { const r = y*GW; for (let x = 0; x < GW; x++) { const l = x > 0 ? a[r + x - 1] : a[r + x], rr = x < GW - 1 ? a[r + x + 1] : a[r + x]; gTmp[r + x] = (l + 2*a[r + x] + rr)*.25; } }
+    for (let y = 0; y < GH; y++) { const u = y > 0 ? (y - 1)*GW : y*GW, dn = y < GH - 1 ? (y + 1)*GW : y*GW, r = y*GW; for (let x = 0; x < GW; x++) a[r + x] = (gTmp[u + x] + 2*gTmp[r + x] + gTmp[dn + x])*.25; }
+  }
+}
+function detect(now){
+  if (!seg || !camOK || vid.readyState < 2) return;
+  if (seg.test) { if (now - lastMaskAt < 30) return; let r = null; try { r = window.__yakouTestSeg(vid, now); } catch (e) { r = null; }
+    if (r && r.data) ingestMask(r.data, r.width, r.height, now); return; }
+  if ((segTick++ & 1) || vid.currentTime === detect.vt) return; detect.vt = vid.currentTime;
+  const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts;
+  try { seg.segmentForVideo(vid, ts, r => { const ms = r && r.confidenceMasks; if (!ms || !ms.length) return; const mk = ms[ms.length - 1];
+    try { ingestMask(mk.getAsFloat32Array(), mk.width, mk.height, now); } catch (e) {} }); } catch (e) {}
+}
+
+/* ---------------- the four seas ---------------- */
+const LOOKS = [
+  { id: 'NOCTILUCA', jp: '夜光', glow: [.16, .62, 1.0], core: [.55, .9, 1.0], moon: [.13, .2, .36], d0: [.002, .006, .014], d1: [.012, .04, .085], tau: 1, size: 1, coreK: 1, skin: .12, mono: 0, tint: [1, 1, 1], n: 1 },
+  { id: 'UMIHOTARU', jp: '蛍', glow: [.06, .2, 1.0], core: [.5, .68, 1.0], moon: [.1, .13, .34], d0: [.001, .002, .01], d1: [.004, .012, .06], tau: 1.8, size: 1.6, coreK: .8, skin: .08, mono: 0, tint: [1, 1, 1], n: .42 },
+  { id: 'JADE', jp: '翠', glow: [.12, .95, .62], core: [.6, 1.0, .85], moon: [.1, .24, .26], d0: [.001, .008, .009], d1: [.006, .05, .055], tau: 1.25, size: 1.1, coreK: .9, skin: .1, mono: 0, tint: [1, 1, 1], n: 1 },
+  { id: 'ARGENT', jp: '銀', glow: [.7, .76, .84], core: [.95, .97, 1.0], moon: [.2, .2, .22], d0: [.003, .003, .004], d1: [.02, .02, .024], tau: 1, size: .9, coreK: 1.15, skin: 0, mono: 1, tint: [1.0, .985, .95], n: 1.1 },
+];
+let lookI = 0, L = LOOKS[0];
+
+/* ---------------- the plankton ---------------- */
+const NMAX = 18000;
+const pX = new Float32Array(NMAX), pY = new Float32Array(NMAX), pVX = new Float32Array(NMAX), pVY = new Float32Array(NMAX);
+const pB = new Float32Array(NMAX), pQ = new Float32Array(NMAX), pZ = new Float32Array(NMAX), pS = new Float32Array(NMAX);
+const ptData = new Float32Array(NMAX*4);
+const mobile = /iPhone|iPad|Android/i.test(navigator.userAgent) || Math.min(screen.width, screen.height) < 600;
+const NBASE = mobile ? 8500 : 13000;
+let N = NBASE;
+function seedP(i){ pX[i] = rnd()*W; pY[i] = rnd()*H; pVX[i] = 0; pVY[i] = 0; pB[i] = 0; pQ[i] = 1;
+  const z = rnd(); pZ[i] = z*z; pS[i] = .55 + rnd()*.9; }
+function wrapAll(){ for (let i = 0; i < NMAX; i++) seedP(i); }
+let sens = 1, tauK = 1, densK = 1, ambK = 1, grainK = 1, sndOn = true, clapOn = true;
+// rings of light: from a tap or a clap
+const RINGS = []; for (let k = 0; k < 4; k++) RINGS.push({ on: false, x: 0, y: 0, r: 0, sp: 0, w: 0, k: 1 });
+function surge(x, y, k){ let R = RINGS.find(r => !r.on) || RINGS.reduce((a, b) => a.r > b.r ? a : b);
+  R.on = true; R.x = x; R.y = y; R.r = 0; R.sp = SH*(1.0 + .3*(k || 1)); R.w = SH*.045; R.k = k || 1; boom(x/W, k || 1); surges++; }
+let surges = 0, flashes = 0, lit = 0, stirE = 0;
+// the field of eddies the body leaves behind (curl of a slow noise, so it never diverges)
+function curl(x, y, t, out){
+  const k1 = 14/SH, k2 = 13/SH, k3 = 27/SH, k4 = 23/SH;
+  // psi = sin(k1 x + .3t) cos(k2 y - .2t) + .5 sin(k3 x - k4 y + .5t); v = (dpsi/dy, -dpsi/dx), normalised to about 1
+  const A = k1*x + .3*t, B = k2*y - .2*t, C = Math.cos(k3*x - k4*y + .5*t);
+  const dpx = (k1*Math.cos(A)*Math.cos(B) + .5*k3*C)*SH/20, dpy = (-k2*Math.sin(A)*Math.sin(B) - .5*k4*C)*SH/20;
+  out[0] = dpy; out[1] = -dpx;
+}
+const CU = [0, 0];
+function stepP(dt, t){
+  const tau = .85*tauK*L.tau, dec = Math.exp(-dt/tau), drag = Math.exp(-dt*2.8), cpl = Math.min(1, dt*9), gain = 1.25*sens;
+  const rec = dt/3.8, spont = dt*.035/L.tau;
+  let fl = 0, nl = 0;
+  for (let i = 0; i < N; i++) {
+    let x = pX[i], y = pY[i];
+    const gx = (x/GS) | 0, gy = (y/GS) | 0, c = (gy < 0 ? 0 : gy >= GH ? GH - 1 : gy)*GW + (gx < 0 ? 0 : gx >= GW ? GW - 1 : gx);
+    const e = gE[c], tb = gTurb[c];
+    // the flash: stirred water lights the plankton, each by its own sensitivity, weaker as it tires
+    if (e > .02) { const f = Math.pow(e, 1.35)*pS[i]*pQ[i]*gain*1.5; if (f > pB[i] && f > .08) { if (pB[i] < .25) fl++; pB[i] = Math.min(2.6, f); pQ[i] = Math.max(.08, pQ[i] - f*.22); } }
+    // rings from a tap or a clap
+    for (let k = 0; k < 4; k++) { const R = RINGS[k]; if (!R.on) continue; const dx = x - R.x, dy = y - R.y, d = Math.hypot(dx, dy), off = Math.abs(d - R.r);
+      if (off < R.w) { const s = 1 - off/R.w; const f = (.75 + .45*R.k)*s*s*(.5 + .5*pQ[i])*pS[i]; if (f > pB[i]) { pB[i] = Math.min(2.6, f); fl++; }
+        const im = s*SH*.6*R.k*dt/(d + 1); pVX[i] += dx*im*6; pVY[i] += dy*im*6; } }
+    // the spontaneous twinkle of a calm sea
+    if (rnd() < spont) { const f = .12 + rnd()*.3; if (f > pB[i]) pB[i] = f*pQ[i]; }
+    // the flow: the body drags the water with it, eddies stay behind it, and the rest drifts
+    const w = e > .6 ? 1 : e*1.6;
+    if (w > .01) { pVX[i] += (gVX[c]*.6 - pVX[i])*w*cpl; pVY[i] += (gVY[c]*.6 - pVY[i])*w*cpl; }
+    curl(x, y, t, CU);
+    const sw = (.012 + tb*.2)*SH;
+    pVX[i] = pVX[i]*drag + CU[0]*sw*dt; pVY[i] = pVY[i]*drag + CU[1]*sw*dt + (pB[i] > .3 ? SH*.012*dt : 0);
+    x += pVX[i]*dt*(.6 + pZ[i]*.6); y += pVY[i]*dt*(.6 + pZ[i]*.6);
+    if (x < 0) x += W; else if (x >= W) x -= W; if (y < 0) y += H; else if (y >= H) y -= H;
+    pX[i] = x; pY[i] = y;
+    pB[i] *= dec; if (pQ[i] < 1) pQ[i] = Math.min(1, pQ[i] + rec);
+    if (pB[i] > .02) nl++;
+  }
+  flashes = fl; lit = nl;
+  for (let k = 0; k < 4; k++) { const R = RINGS[k]; if (!R.on) continue; R.r += R.sp*dt; R.sp *= Math.exp(-dt*.35); if (R.r > Math.hypot(W, H)) R.on = false; }
+}
+// fold the stirring of this frame into the field the plankton read: it decays quickly, the eddies slowly
+function fieldStep(dt, now){
+  const segK = segLive(now), de = Math.exp(-dt/.13), dv = Math.exp(-dt/.35), dt2 = Math.exp(-dt/1.6);
+  if (!segK && hasSeg) { for (let i = 0; i < NG; i++) { gVX[i] *= dv; gVY[i] *= dv; } }
+  blurGrid(gT, 1);
+  let s = 0;
+  for (let i = 0; i < NG; i++) { const t = gT[i]; gE[i] = Math.max(gE[i]*de, Math.min(1.5, t)); s += gE[i]; gT[i] = 0;
+    gTurb[i] = Math.max(gTurb[i]*dt2, Math.min(1, gE[i]*.8)); gVX[i] *= dv; gVY[i] *= dv; }
+  stirE = s/NG;
+}
+function blurVel(){ blurGrid(gVX, 1); blurGrid(gVY, 1); blurGrid(gTurb, 1); }
+
+/* ---------------- sound ---------------- */
+let AC = null, master = null, recDest = null, waveG = null, waveF = null, fizzG = null, fizzF = null, micAn = null, micBuf = null, micAvg = .01, lastClap = 0;
+function noiseBuf(sec, brown){ const n = AC.sampleRate*sec | 0, b = AC.createBuffer(1, n, AC.sampleRate), d = b.getChannelData(0); let l = 0;
+  for (let i = 0; i < n; i++) { const w = Math.random()*2 - 1; if (brown) { l = (l + .02*w)/1.02; d[i] = l*3.5; } else d[i] = w; } return b; }
+function initAudio(){
+  if (AC) return; const C = window.AudioContext || window.webkitAudioContext; if (!C) return; AC = new C();
+  master = AC.createGain(); master.gain.value = .9; const comp = AC.createDynamicsCompressor(); comp.threshold.value = -16; comp.ratio.value = 4;
+  master.connect(comp); comp.connect(AC.destination); recDest = AC.createMediaStreamDestination(); comp.connect(recDest);
+  // the far surf: brown noise, low, swelling slowly
+  const w = AC.createBufferSource(); w.buffer = noiseBuf(4, true); w.loop = true; waveF = AC.createBiquadFilter(); waveF.type = 'lowpass'; waveF.frequency.value = 340;
+  waveG = AC.createGain(); waveG.gain.value = 0; w.connect(waveF); waveF.connect(waveG); waveG.connect(master); w.start();
+  // the hiss of water cut by a hand
+  const f = AC.createBufferSource(); f.buffer = noiseBuf(2, false); f.loop = true; fizzF = AC.createBiquadFilter(); fizzF.type = 'bandpass'; fizzF.frequency.value = 2600; fizzF.Q.value = .7;
+  fizzG = AC.createGain(); fizzG.gain.value = 0; f.connect(fizzF); fizzF.connect(fizzG); fizzG.connect(master); f.start();
+}
+const PENTA = [1568, 1760, 2093, 2349, 2637, 3136, 3520, 4186];
+let pingBudget = 0;
+function ping(pan, g){
+  if (!AC || !sndOn) return; const t = AC.currentTime, o = AC.createOscillator(), e = AC.createGain(), p = AC.createStereoPanner ? AC.createStereoPanner() : null;
+  o.type = 'sine'; o.frequency.value = PENTA[(rnd()*PENTA.length) | 0]*(L.id === 'UMIHOTARU' ? .5 : 1);
+  e.gain.setValueAtTime(0, t); e.gain.linearRampToValueAtTime(.022*g, t + .004); e.gain.exponentialRampToValueAtTime(.0001, t + .35 + rnd()*.4);
+  o.connect(e); if (p) { p.pan.value = clamp(pan*2 - 1, -1, 1); e.connect(p); p.connect(master); } else e.connect(master);
+  o.start(t); o.stop(t + .9);
+}
+function boom(pan, k){
+  if (!AC || !sndOn) return; const t = AC.currentTime;
+  const o = AC.createOscillator(), e = AC.createGain(); o.type = 'sine'; o.frequency.setValueAtTime(78, t); o.frequency.exponentialRampToValueAtTime(38, t + 1.6);
+  e.gain.setValueAtTime(0, t); e.gain.linearRampToValueAtTime(.32*k, t + .03); e.gain.exponentialRampToValueAtTime(.0001, t + 2.4); o.connect(e); e.connect(master); o.start(t); o.stop(t + 2.5);
+  const n = AC.createBufferSource(); n.buffer = noiseBuf(2.5, false); const nf = AC.createBiquadFilter(); nf.type = 'lowpass'; nf.frequency.setValueAtTime(1800, t); nf.frequency.exponentialRampToValueAtTime(180, t + 2);
+  const ng = AC.createGain(); ng.gain.setValueAtTime(0, t); ng.gain.linearRampToValueAtTime(.12*k, t + .08); ng.gain.exponentialRampToValueAtTime(.0001, t + 2.2);
+  n.connect(nf); nf.connect(ng); ng.connect(master); n.start(t); n.stop(t + 2.4);
+  for (let j = 0; j < 6; j++) setTimeout(() => ping(pan + (rnd() - .5)*.6, .9), 60 + j*90 + rnd()*60);
+}
+async function initMic(){
+  try { const s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, video: false });
+    if (!AC) return; const src = AC.createMediaStreamSource(s); micAn = AC.createAnalyser(); micAn.fftSize = 1024; micBuf = new Float32Array(micAn.fftSize); src.connect(micAn); }
+  catch (e) { micAn = null; }
+}
+// a single clap: a sharp, loud attack well above the room's level
+function listenClap(now){
+  if (!micAn || !clapOn) return false; micAn.getFloatTimeDomainData(micBuf); let s = 0, pk = 0;
+  for (let i = 0; i < micBuf.length; i++) { const v = micBuf[i]; s += v*v; const a = v < 0 ? -v : v; if (a > pk) pk = a; }
+  const rms = Math.sqrt(s/micBuf.length); const hit = rms > .09 && pk > .35 && rms > micAvg*5 && now - lastClap > 1400;
+  micAvg += (rms - micAvg)*(rms > micAvg ? .05 : .2); if (hit) lastClap = now; return hit;
+}
+function audioTick(dt){
+  if (!AC) return; const t = AC.currentTime, on = sndOn ? 1 : 0;
+  waveG.gain.setTargetAtTime(on*fxMix*(.06 + .035*Math.sin(t*.42) + .02*Math.sin(t*.13)), t, .3);
+  waveF.frequency.setTargetAtTime(260 + 140*Math.sin(t*.42) + stirE*900, t, .3);
+  fizzG.gain.setTargetAtTime(on*fxMix*Math.min(.09, stirE*1.6), t, .06);
+  fizzF.frequency.setTargetAtTime(1900 + stirE*9000, t, .1);
+  pingBudget = Math.min(3, pingBudget + dt*14);
+  if (fxMix > .5 && flashes > 6 && pingBudget >= 1) { const n = Math.min(pingBudget | 0, 1 + (flashes > 80 ? 1 : 0)); for (let k = 0; k < n; k++) ping(massN ? massX/W + (rnd() - .5)*.4 : rnd(), Math.min(1.2, .35 + flashes/200)); pingBudget -= n; }
+}
+
+/* ---------------- the switch: plain camera ⇄ the night sea ---------------- */
+let fx = false, fxMix = 0, plainK = 1, warm = 0, swT = 99, swDir = 0, expoG = 1;
+function setFx(on){
+  if (on === fx) return; fx = on; swT = 0; swDir = on ? 1 : -1;
+  $('fx').textContent = on ? '◑ 明かりをつける' : '◐ 明かりを消す'; $('fx').classList.toggle('glow', !on);
+  if (on && AC && sndOn) { const t = AC.currentTime, o = AC.createOscillator(), e = AC.createGain(); o.type = 'triangle'; o.frequency.value = 120;
+    e.gain.setValueAtTime(0, t); e.gain.linearRampToValueAtTime(.07, t + .005); e.gain.exponentialRampToValueAtTime(.0001, t + .18); o.connect(e); e.connect(master); o.start(t); o.stop(t + .2); }
+  if (on) say('', 0);
+}
+const ease = x => x <= 0 ? 0 : x >= 1 ? 1 : x*x*(3 - 2*x);
+function switchStep(dt){
+  swT += dt;
+  if (swDir > 0) {
+    // the lights go down, a beat of darkness, then the first ring rises from where you stand
+    plainK = 1 - ease(swT/.7); warm = ease(swT/.5);
+    fxMix = ease((swT - .55)/.5);
+    if (swT >= .95 && swT - dt < .95) surge(massN > 40 ? massX : W/2, massN > 40 ? Math.min(H*.92, massY + SH*.25) : H*.7, 1.15);
+    if (swT > 2) swDir = 0;
+  } else if (swDir < 0) {
+    fxMix = 1 - ease(swT/.6); plainK = ease((swT - .35)/.6); warm = 1 - ease((swT - .35)/.8);
+    if (swT > 1.4) swDir = 0;
+  } else { fxMix = fx ? 1 : 0; plainK = fx ? 0 : 1; warm = fx ? 1 : 0; }
+}
+
+/* ---------------- the frame ---------------- */
+let fpsA = 30, T = 0, lastNow = 0, frameN = 0, shotReq = false, awayT = 0, nLit = 0;
+function bindT(unit, t, prog, name){ gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(prog.u(name), unit); }
+function blur(A, B){ gl.useProgram(PBL.p);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, B.f); gl.viewport(0, 0, B.w, B.h); bindT(0, A.t, PBL, 'uT'); gl.uniform2f(PBL.u('uDir'), 1/A.w, 0); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, A.f); gl.viewport(0, 0, A.w, A.h); bindT(0, B.t, PBL, 'uT'); gl.uniform2f(PBL.u('uDir'), 0, 1/A.h); gl.drawArrays(gl.TRIANGLES, 0, 3); }
+function down(A, B){ gl.useProgram(PDN.p); gl.bindFramebuffer(gl.FRAMEBUFFER, B.f); gl.viewport(0, 0, B.w, B.h); bindT(0, A.t, PDN, 'uT');
+  gl.uniform2f(PDN.u('uPx'), 1.2/A.w, 1.2/A.h); gl.drawArrays(gl.TRIANGLES, 0, 3); }
+function frame(now){
+  requestAnimationFrame(frame);
+  resize();
+  const rdt = lastNow ? clamp((now - lastNow)/1000, 0, 1) : 1/60, dt = Math.min(rdt, .25); lastNow = now; T += dt; frameN++; if (rdt > 0) fpsA += (1/rdt - fpsA)*.05;
+  switchStep(rdt);
+  detect(now); readLuma(now);
+  if (listenClap(now) && fx && fxMix > .8) surge(massN > 40 ? massX : W/2, massN > 40 ? massY : H/2, 1.35);
+  fieldStep(dt, now); if (frameN % 2 === 0) blurVel();
+  N = Math.min(NMAX, Math.round(NBASE*densK*L.n));
+  if (fxMix > .005 || swDir > 0) stepP(dt, T);
+  // nobody in front of the camera for a while
+  if (fx && hasSeg && segLive(now) && massN < 30) { awayT += rdt; if (awayT > 3 && !statusEl.textContent) say('カメラの前に立ってください', 2500); } else awayT = 0;
+
+  if (camOK && vid.readyState >= 2) { gl.bindTexture(gl.TEXTURE_2D, vidTex); try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, vid); } catch (e) {} }
+
+  // the plankton that are alight this frame
+  let n = 0;
+  if (fxMix > .005) for (let i = 0; i < N; i++) { const b = pB[i]; if (b < .015) continue; const j = n*4; ptData[j] = pX[i]; ptData[j + 1] = pY[i]; ptData[j + 2] = b; ptData[j + 3] = pZ[i]; n++; }
+  nLit = n;
+
+  // render 1: their glow, at half size
+  gl.bindFramebuffer(gl.FRAMEBUFFER, TG.f); gl.viewport(0, 0, TG.w, TG.h); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  if (n) {
+    gl.bindVertexArray(ptVAO); gl.bindBuffer(gl.ARRAY_BUFFER, ptBuf); gl.bufferData(gl.ARRAY_BUFFER, ptData.subarray(0, n*4), gl.STREAM_DRAW);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+    gl.useProgram(PGL.p); gl.uniform2f(PGL.u('uRes'), W, H); gl.uniform1f(PGL.u('uSize'), SH*.03*L.size*.5); gl.uniform1f(PGL.u('uBok'), 1.7/L.size); gl.uniform3fv(PGL.u('uCol'), L.glow);
+    gl.drawArrays(gl.POINTS, 0, n); gl.disable(gl.BLEND);
+  }
+  // render 2: the light they throw, near (1/6) and wide (1/20)
+  gl.bindVertexArray(quadVAO);
+  down(TG, TQ1); blur(TQ1, TQ2); blur(TQ1, TQ2);
+  down(TQ1, TE1); blur(TE1, TE2); blur(TE1, TE2); blur(TE1, TE2);
+
+  // render 3: the picture
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H);
+  gl.useProgram(PFIN.p); const u = PFIN.u;
+  bindT(0, vidTex, PFIN, 'uV'); bindT(1, segTex, PFIN, 'uS'); bindT(2, TG.t, PFIN, 'uG'); bindT(3, TQ1.t, PFIN, 'uQ'); bindT(4, TE1.t, PFIN, 'uE');
+  const [csx, csy] = camScale();
+  gl.uniform2f(u('uRes'), W, H); gl.uniform2f(u('uCS'), csx, csy); gl.uniform1f(u('uMir'), mirrored() ? 1 : 0); gl.uniform1f(u('uSegOK'), segLive(now) ? 1 : 0);
+  gl.uniform1f(u('uFx'), fxMix); gl.uniform1f(u('uPlain'), plainK); gl.uniform1f(u('uWarm'), warm); gl.uniform1f(u('uAmb'), ambK); gl.uniform1f(u('uExpo'), expoG);
+  gl.uniform1f(u('uT'), T); gl.uniform1f(u('uGrain'), grainK); gl.uniform1f(u('uMono'), L.mono); gl.uniform1f(u('uSkin'), L.skin);
+  gl.uniform3fv(u('uMoon'), L.moon); gl.uniform3fv(u('uDeep0'), L.d0); gl.uniform3fv(u('uDeep1'), L.d1); gl.uniform3fv(u('uTint'), L.tint);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  // render 4: the sharp cores on top
+  if (n) {
+    gl.bindVertexArray(ptVAO); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+    gl.useProgram(PCO.p); gl.uniform2f(PCO.u('uRes'), W, H); gl.uniform1f(PCO.u('uSize'), Math.max(2, SH*.0042)); gl.uniform1f(PCO.u('uBok'), 0); gl.uniform3fv(PCO.u('uCol'), L.core);
+    gl.uniform1f(PCO.u('uK'), L.coreK*fxMix); gl.drawArrays(gl.POINTS, 0, n); gl.disable(gl.BLEND);
+  }
+  gl.bindVertexArray(null);
+  audioTick(rdt);
+  if (shotReq) { shotReq = false; saveShot(); }
+}
+
+/* ---------------- UI ---------------- */
+function nextLook(){ lookI = (lookI + 1) % LOOKS.length; L = LOOKS[lookI]; $('look').textContent = L.jp; $('brand').innerHTML = 'YAKOU<small>' + L.id + ' ／ ' + L.jp + '</small>';
+  if (fx && fxMix > .8) surge(massN > 40 ? massX : W/2, massN > 40 ? massY : H/2, .7); }
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  try { initAudio(); if (AC && AC.state === 'suspended') AC.resume().catch(() => {}); } catch (e) { console.warn(e); }
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  say('人物の切り抜きを読み込み中…'); initSeg(); initMic();
+};
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  lastVT = -1; haveL = false; haveM = false; mapKey = ''; mskKey = ''; gE.fill(0); gVX.fill(0); gVY.fill(0); gTurb.fill(0);
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+cv.addEventListener('pointerdown', e => { const p = $('panel'); if (!p.classList.contains('hide')) { p.classList.add('hide'); return; }
+  if (!fx) { setFx(true); return; } if (fxMix > .8) surge(e.clientX*W/innerWidth, e.clientY*H/innerHeight, 1); });
+$('look').onclick = () => nextLook();
+$('fx').onclick = () => setFx(!fx);
+$('sens').oninput = e => { sens = +e.target.value; };
+$('tau').oninput = e => { tauK = +e.target.value; };
+$('dens').oninput = e => { densK = +e.target.value; };
+$('amb').oninput = e => { ambK = +e.target.value; };
+$('grain').oninput = e => { grainK = +e.target.value; };
+$('snd').onclick = e => { sndOn = !sndOn; e.currentTarget.textContent = sndOn ? '音：あり' : '音：なし'; };
+$('clap').onclick = e => { clapOn = !clapOn; e.currentTarget.textContent = clapOn ? '手拍子：あり' : '手拍子：なし'; };
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'yakou_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording') { mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder) { say('このブラウザでは録画できません', 3000); return; }
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracks), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err) { say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'yakou_' + Date.now() + '.' + ext;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+// for the checks: read the state, set a few things, count the light in a box
+window.__yakou = {
+  state: () => { let sx = 0, sy = 0, sb = 0; for (let i = 0; i < N; i++) { const b = pB[i]; if (b > .15) { sx += pX[i]*b; sy += pY[i]*b; sb += b; } }
+    return { fx, fxMix: +fxMix.toFixed(2), look: L.id, seg: hasSeg, segLive: segLive(performance.now()), segFailed, lit: nLit, flashes, stirE: +stirE.toFixed(4),
+      massX: +massX.toFixed(1), massY: +massY.toFixed(1), massN, litX: sb ? +(sx/sb).toFixed(1) : null, litY: sb ? +(sy/sb).toFixed(1) : null, litSum: +sb.toFixed(1),
+      surges, fps: +fpsA.toFixed(1), W, H, N, GW, GH, expo: +expoG.toFixed(2), half: HALF, facing, err: $('err').textContent }; },
+  litIn: (x0, y0, x1, y1) => { let s = 0; for (let i = 0; i < N; i++) if (pX[i] >= x0 && pX[i] < x1 && pY[i] >= y0 && pY[i] < y1) s += pB[i]; return +s.toFixed(2); },
+  set: o => { if ('seed' in o) { let s = o.seed >>> 0; rnd = () => ((s = (s*1664525 + 1013904223) >>> 0)/4294967296); wrapAll(); }
+    if ('fx' in o) setFx(!!o.fx); if ('settle' in o) { swDir = 0; swT = 9; }
+    if ('look' in o) for (let k = 0; k < 4 && L.id !== o.look; k++) nextLook();
+    if ('sens' in o) sens = o.sens; if ('grain' in o) grainK = o.grain; if ('amb' in o) ambK = o.amb; },
+  surge: (x, y, k) => surge(x, y, k || 1),
+  ingest: (data, w, h) => ingestMask(data, w, h, performance.now()),
+};
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
