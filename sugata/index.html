@@ -1,0 +1,822 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#ecebe6">
+<title>SUGATA ─ 線と点になったあなた</title>
+<meta name="description" content="カメラに映ったあなたが、ベタ塗りの色と一本の太さの黒い線、点の目だけで描き直された肖像になる。動くと、色ちがいの服を着たあなたの分身が一枚ずつはがれて歩き去っていく。">
+<!--
+  SUGATA 姿 ─ 線と点になったあなた（エフェクト）
+
+  REFERENCE  ジュリアン・オピーの肖像と歩く人たち ──『Blur: The Best Of』（2000）のジャケットの四人の顔、
+             「Walking in Melbourne」（2018）などの歩く人の連作、LED パネルで瞬きする肖像。
+             追いかけた細部：線は太さが一本だけで、角はすべて丸い／目は塗りつぶした黒い点、まばたきは横棒になる／
+             鼻は片側だけの一本の線、口も一本の線／髪はひとかたまりのベタ／影もグラデーションも無い／
+             背景は一色のベタ面／歩く人は顔を描かず、服の色だけがひとりずつちがう／ジャケットは四つの顔が色ちがいの地に並ぶ。
+  ONE LINE   「明るいベタの地に、一本の黒い線と点の目だけで描き直されたあなた。動くと、色ちがいの服のあなたが
+              一枚ずつはがれて横へ歩き去り、画面が歩く人の列で埋まる」
+  LAYERS     1 肖像（主役）。人物の切り抜きを髪・顔・肌・服の四つの面に分け、なめらかな輪郭のベタ塗りと黒い線で描き直す。
+               色はその人の実際の色から取り、ベタの一色に整える
+             2 顔。顔の網から、目は黒い点（まばたきすると横棒）、鼻は影の側だけの一本の線、口は一本の線（あけると黒い面）
+             3 歩く人（動きへの反応）。動くと、そのときの姿が服の色を変えて一枚ずつはがれ、動いた向きへ歩き去る。
+               激しく動くほど列が長くなり、止まると皆いなくなってあなただけが残る
+             4 ジャケット（タップ）。画面が田の字の四枚に割れ、四色の地に、少しずつ遅れたあなたの顔が並ぶ。もう一度タップで戻る
+             5 四つの版：GALLERY（白い壁）／SLEEVE（四色の地）／LED（電光掲示板の粒）／INK（白黒のみ）
+  SWITCH     素のカメラ ⇄ 姿。まず黒い線が輪郭を一筆でなぞり、地の色がスキージーのように横へ刷られ、
+             服・髪・顔の色が版を重ねるように一枚ずつ入る。戻すと逆の順に版がはがれる
+  PALETTE    地 #ecebe6 ／ 線 #141414 ／ 歩く人の服 #d8452c #2f62c9 #f2c230 #3f9a5b #e98bb0 #7a55c0
+  TYPE       Outfit（題字。幾何学的なサンセリフ）・Azeret Mono（小さな英字）・Murecho（日本語）
+  MOTION     肖像はなめらかに追いかけ、歩く人は一定の速さですべる。版の切り替えは硬いカットで、フェードは使わない
+  TECH       Canvas 2D。MediaPipe ImageSegmenter（selfie_multiclass）の髪・顔・肌・服の確からしさを画面の格子に写して
+             マーチング・スクエアで等値線を取り、等間隔に打ち直してなめらかにした閉曲線を evenodd で塗る。
+             FaceLandmarker の顔の網から目・鼻・口。LED 版は一度描いた画面を粒の大きさに縮めて、穴あきの板ごしに見せる。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;500&family=Azeret+Mono:wght@300;400&family=Murecho:wght@400;500&display=swap">
+<style>
+  :root{--bg:#ecebe6;--ink:#141414;--dim:rgba(20,20,20,.55);--line:rgba(20,20,20,.22);--pill:rgba(250,249,246,.82)}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);overflow:hidden;font-family:"Murecho","Hiragino Sans",sans-serif;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #cv{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  #brand{position:fixed;left:calc(env(safe-area-inset-left) + 18px);top:calc(env(safe-area-inset-top) + 15px);pointer-events:none;z-index:2;
+    font-family:"Outfit",sans-serif;font-weight:500;font-size:19px;letter-spacing:.34em;line-height:1;color:var(--ink);mix-blend-mode:normal}
+  #brand small{display:block;margin-top:8px;font-family:"Azeret Mono",monospace;font-weight:300;font-size:9px;letter-spacing:.28em;color:var(--dim)}
+  .dark #brand{color:#f2f1ec} .dark #brand small{color:rgba(242,241,236,.6)}
+  #status{position:fixed;left:calc(env(safe-area-inset-left) + 18px);top:calc(env(safe-area-inset-top) + 58px);font-size:11px;letter-spacing:.06em;
+    pointer-events:none;white-space:pre-line;line-height:1.9;max-width:calc(100vw - 130px);z-index:2}
+  #status:not(:empty){background:var(--pill);padding:4px 10px;border-radius:3px}
+  .btn{appearance:none;font:inherit;font-size:11px;letter-spacing:.12em;color:var(--ink);background:var(--pill);border:1px solid var(--line);
+    border-radius:999px;height:38px;min-width:38px;padding:0 15px;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);white-space:nowrap}
+  .btn:active{background:#fff}
+  .mono{font-family:"Azeret Mono",monospace;font-weight:400}
+  #rec.on{border-color:#d8452c;color:#fff;background:#d8452c}
+  #fx{border-color:var(--ink);background:var(--ink);color:#f2f1ec}
+  #fx.off{background:var(--pill);color:var(--ink);border-color:var(--line)}
+  #four.on{background:var(--ink);color:#f2f1ec;border-color:var(--ink)}
+  .tb{position:fixed;right:calc(env(safe-area-inset-right) + 14px);z-index:3;display:none}
+  .live .tb{display:block}
+  #gear{top:calc(env(safe-area-inset-top) + 12px);padding:0;font-size:15px}
+  #flip{top:calc(env(safe-area-inset-top) + 58px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:7px;align-items:center;z-index:3;
+    padding:14px 10px calc(env(safe-area-inset-bottom) + 18px);pointer-events:none;flex-wrap:wrap}
+  .live #bar{display:flex}
+  #bar .btn{pointer-events:auto}
+  #shot{width:44px;height:44px;padding:0;position:relative;border-radius:50%}
+  #shot::after{content:"";position:absolute;inset:10px;border-radius:50%;border:1.5px solid var(--ink)}
+  #look{min-width:86px}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 14px);top:calc(env(safe-area-inset-top) + 106px);z-index:3;width:min(282px,calc(100vw - 28px));
+    padding:14px 16px;border:1px solid var(--line);border-radius:12px;background:rgba(250,249,246,.94);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+    display:flex;flex-direction:column;gap:10px;transition:opacity .25s}
+  #panel.hide{opacity:0;pointer-events:none}
+  .sl{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px;color:var(--dim)}
+  .sl input{width:150px;accent-color:var(--ink)}
+  .row{display:flex;flex-wrap:wrap;gap:8px}
+  .row .btn{height:32px;font-size:10px;padding:0 11px}
+  #panel .note{font-size:10px;line-height:1.9;color:var(--dim)}
+  #start{position:fixed;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:24px;text-align:center;background:var(--bg)}
+  #start svg{width:clamp(96px,26vw,140px);height:auto}
+  #start h1{margin:0;font-family:"Outfit",sans-serif;font-weight:500;font-size:clamp(44px,13vw,82px);letter-spacing:.3em;padding-left:.3em;line-height:1}
+  #start .jp{font-size:12px;letter-spacing:.5em;padding-left:.5em;color:var(--dim)}
+  #start p{margin:4px 0 0;max-width:330px;font-size:13px;line-height:2.1}
+  #go{appearance:none;font:inherit;font-family:"Azeret Mono",monospace;font-size:13px;letter-spacing:.5em;padding:14px 40px 14px 46px;border-radius:999px;
+    border:2px solid var(--ink);background:var(--ink);color:#f2f1ec;margin-top:6px}
+  #go:active{background:transparent;color:var(--ink)}
+  #err{color:var(--ink);font-size:12px;line-height:1.8;max-width:340px;white-space:pre-line;min-height:1em}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<div id="brand">SUGATA<small>GALLERY ／ 白い壁</small></div>
+<div id="status"></div>
+
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<div id="bar">
+  <button class="btn" id="look">白い壁</button>
+  <button class="btn" id="four">田 ジャケット</button>
+  <button class="btn off" id="fx">姿にする</button>
+  <button class="btn mono" id="rec">● REC</button>
+  <button class="btn" id="shot" aria-label="いまの画面を保存"></button>
+</div>
+<div id="panel" class="hide">
+  <label class="sl">線の太さ<input id="lw" type="range" min="0.4" max="2.2" step="0.05" value="1"></label>
+  <label class="sl">線のなめらかさ<input id="sm" type="range" min="1" max="9" step="1" value="5"></label>
+  <label class="sl">歩く人の数<input id="wn" type="range" min="0" max="14" step="1" value="10"></label>
+  <label class="sl">歩く速さ<input id="ws" type="range" min="0.3" max="2.5" step="0.05" value="1"></label>
+  <label class="sl">分かれやすさ<input id="wk" type="range" min="0.3" max="2.5" step="0.05" value="1"></label>
+  <div class="row">
+    <button class="btn" id="feat">顔：あり</button>
+    <button class="btn" id="walk">歩く人：あり</button>
+    <button class="btn" id="own">服：本人の色</button>
+  </div>
+  <div class="note">動くと、服の色を変えたあなたが一枚ずつはがれて歩き去る。<br>画面をタップすると、四つの顔が並ぶジャケットになる。</div>
+</div>
+
+<div id="start">
+  <svg viewBox="0 0 120 120" aria-hidden="true"><rect width="120" height="120" fill="#f2c230"/>
+    <path d="M60 24c-17 0-27 13-27 30 0 19 11 34 27 34s27-15 27-34c0-17-10-30-27-30z" fill="#e8c4a8" stroke="#141414" stroke-width="3.2"/>
+    <path d="M33 52c0-18 12-30 27-30s28 11 28 28c-6-9-17-13-29-13-11 0-20 5-26 15z" fill="#2a2522" stroke="#141414" stroke-width="3.2" stroke-linejoin="round"/>
+    <circle cx="49" cy="58" r="3.6" fill="#141414"/><circle cx="71" cy="58" r="3.6" fill="#141414"/>
+    <path d="M58 60c-1 6-3 10-1 12 1 1 4 1 6 0" fill="none" stroke="#141414" stroke-width="2.6" stroke-linecap="round"/>
+    <path d="M51 77c6 2 12 2 18 0" fill="none" stroke="#141414" stroke-width="2.6" stroke-linecap="round"/>
+    <path d="M22 120c2-17 16-26 38-26s36 9 38 26" fill="#2f62c9" stroke="#141414" stroke-width="3.2"/></svg>
+  <h1>SUGATA</h1>
+  <div class="jp">線と点になったあなた</div>
+  <p>あなたが、ベタの色と一本の黒い線、<br>点の目だけで描き直される。<br>動くと、色ちがいのあなたが<br>一枚ずつはがれて歩き去っていく。</p>
+  <button id="go">START</button>
+  <div id="err"></div>
+</div>
+<script type="module">
+const $ = id => document.getElementById(id);
+const cv = $('cv'), vid = $('vid'), statusEl = $('status');
+const ctx = cv.getContext('2d', { alpha: false });
+const say = (t, ms) => { statusEl.textContent = t; clearTimeout(say.t); if (ms) say.t = setTimeout(() => { if (statusEl.textContent === t) statusEl.textContent = ''; }, ms); };
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+const fin = v => typeof v === 'number' && Number.isFinite(v);
+const sstep = (a, b, x) => { const t = clamp((x - a)/(b - a), 0, 1); return t*t*(3 - 2*t); };
+const mk = (w, h) => { const c = document.createElement('canvas'); c.width = Math.max(1, w | 0); c.height = Math.max(1, h | 0); return c; };
+const mobile = /iPhone|iPad|Android/i.test(navigator.userAgent) || Math.min(screen.width, screen.height) < 600;
+function srand(seed){ let s = seed >>> 0; return () => ((s = (s*1664525 + 1013904223) >>> 0)/4294967296); }
+let rnd = Math.random;
+
+/* ---------------- the four versions ---------------- */
+// bg: the ground (SLEEVE uses one per panel). ink: the line. mono: greys only. led: shown through an LED board.
+const WALKC = [[216, 69, 44], [47, 98, 201], [242, 194, 48], [63, 154, 91], [233, 139, 176], [122, 85, 192], [240, 138, 36], [28, 28, 28]];
+const LOOKS = [
+  { id: 'GALLERY', jp: '白い壁', bg: [[236, 235, 230], [231, 229, 222], [238, 236, 231], [228, 227, 223]], ink: [20, 20, 20], dark: false },
+  { id: 'SLEEVE', jp: '四色の地', bg: [[240, 139, 58], [92, 182, 132], [242, 207, 64], [86, 134, 214]], ink: [20, 20, 20], dark: false },
+  { id: 'LED', jp: '電光', bg: [[26, 44, 96], [96, 26, 52], [20, 70, 60], [70, 52, 18]], ink: [0, 0, 0], dark: true, led: true },
+  { id: 'INK', jp: '白黒', bg: [[246, 245, 241], [20, 20, 20], [246, 245, 241], [200, 199, 195]], ink: [16, 16, 16], dark: false, mono: true },
+];
+let lookI = 0, LK = LOOKS[0];
+const css = c => 'rgb(' + (c[0] | 0) + ',' + (c[1] | 0) + ',' + (c[2] | 0) + ')';
+
+/* ---------------- sizes and the screen grid ---------------- */
+let W = 0, H = 0, SH = 1, GS = 8, GW = 8, GH = 8, PW = 12, PH = 12;
+const MAXG = 34000, MAXP = 38000, NFLD = 4; // fields: 0 person, 1 hair, 2 face skin, 3 clothes
+const gF = []; for (let f = 0; f < NFLD; f++) gF.push(new Float32Array(MAXG));
+const gPrev = new Float32Array(MAXG), gTmp = new Float32Array(MAXG), gMsk = new Int32Array(MAXG), gCam = new Int32Array(MAXG), gP = new Float32Array(MAXP);
+const eNb0 = new Int32Array(MAXP*2), eNb1 = new Int32Array(MAXP*2), eX = new Float32Array(MAXP*2), eY = new Float32Array(MAXP*2), eVis = new Uint8Array(MAXP*2), eTouched = new Int32Array(MAXP*2);
+eNb0.fill(-1); eNb1.fill(-1);
+let mskKey = '', camKey = '';
+let LEDLO = null, XLO = null, LEDMASK = null, LEDDIM = null, LEDP = 8;
+function resize(){
+  const dpr = Math.min(devicePixelRatio || 1, 2); let w = innerWidth*dpr, h = innerHeight*dpr;
+  const k = Math.min(1, Math.sqrt((mobile ? 1.15e6 : 1.6e6)/(w*h))); w = Math.max(16, Math.round(w*k)); h = Math.max(16, Math.round(h*k));
+  if (w === W && h === H) return; W = cv.width = w; H = cv.height = h; SH = Math.min(W, H);
+  GS = SH/112; GW = Math.ceil(W/GS); GH = Math.ceil(H/GS);
+  while (GW*GH > MAXG || (GW + 4)*(GH + 4) > MAXP) { GS *= 1.08; GW = Math.ceil(W/GS); GH = Math.ceil(H/GS); }
+  PW = GW + 4; PH = GH + 4; mskKey = ''; camKey = ''; for (const g of gF) g.fill(0); gPrev.fill(0);
+  hist.n = 0; for (const w2 of WALK) w2.alive = false;
+  buildLed();
+}
+addEventListener('resize', resize);
+// the LED board: a hole per lamp, and the faint grey of the lamps that are off
+function buildLed(){
+  LEDP = Math.max(4, Math.round(SH/92)); const lw = Math.ceil(W/LEDP), lh = Math.ceil(H/LEDP);
+  LEDLO = mk(lw, lh); XLO = LEDLO.getContext('2d');
+  const tile = mk(LEDP, LEDP), tx = tile.getContext('2d'), r = LEDP*.36;
+  tx.fillStyle = '#000'; tx.fillRect(0, 0, LEDP, LEDP); tx.globalCompositeOperation = 'destination-out'; tx.beginPath(); tx.arc(LEDP/2, LEDP/2, r, 0, 6.2832); tx.fill();
+  LEDMASK = tile;
+  const dim = mk(LEDP, LEDP), dx = dim.getContext('2d'); dx.fillStyle = 'rgb(14,14,16)'; dx.beginPath(); dx.arc(LEDP/2, LEDP/2, r, 0, 6.2832); dx.fill();
+  LEDDIM = dim;
+  LEDMASK.pat = null; LEDDIM.pat = null;
+}
+
+/* ---------------- camera ---------------- */
+let facing = 'user', stream = null, camOK = false;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+const mirrored = () => facing === 'user';
+function camScale(){ const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, sa = W/H, va = vw/vh; return sa < va ? [sa/va, 1] : [1, va/sa]; }
+function drawCover(x, img, iw, ih, w, h){
+  const s = Math.max(w/iw, h/ih), dw = iw*s, dh = ih*s;
+  x.save(); if (mirrored()) { x.translate(w, 0); x.scale(-1, 1); } x.drawImage(img, (w - dw)/2, (h - dh)/2, dw, dh); x.restore();
+}
+function toScreen(u, v, out){ const [cx, cy] = camScale(); if (mirrored()) u = 1 - u; out[0] = (.5 + (u - .5)/cx)*W; out[1] = (.5 + (v - .5)/cy)*H; }
+// grid cell -> index into a w x h picture of the camera frame (cover fit, mirrored like the screen)
+function buildMap(out, w, h){
+  const [cx, cy] = camScale(), mir = mirrored();
+  for (let gy = 0; gy < GH; gy++) { const sv = Math.min(1, (gy + .5)*GS/H), v = .5 + (sv - .5)*cy, iy = clamp(Math.floor(v*h), 0, h - 1);
+    for (let gx = 0; gx < GW; gx++) { const su = Math.min(1, (gx + .5)*GS/W); let u = .5 + (su - .5)*cx; if (mir) u = 1 - u;
+      out[gy*GW + gx] = iy*w + clamp(Math.floor(u*w), 0, w - 1); } }
+}
+
+/* ---------------- models ---------------- */
+let seg = null, face = null, modelFailed = false, segLoading = false, lastTs = 0, tick = 0, lastVT = -1;
+let hasSeg = false, lastMaskAt = -1e9, lastMaskT = 0, lastFaceAt = -1e9;
+const segLive = now => hasSeg && now - lastMaskAt < 1500;
+async function initModels(){
+  if (segLoading || seg) return; segLoading = true;
+  if (typeof window.__sugataTestSeg === 'function') { seg = { test: true }; face = typeof window.__sugataTestFace === 'function' ? { test: true } : null; segLoading = false; readyMsg(); return; }
+  try {
+    const V = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+    const fs = await V.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    const so = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite', delegate: d },
+      runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false });
+    const D0 = window.__sugataCPU ? 'CPU' : 'GPU';
+    try { seg = await V.ImageSegmenter.createFromOptions(fs, so(D0)); } catch (e) { seg = await V.ImageSegmenter.createFromOptions(fs, so('CPU')); }
+    const fo = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task', delegate: d },
+      runningMode: 'VIDEO', numFaces: 2 });
+    try { face = await V.FaceLandmarker.createFromOptions(fs, fo(D0)); } catch (e) { try { face = await V.FaceLandmarker.createFromOptions(fs, fo('CPU')); } catch (e2) { face = null; } }
+    readyMsg();
+  } catch (e) { console.warn(e); seg = null; modelFailed = true; say('人物の切り抜きを読み込めませんでした（ネット接続を確認）。\n姿を描けません。', 12000); }
+  segLoading = false;
+}
+function readyMsg(){ say(fx ? '' : '下の「姿にする」を押してください。', 6000); }
+
+/* ---------------- the camera colours, small ---------------- */
+const cC = mk(16, 16), cX = cC.getContext('2d', { willReadFrequently: true }); let cData = null, cW = 0, cH = 0;
+function sampleCam(){
+  if (!camOK || vid.readyState < 2 || !vid.videoWidth) return false;
+  const vw = vid.videoWidth, vh = vid.videoHeight, s = 128/Math.max(vw, vh), w = Math.max(8, Math.round(vw*s)), h = Math.max(8, Math.round(vh*s));
+  if (cC.width !== w || cC.height !== h) { cC.width = w; cC.height = h; }
+  try { cX.drawImage(vid, 0, 0, w, h); cData = cX.getImageData(0, 0, w, h).data; } catch (e) { cData = null; return false; }
+  cW = w; cH = h; return true;
+}
+
+/* ---------------- masks -> fields on the grid ---------------- */
+// categories of selfie_multiclass: 0 background, 1 hair, 2 body skin, 3 face skin, 4 clothes, 5 others
+let maskN = 0, maskDtA = 100, motionS = 0, stillT = 0, area = 0, pcx = 0, pcy = 0, pvx = 0, lastDir = 1, newMask = false;
+const colAcc = new Float64Array(16), FLAT = [[0, 0, 0], [40, 34, 30], [226, 190, 160], [226, 190, 160], [70, 90, 140]]; // [clothes, hair, face, skin] smoothed means
+const MEAN = [[90, 100, 130], [40, 34, 30], [210, 170, 140], [210, 170, 140]]; let meanInit = false;
+function ingestMasks(arrs, w, h, now){
+  if (!Array.isArray(arrs) || arrs.length < 5 || !(w > 0) || !(h > 0) || w*h > 4e6) return;
+  for (let c = 0; c < 5; c++) if (!arrs[c] || arrs[c].length < w*h) return;
+  const key = w + 'x' + h + ':' + W + 'x' + H + ':' + facing + ':' + (vid.videoWidth || 0) + 'x' + (vid.videoHeight || 0);
+  const fresh = key !== mskKey || !segLive(now);
+  if (key !== mskKey) { buildMap(gMsk, w, h); mskKey = key; }
+  const dtm = fresh ? 1/30 : clamp((now - lastMaskT)/1000, 1/90, .6); if (!fresh) maskDtA += (now - lastMaskT - maskDtA)*.2; lastMaskT = now; lastMaskAt = now; hasSeg = true; maskN++;
+  const haveCam = sampleCam();
+  if (haveCam) { const ck = cW + 'x' + cH + ':' + W + 'x' + H + ':' + facing; if (ck !== camKey) { buildMap(gCam, cW, cH); camKey = ck; } }
+  const bg = arrs[0], hair = arrs[1], bsk = arrs[2], fsk = arrs[3], clo = arrs[4], oth = arrs.length > 5 && arrs[5] && arrs[5].length >= w*h ? arrs[5] : null;
+  const k = fresh ? 1 : .6, n = GW*GH, P = gF[0], Hh = gF[1], Fs = gF[2], Bs = gF[3];
+  let ch = 0, a = 0, sx = 0, sy = 0; colAcc.fill(0);
+  for (let i = 0; i < n; i++) {
+    const j = gMsk[i]; let b = bg[j]; b = fin(b) ? clamp(b, 0, 1) : 1;
+    const pm = 1 - b, hm = clamp(+hair[j] || 0, 0, 1), fm = clamp(+fsk[j] || 0, 0, 1), sm = clamp(+bsk[j] || 0, 0, 1), cm = clamp((+clo[j] || 0) + (oth ? +oth[j] || 0 : 0), 0, 1);
+    gPrev[i] = P[i];
+    P[i] += (pm - P[i])*k; Hh[i] += (hm - Hh[i])*k; Fs[i] += (fm - Fs[i])*k; Bs[i] += (cm - Bs[i])*k;
+    ch += Math.abs(P[i] - gPrev[i]); a += P[i];
+    if (P[i] > .5) { sx += (i % GW)*P[i]; sy += ((i/GW) | 0)*P[i]; }
+    if (haveCam && cData) {
+      const q = gCam[i]*4, r = cData[q], g = cData[q + 1], bl = cData[q + 2];
+      const wc = cm > .6 ? 1 : 0, wh = hm > .6 ? 1 : 0, wf = fm > .6 ? 1 : 0, ws = sm > .6 ? 1 : 0;
+      if (wc) { colAcc[0] += r; colAcc[1] += g; colAcc[2] += bl; colAcc[3]++; }
+      if (wh) { colAcc[4] += r; colAcc[5] += g; colAcc[6] += bl; colAcc[7]++; }
+      if (wf) { colAcc[8] += r; colAcc[9] += g; colAcc[10] += bl; colAcc[11]++; }
+      if (ws) { colAcc[12] += r; colAcc[13] += g; colAcc[14] += bl; colAcc[15]++; }
+    }
+  }
+  area = a;
+  const mo = fresh ? 0 : ch/(a + 40)/dtm;
+  motionS += (mo - motionS)*Math.min(1, dtm*6);
+  if (a > 30) { const ncx = sx/Math.max(1, a)*GS, ncy = sy/Math.max(1, a)*GS;
+    if (!fresh && pcx) { const v = (ncx - pcx)/dtm; pvx += (v - pvx)*Math.min(1, dtm*5); } pcx = ncx; pcy = ncy; }
+  if (Math.abs(pvx) > SH*.05) lastDir = pvx > 0 ? 1 : -1;
+  if (motionS < .3) stillT += dtm; else stillT = 0;
+  if (fresh) { stillT = 0; motionS = 0; pvx = 0; }
+  // the colours: the person's own, slowly
+  const kc = !meanInit ? 1 : Math.min(1, dtm*1.2);
+  for (let f = 0; f < 4; f++) { const c = colAcc[f*4 + 3]; if (c > 6) { for (let q = 0; q < 3; q++) MEAN[f][q] += (colAcc[f*4 + q]/c - MEAN[f][q])*kc; } }
+  if (colAcc[11] <= 6 && colAcc[15] > 6) for (let q = 0; q < 3; q++) MEAN[2][q] = MEAN[3][q];
+  if (colAcc[3] + colAcc[7] + colAcc[11] + colAcc[15] > 30) meanInit = true;
+  flatten();
+  newMask = true;
+}
+// a measured colour -> one flat colour
+function rgb2hsl(r, g, b){ r /= 255; g /= 255; b /= 255; const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn)/2; let h = 0, s = 0;
+  if (mx !== mn) { const d = mx - mn; s = l > .5 ? d/(2 - mx - mn) : d/(mx + mn); h = mx === r ? (g - b)/d + (g < b ? 6 : 0) : mx === g ? (b - r)/d + 2 : (r - g)/d + 4; h /= 6; } return [h, s, l]; }
+function hsl2rgb(h, s, l, out){ const f = n => { const k = (n + h*12) % 12, a = s*Math.min(l, 1 - l); return 255*(l - a*Math.max(-1, Math.min(k - 3, 9 - k, 1))); };
+  out[0] = f(0); out[1] = f(8); out[2] = f(4); return out; }
+let skinTone = .7;
+const CLOTHP = [[43, 58, 103], [61, 111, 196], [143, 184, 222], [216, 69, 44], [240, 138, 36], [242, 194, 48], [63, 154, 91], [125, 138, 58], [233, 139, 176],
+  [122, 85, 192], [122, 78, 50], [217, 199, 163], [244, 242, 236], [189, 187, 181], [124, 122, 118], [58, 56, 54], [28, 28, 28], [150, 40, 52], [40, 110, 120]];
+const HAIRP = [[29, 26, 24], [59, 42, 32], [106, 70, 48], [138, 59, 34], [217, 178, 106], [185, 182, 176], [233, 230, 224]];
+// nearest swatch in a rough perceptual space (luma counts more; `lk` weights it further), with a little stickiness so it does not flicker
+const SNAPI = new Map();
+function snap(c, pal, out, lk){
+  const lab = q => { const l = q[0]*.3 + q[1]*.59 + q[2]*.11; return [l, (q[0] - l)*.7, (q[2] - l)*.7]; };
+  const a = lab(c); let best = 0, bd = 1e9; const prev = SNAPI.get(pal);
+  for (let i = 0; i < pal.length; i++) { const b = lab(pal[i]); let d = ((a[0] - b[0])*lk)**2*1.4 + (a[1] - b[1])**2 + (a[2] - b[2])**2; if (i === prev) d *= .55; if (d < bd) { bd = d; best = i; } }
+  SNAPI.set(pal, best); out[0] = pal[best][0]; out[1] = pal[best][1]; out[2] = pal[best][2];
+}
+function flatten(){
+  const [hc, sc, lc] = rgb2hsl(...MEAN[0]), [hh, shh, lh] = rgb2hsl(...MEAN[1]), [hf, sf, lf] = rgb2hsl(...MEAN[2]);
+  // the skin: the person's own hue and depth, cleaned and lifted a little (one flat tone for face and hands)
+  skinTone += (clamp(lf*1.08 + .06, .34, .84) - skinTone)*.5;
+  hsl2rgb(hf, clamp(sf*.85, .18, .52), skinTone, FLAT[2]); FLAT[3][0] = FLAT[2][0]; FLAT[3][1] = FLAT[2][1]; FLAT[3][2] = FLAT[2][2];
+  // the hair and the clothes: snapped to the nearest of a few clean flat colours (the person's own colour, made into a swatch)
+  snap(MEAN[1], HAIRP, FLAT[1], 1.4);
+  snap(MEAN[0], CLOTHP, FLAT[0], 1);
+  if (LK.mono) {
+    const g = v => { const l = (v[0]*.3 + v[1]*.59 + v[2]*.11); return l; };
+    const lv = [g(FLAT[0]), 30, 247, 247]; const q = lv[0] < 70 ? 24 : lv[0] < 150 ? 120 : 200; lv[0] = q;
+    for (let f = 0; f < 4; f++) { FLAT[f][0] = FLAT[f][1] = FLAT[f][2] = lv[f]; }
+    if (q === 24) { FLAT[1][0] = FLAT[1][1] = FLAT[1][2] = 24; }
+  }
+}
+
+/* ---------------- faces ---------------- */
+const FMAX = 2, faceXY = new Float32Array(FMAX*478*2), faceOK = new Uint8Array(FMAX), faceInit = new Uint8Array(FMAX);
+let nFaces = 0; const TMP2 = [0, 0];
+function ingestFaces(list, now){
+  let n = 0;
+  if (Array.isArray(list)) for (let f = 0; f < list.length && n < FMAX; f++) {
+    const lm = list[f]; if (!Array.isArray(lm) || lm.length < 468) continue;
+    let ok = true; for (let i = 0; i < 468; i++) { const p = lm[i]; if (!p || !fin(p.x) || !fin(p.y) || Math.abs(p.x) > 4 || Math.abs(p.y) > 4) { ok = false; break; } }
+    if (!ok) continue;
+    const o = n*478*2; let mv = 0;
+    if (faceInit[n]) { toScreen(lm[1].x, lm[1].y, TMP2); mv = Math.hypot(TMP2[0] - faceXY[o + 2], TMP2[1] - faceXY[o + 3])/SH; }
+    const k = !faceInit[n] ? 1 : Math.min(1, .5 + mv*30);
+    for (let i = 0; i < 468; i++) { toScreen(lm[i].x, lm[i].y, TMP2); faceXY[o + i*2] += (TMP2[0] - faceXY[o + i*2])*k; faceXY[o + i*2 + 1] += (TMP2[1] - faceXY[o + i*2 + 1])*k; }
+    faceInit[n] = 1; faceOK[n] = 1; n++;
+  }
+  for (let f = n; f < FMAX; f++) { faceOK[f] = 0; faceInit[f] = 0; }
+  nFaces = n; if (n) lastFaceAt = now;
+}
+function detect(now){
+  if (!seg || !camOK || vid.readyState < 2) return;
+  if (seg.test) {
+    if (now - lastMaskAt >= 30) { let r = null; try { r = window.__sugataTestSeg(vid, now); } catch (e) { r = null; } if (r && r.masks) ingestMasks(r.masks, r.width, r.height, now); }
+    if (face && face.test) { let f = null; try { f = window.__sugataTestFace(vid, now); } catch (e) { f = null; } ingestFaces(f, now); }
+    return;
+  }
+  if (vid.currentTime === lastVT) return; lastVT = vid.currentTime;
+  const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts;
+  if ((tick++ & 1) === 0 || !face) {
+    try { seg.segmentForVideo(vid, ts, r => { const ms = r && r.confidenceMasks; if (!ms || ms.length < 5) return;
+      try { const arrs = []; for (let c = 0; c < 5; c++) arrs.push(ms[c].getAsFloat32Array()); ingestMasks(arrs, ms[0].width, ms[0].height, now); } catch (e) {} }); } catch (e) {}
+  } else {
+    let r = null; try { r = face.detectForVideo(vid, ts); } catch (e) { r = null; }
+    ingestFaces(r && r.faceLandmarks, now);
+  }
+}
+
+/* ---------------- a figure: smooth closed loops per field, the face marks, the colours ---------------- */
+const FCAP = 12000, LCAP = 96, FEATN = 40;
+function mkFig(){ return { xy: new Float32Array(FCAP), np: 0, nl: 0, ls: new Int32Array(LCAP), lc: new Int32Array(LCAP), lf: new Uint8Array(LCAP), ll: new Float32Array(LCAP),
+  feat: new Float32Array(FMAX*FEATN), nfeat: 0, col: [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]], t: 0, ok: false, x0: 0, y0: 0, x1: 0, y1: 0, hx: 0, hy: 0, hr: 0 }; }
+function figCopy(D, S){ D.xy.set(S.xy.subarray(0, S.np*2)); D.np = S.np; D.nl = S.nl; D.ls.set(S.ls); D.lc.set(S.lc); D.lf.set(S.lf); D.ll.set(S.ll);
+  D.feat.set(S.feat); D.nfeat = S.nfeat; for (let f = 0; f < 4; f++) for (let q = 0; q < 3; q++) D.col[f][q] = S.col[f][q];
+  D.t = S.t; D.ok = S.ok; D.x0 = S.x0; D.y0 = S.y0; D.x1 = S.x1; D.y1 = S.y1; D.hx = S.hx; D.hy = S.hy; D.hr = S.hr; }
+const NH = 48, hist = { figs: [], head: 0, n: 0 }; for (let i = 0; i < NH; i++) hist.figs.push(mkFig());
+const curFig = () => hist.n ? hist.figs[(hist.head - 1 + NH) % NH] : null;
+function figAt(delay, now){ // the newest figure at least `delay` seconds old
+  if (!hist.n) return null; let best = null;
+  for (let k = 0; k < hist.n; k++) { const F = hist.figs[(hist.head - 1 - k + NH*2) % NH]; best = F; if (now/1000 - F.t >= delay) return F; }
+  return best;
+}
+
+/* ---------------- marching squares on one field ---------------- */
+const LB = new Float32Array(80000), LS = new Int32Array(128), LC = new Int32Array(128);
+const RS = new Float32Array(9000), RT = new Float32Array(9000), CUM = new Float32Array(9000);
+let nTouch = 0;
+function link(a, b){ if (eNb0[a] < 0) { eNb0[a] = b; eTouched[nTouch++] = a; } else eNb1[a] = b; if (eNb0[b] < 0) { eNb0[b] = a; eTouched[nTouch++] = b; } else eNb1[b] = a; }
+function edgePos(e, thr){
+  const OFF = PW*PH;
+  if (e < OFF) { const y = (e/PW) | 0, x = e - y*PW, v0 = gP[e], v1 = gP[e + 1], t = clamp((thr - v0)/((v1 - v0) || 1e-6), 0, 1); eX[e] = x + t; eY[e] = y; }
+  else { const k = e - OFF, y = (k/PW) | 0, x = k - y*PW, v0 = gP[k], v1 = gP[k + PW], t = clamp((thr - v0)/((v1 - v0) || 1e-6), 0, 1); eX[e] = x; eY[e] = y + t; }
+}
+const E4 = new Int32Array(4);
+function seg2(p, q, thr){ const e1 = E4[p], e2 = E4[q]; if (eNb0[e1] < 0) edgePos(e1, thr); if (eNb0[e2] < 0) edgePos(e2, thr); link(e1, e2); }
+// field -> padded copy (two rings outside the screen: the edge value repeated, then nothing) with a light blur -> loops in screen px
+function contours(src, gate){
+  const thr = .5, OFF = PW*PH;
+  gP.fill(0, 0, PW*PH);
+  // a 3x3 blur inside the screen (rounder shapes); `gate` keeps a part inside the person
+  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
+    let s = 0, c = 0; for (let dy = -1; dy <= 1; dy++) { const yy = y + dy; if (yy < 0 || yy >= GH) continue; for (let dx = -1; dx <= 1; dx++) { const xx = x + dx; if (xx < 0 || xx >= GW) continue; s += src[yy*GW + xx]; c++; } }
+    let v = s/c;
+    if (gate) { let g = 0; for (let dy = -1; dy <= 1; dy++) { const yy = y + dy; if (yy < 0 || yy >= GH) continue; for (let dx = -1; dx <= 1; dx++) { const xx = x + dx; if (xx < 0 || xx >= GW) continue; g += gate[yy*GW + xx]; } }
+      v = v/Math.max(g/c, .3); } // a part reaches all the way to the outline (it is clipped to the body when drawn)
+    gP[(y + 2)*PW + x + 2] = v; }
+  for (let y = 0; y < PH; y++) { const yy = clamp(y - 2, 0, GH - 1); for (let x = 0; x < PW; x++) { if (x >= 2 && x < PW - 2 && y >= 2 && y < PH - 2) continue;
+    if (x === 0 || y === 0 || x === PW - 1 || y === PH - 1) { gP[y*PW + x] = 0; continue; } const xx = clamp(x - 2, 0, GW - 1); gP[y*PW + x] = gP[(yy + 2)*PW + xx + 2]; } }
+  for (let i = 0; i < nTouch; i++) { const e = eTouched[i]; eNb0[e] = -1; eNb1[e] = -1; eVis[e] = 0; } nTouch = 0;
+  for (let cy = 0; cy < PH - 1; cy++) for (let cx = 0; cx < PW - 1; cx++) {
+    const i = cy*PW + cx, a = gP[i] > thr, b = gP[i + 1] > thr, c = gP[i + PW + 1] > thr, d = gP[i + PW] > thr;
+    const cs = (a ? 1 : 0) | (b ? 2 : 0) | (c ? 4 : 0) | (d ? 8 : 0); if (cs === 0 || cs === 15) continue;
+    E4[0] = i; E4[1] = OFF + i + 1; E4[2] = i + PW; E4[3] = OFF + i;
+    switch (cs) {
+      case 1: case 14: seg2(0, 3, thr); break; case 2: case 13: seg2(0, 1, thr); break; case 3: case 12: seg2(3, 1, thr); break;
+      case 4: case 11: seg2(1, 2, thr); break; case 6: case 9: seg2(0, 2, thr); break; case 7: case 8: seg2(3, 2, thr); break;
+      case 5: case 10: { const ctr = (gP[i] + gP[i + 1] + gP[i + PW] + gP[i + PW + 1])*.25 > thr;
+        if ((cs === 5) === ctr) { seg2(0, 1, thr); seg2(2, 3, thr); } else { seg2(0, 3, thr); seg2(1, 2, thr); } break; }
+    }
+  }
+  let nl = 0, nb = 0;
+  for (let t = 0; t < nTouch && nl < 128; t++) {
+    const e0 = eTouched[t]; if (eVis[e0]) continue;
+    let prev = -1, cur = e0, cnt = 0; LS[nl] = nb;
+    while (cur >= 0 && !eVis[cur] && nb < LB.length - 2) {
+      eVis[cur] = 1; LB[nb++] = (eX[cur] - 2 + .5)*GS; LB[nb++] = (eY[cur] - 2 + .5)*GS; cnt++;
+      const nx = eNb0[cur] !== prev ? eNb0[cur] : eNb1[cur]; prev = cur; cur = nx;
+    }
+    if (cnt >= 6) { LC[nl] = cnt; nl++; } else nb = LS[nl];
+  }
+  return nl;
+}
+let smoothN = 5;
+const MINA = [.028, .03, .03, .03];
+// one loop -> evenly spaced, smoothed, small ones dropped -> into the figure
+function addLoop(F, li, fld){
+  const a = LS[li], c = LC[li];
+  let ar = 0; for (let i = 0; i < c; i++) { const j = a + i*2, k = a + ((i + 1) % c)*2; ar += LB[j]*LB[k + 1] - LB[k]*LB[j + 1]; }
+  if (Math.abs(ar)*.5 < (SH*MINA[fld])**2) return;
+  CUM[0] = 0; for (let i = 1; i <= c; i++) { const j = a + (i % c)*2, k = a + (i - 1)*2; CUM[i] = CUM[i - 1] + Math.hypot(LB[j] - LB[k], LB[j + 1] - LB[k + 1]); }
+  const tot = CUM[c] || 1, sp = SH/170, N = Math.min(4400, Math.max(10, Math.round(tot/sp)));
+  if (F.nl >= LCAP || (F.np + N)*2 > FCAP) return;
+  let s = 0;
+  for (let i = 0; i < N; i++) { const d = i*tot/N; while (s < c - 1 && CUM[s + 1] < d) s++; const f = (d - CUM[s])/((CUM[s + 1] - CUM[s]) || 1);
+    const j = a + s*2, k = a + ((s + 1) % c)*2; RS[i*2] = LB[j] + (LB[k] - LB[j])*f; RS[i*2 + 1] = LB[j + 1] + (LB[k + 1] - LB[j + 1])*f; }
+  for (let pass = 0; pass < smoothN; pass++) { for (let i = 0; i < N; i++) { let sx = 0, sy = 0, ws = 0;
+      for (let o = -3; o <= 3; o++) { const w = 4 - Math.abs(o), q = ((i + o) % N + N) % N; sx += RS[q*2]*w; sy += RS[q*2 + 1]*w; ws += w; }
+      RT[i*2] = sx/ws; RT[i*2 + 1] = sy/ws; } RS.set(RT.subarray(0, N*2)); }
+  const o = F.np*2; F.xy.set(RS.subarray(0, N*2), o);
+  let len = 0; for (let i = 0; i < N; i++) { const j = i*2, k = ((i + 1) % N)*2; len += Math.hypot(RS[k] - RS[j], RS[k + 1] - RS[j + 1]);
+    if (fld === 0) { const x = RS[j], y = RS[j + 1]; if (x < F.x0) F.x0 = x; if (x > F.x1) F.x1 = x; if (y < F.y0) F.y0 = y; if (y > F.y1) F.y1 = y; } }
+  F.ls[F.nl] = F.np; F.lc[F.nl] = N; F.lf[F.nl] = fld; F.ll[F.nl] = len; F.nl++; F.np += N;
+}
+// the face marks: eye dots, the nose line on the shadow side, the mouth line
+const P2 = (o, i) => [faceXY[o + i*2], faceXY[o + i*2 + 1]];
+const MOUTH_IN = [78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308, 324, 318, 402, 317, 14, 87, 178, 88, 95];
+function addFeatures(F){
+  F.nfeat = 0;
+  for (let f = 0; f < nFaces; f++) { if (!faceOK[f]) continue; const o = f*478*2, b = F.nfeat*FEATN, d = F.feat;
+    let ok = true; for (let i = 0; i < 468; i++) if (!fin(faceXY[o + i*2]) || !fin(faceXY[o + i*2 + 1])) { ok = false; break; } if (!ok) continue;
+    const eye = (ring, up, dn, c0, c1, at) => { let x = 0, y = 0; for (const i of ring) { x += faceXY[o + i*2]; y += faceXY[o + i*2 + 1]; } x /= ring.length; y /= ring.length;
+      const w = Math.hypot(faceXY[o + c0*2] - faceXY[o + c1*2], faceXY[o + c0*2 + 1] - faceXY[o + c1*2 + 1]) || 1;
+      const hgt = Math.hypot(faceXY[o + up*2] - faceXY[o + dn*2], faceXY[o + up*2 + 1] - faceXY[o + dn*2 + 1]);
+      d[b + at] = x; d[b + at + 1] = y; d[b + at + 3] = hgt/w; return w; };
+    const wl = eye([33, 133, 159, 145, 160, 144, 158, 153], 159, 145, 33, 133, 0), wr = eye([362, 263, 386, 374, 385, 380, 387, 373], 386, 374, 362, 263, 4);
+    const ipd = Math.hypot(d[b] - d[b + 4], d[b + 1] - d[b + 5]); const r = clamp(ipd*.085, SH*.004, SH*.05); d[b + 2] = r; d[b + 6] = r; void wl; void wr;
+    // the mouth: corners and the meeting line of the lips
+    const m0 = P2(o, 61), m1 = P2(o, 291), up = P2(o, 13), dn = P2(o, 14);
+    d[b + 8] = m0[0]; d[b + 9] = m0[1]; d[b + 10] = (up[0] + dn[0])/2*2 - (m0[0] + m1[0])/2; d[b + 11] = (up[1] + dn[1])/2*2 - (m0[1] + m1[1])/2; d[b + 12] = m1[0]; d[b + 13] = m1[1];
+    const mw = Math.hypot(m1[0] - m0[0], m1[1] - m0[1]) || 1; d[b + 14] = Math.hypot(up[0] - dn[0], up[1] - dn[1])/mw;
+    // the nose: one line, on the side turned away from the light (the side the head is turned from)
+    const tip = P2(o, 1), cl = P2(o, 234), cr = P2(o, 454), side = (tip[0] - (cl[0] + cr[0])/2) > 0 ? 0 : 1;
+    const wing = side ? P2(o, 358) : P2(o, 129), br = P2(o, 168), sub = P2(o, 2);
+    d[b + 15] = br[0] + (wing[0] - br[0])*.55; d[b + 16] = br[1] + (wing[1] - br[1])*.55; d[b + 17] = wing[0]; d[b + 18] = wing[1]; d[b + 19] = sub[0]; d[b + 20] = sub[1];
+    // the opened mouth (8 points of the inner lip)
+    for (let k = 0; k < 10; k++) { const p = P2(o, MOUTH_IN[k*2]); d[b + 21 + k*2] = p[0]; d[b + 22 + k*2] = p[1]; }
+    // the head, for the sleeve framing
+    if (F.nfeat === 0) { const top = P2(o, 10), chin = P2(o, 152); F.hx = (top[0] + chin[0])/2; F.hy = (top[1] + chin[1])/2; F.hr = Math.hypot(top[0] - chin[0], top[1] - chin[1])/2; }
+    F.nfeat++;
+  }
+}
+function buildFig(now){
+  const F = hist.figs[hist.head]; F.np = 0; F.nl = 0; F.nfeat = 0; F.ok = false; F.x0 = 1e9; F.y0 = 1e9; F.x1 = -1e9; F.y1 = -1e9; F.hr = 0;
+  if (!segLive(now) || area < 25) { hist.head = (hist.head + 1) % NH; hist.n = Math.min(NH, hist.n + 1); F.t = now/1000; return F; }
+  for (let fld = 0; fld < NFLD; fld++) { const nl = contours(gF[fld], fld ? gF[0] : null); for (let l = 0; l < nl; l++) addLoop(F, l, fld); }
+  F.ok = F.nl > 0 && F.x1 > F.x0;
+  if (featOn && now - lastFaceAt < 500) addFeatures(F);
+  if (!F.hr && F.ok) { // no face: the top of the body
+    F.hx = (F.x0 + F.x1)/2; F.hr = Math.min(F.x1 - F.x0, F.y1 - F.y0)*.22; F.hy = F.y0 + F.hr*1.2; }
+  for (let f = 0; f < 4; f++) for (let q = 0; q < 3; q++) F.col[f][q] = FLAT[f][q];
+  F.t = now/1000; hist.head = (hist.head + 1) % NH; hist.n = Math.min(NH, hist.n + 1);
+  return F;
+}
+
+/* ---------------- the walkers: copies that peel off and walk away ---------------- */
+const NW = 14, WALK = []; for (let i = 0; i < NW; i++) WALK.push({ fig: mkFig(), alive: false, x: 0, v: 0, born: 0, col: 0, sc: 1, y: 0 });
+let walkMax = 10, walkSpeed = 1, walkK = 1, lastPeel = -9, peelN = 0, walkOn = true;
+function peel(F, T){
+  let slot = WALK.find(w => !w.alive); const nAlive = WALK.filter(w => w.alive).length;
+  if (!slot || nAlive >= walkMax) { let old = null; for (const w of WALK) if (w.alive && (!old || w.born < old.born)) old = w; slot = nAlive >= walkMax ? old : slot; }
+  if (!slot) return;
+  figCopy(slot.fig, F); slot.alive = true; slot.born = T; slot.x = 0; slot.y = 0; slot.col = peelN % WALKC.length; peelN++;
+  const dir = Math.abs(pvx) > SH*.05 ? (pvx > 0 ? 1 : -1) : (peelN & 1 ? lastDir : -lastDir);
+  slot.v = dir*SH*(.2 + .08*rnd())*walkSpeed; slot.sc = 1;
+}
+function stepWalkers(dt, T){
+  for (const w of WALK) { if (!w.alive) continue; const age = T - w.born;
+    // start with a small step, then walk at an even pace
+    const sp = w.v*Math.min(1, .35 + age*1.4); w.x += sp*dt;
+    w.y = -Math.abs(Math.sin(age*7.5))*SH*.006; // the bob of a step
+    const F = w.fig, x0 = F.x0 + w.x, x1 = F.x1 + w.x;
+    if (x1 < -SH*.05 || x0 > W + SH*.05 || age > 14) w.alive = false; }
+}
+
+/* ---------------- drawing ---------------- */
+let lwK = 1, featOn = true, ownCol = true;
+function pathField(c, F, fld, ox, oy){
+  c.beginPath(); let any = false;
+  for (let l = 0; l < F.nl; l++) { if (F.lf[l] !== fld) continue; const s = F.ls[l]*2, n = F.lc[l]; any = true;
+    c.moveTo(F.xy[s] + ox, F.xy[s + 1] + oy); for (let i = 1; i < n; i++) c.lineTo(F.xy[s + i*2] + ox, F.xy[s + i*2 + 1] + oy); c.closePath(); }
+  return any;
+}
+// p: the switch's progress (1 = finished); plate: which colour plates are down
+function drawFig(c, F, o){
+  if (!F || !F.ok) return;
+  const ox = o.x || 0, oy = o.y || 0, lw = o.lw, ink = css(LK.ink), p = o.p == null ? 1 : o.p;
+  const cl = o.clothes || F.col[0];
+  c.lineJoin = 'round'; c.lineCap = 'round';
+  const plate = k => p >= k;
+  // 1 the body: one flat skin tone (whatever the model is unsure of reads as skin)
+  if (plate(.5) && pathField(c, F, 0, ox, oy)) { c.fillStyle = css(F.col[2]); c.fill('evenodd'); }
+  // 2 the clothes, the face, the hair: each its own plate
+  const order = [[3, .6, cl], [2, .66, F.col[2]], [1, .72, F.col[1]]];
+  if (plate(.6)) { c.save(); pathField(c, F, 0, ox, oy); c.clip('evenodd');
+    for (const [fld, at, col] of order) if (plate(at) && pathField(c, F, fld, ox, oy)) { c.fillStyle = css(col); c.fill('evenodd'); c.strokeStyle = ink; c.lineWidth = lw*.78; c.stroke(); }
+    c.restore(); }
+  // 3 the outline: drawn in one stroke during the switch
+  c.strokeStyle = ink; c.lineWidth = lw;
+  if (p >= .45) { if (pathField(c, F, 0, ox, oy)) c.stroke(); }
+  else { const q = sstep(0, .45, p); for (let l = 0; l < F.nl; l++) { if (F.lf[l] !== 0) continue; const s = F.ls[l]*2, n = F.lc[l], L = F.ll[l];
+      c.setLineDash([L*q, L + 1]); c.beginPath(); c.moveTo(F.xy[s] + ox, F.xy[s + 1] + oy); for (let i = 1; i < n; i++) c.lineTo(F.xy[s + i*2] + ox, F.xy[s + i*2 + 1] + oy); c.closePath(); c.stroke(); }
+    c.setLineDash([]); }
+  // 4 the face marks
+  if (o.face && featOn && p >= .3) for (let f = 0; f < F.nfeat; f++) drawMarks(c, F.feat, f*FEATN, ox, oy, lw, ink);
+}
+function drawMarks(c, d, b, ox, oy, lw, ink){
+  c.fillStyle = ink; c.strokeStyle = ink;
+  // eyes: dots, or a bar when closed
+  for (const at of [0, 4]) { const x = d[b + at] + ox, y = d[b + at + 1] + oy, r = d[b + at + 2], open = d[b + at + 3];
+    if (!(r > 0)) continue;
+    if (open < .14) { c.lineWidth = Math.max(lw*.7, r*.9); c.beginPath(); c.moveTo(x - r*1.5, y + r*.3); c.lineTo(x + r*1.5, y + r*.3); c.stroke(); }
+    else { c.beginPath(); c.arc(x, y, r, 0, 6.2832); c.fill(); } }
+  // nose
+  c.lineWidth = lw*.72; c.beginPath(); c.moveTo(d[b + 15] + ox, d[b + 16] + oy); c.quadraticCurveTo(d[b + 17] + ox, d[b + 18] + oy, d[b + 19] + ox, d[b + 20] + oy); c.stroke();
+  // mouth: a line, or a dark shape when open
+  if (d[b + 14] > .2) { c.beginPath(); c.moveTo(d[b + 21] + ox, d[b + 22] + oy); for (let k = 1; k < 10; k++) c.lineTo(d[b + 21 + k*2] + ox, d[b + 22 + k*2] + oy); c.closePath();
+    c.fillStyle = 'rgb(46,26,26)'; c.fill(); c.lineWidth = lw*.72; c.stroke(); }
+  else { c.lineWidth = lw*.72; c.beginPath(); c.moveTo(d[b + 8] + ox, d[b + 9] + oy); c.quadraticCurveTo(d[b + 10] + ox, d[b + 11] + oy, d[b + 12] + ox, d[b + 13] + oy); c.stroke(); }
+}
+function walkerColour(w){
+  if (LK.mono) { const g = [[30, 30, 30], [120, 120, 120], [200, 200, 200], [60, 60, 60]][w.col % 4]; return g; }
+  return WALKC[w.col];
+}
+
+/* ---------------- state, the switch, the sleeve ---------------- */
+let fx = false, fxP = 0, four = false, fourP = 0, T = 0, lastNow = 0, frameN = 0, fpsA = 30, awayT = 0;
+function setFx(on){ fx = !!on; $('fx').classList.toggle('off', !fx); $('fx').textContent = fx ? '素のカメラ' : '姿にする';
+  if (fx && !seg && !segLoading && !modelFailed) initModels();
+  if (fx && modelFailed) say('人物の切り抜きを読み込めませんでした（ネット接続を確認）。', 4000); }
+function setFour(on){ four = !!on; $('four').classList.toggle('on', four); }
+const sleeveView = { x: 0, y: 0, s: 1, init: false };
+function frame(now){
+  requestAnimationFrame(frame);
+  const rdt = clamp((now - (lastNow || now))/1000, 0, .25); lastNow = now; T += rdt; frameN++;
+  if (rdt > 0) fpsA += (1/rdt - fpsA)*.05;
+  if (!W) resize();
+  detect(now);
+  const live = segLive(now);
+  if (!live) { motionS = 0; stillT = 0; pvx = 0; }
+  if (newMask) { newMask = false; const F = buildFig(now);
+    if (fx && walkOn && fxP > .95 && F.ok && live && walkMax > 0) {
+      const thr = .55/walkK, gap = clamp(.42 - motionS*.06, .14, .42)/Math.sqrt(walkK);
+      if (motionS > thr && T - lastPeel > gap) { lastPeel = T; peel(F, T); } } }
+  else if (now - lastMaskAt > 1500 && hist.n && curFig() && curFig().ok) buildFig(now); // lost: an empty figure, nothing misfires
+  stepWalkers(rdt, T);
+  // the switch runs in real time
+  fxP = clamp(fxP + (fx ? rdt/1.7 : -rdt/1.0), 0, 1);
+  if (typeof window.__sugataP === 'number') fxP = window.__sugataP;
+  fourP = four ? 1 : 0;
+  if (fx && hasSeg && !live && fxP > .9) { awayT += rdt; if (awayT > 2.5 && !statusEl.textContent) say('カメラの前に立ってください', 2500); } else awayT = 0;
+  render(now);
+  if (shotReq) { shotReq = false; saveShot(); }
+}
+const lwBase = () => SH*.0078*lwK;
+function render(now){
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1; ctx.setTransform(1, 0, 0, 1, 0, 0);
+  const F = curFig(), p = fxP, hasCam = camOK && vid.readyState >= 2;
+  const bg0 = LK.bg[0];
+  // the plain camera
+  ctx.fillStyle = css(bg0); ctx.fillRect(0, 0, W, H);
+  if (p < 1 && hasCam) drawCover(ctx, vid, vid.videoWidth, vid.videoHeight, W, H);
+  if (p <= 0) return;
+  // the ground, printed across with a hard edge (the squeegee)
+  const wipe = sstep(.42, .82, p), dir = 1;
+  if (wipe > 0) { ctx.fillStyle = css(bg0); const wx = wipe*(W + SH*.1); ctx.fillRect(dir > 0 ? 0 : W - wx, 0, wx, H);
+    if (wipe < 1) { ctx.fillStyle = css(LK.ink); ctx.fillRect(wx - SH*.006, 0, SH*.006, H); } }
+  const lw = lwBase();
+  if (four && p >= .99) { drawSleeve(now, lw); }
+  else {
+    // the walkers, the oldest first, behind you
+    if (p >= .99) { const order = WALK.filter(w => w.alive).sort((a, b) => a.born - b.born);
+      for (const w of order) drawFig(ctx, w.fig, { x: w.x, y: w.y, lw, p: 1, face: false, clothes: walkerColour(w) }); }
+    if (F) drawFig(ctx, F, { lw, p, face: true, clothes: ownCol ? null : WALKC[1] });
+    drawLabel(p);
+  }
+  if (LK.led && p > .5) ledPass(p);
+}
+// the sleeve: four panels, four grounds, four of you a little apart in time, framed on the head
+const DELAYS = [0, .18, .36, .54];
+function drawSleeve(now, lw){
+  const cols = 2, rows = 2, pw = W/cols, ph = H/rows, gap = Math.max(2, SH*.006);
+  const F0 = curFig();
+  // the frame follows the head slowly
+  if (F0 && F0.ok && F0.hr > 0) { const tgtS = clamp(Math.min(pw, ph)*.34/F0.hr, .25, 2.2);
+    if (!sleeveView.init) { sleeveView.x = F0.hx; sleeveView.y = F0.hy; sleeveView.s = tgtS; sleeveView.init = true; }
+    sleeveView.x += (F0.hx - sleeveView.x)*.12; sleeveView.y += (F0.hy - sleeveView.y)*.12; sleeveView.s += (tgtS - sleeveView.s)*.08; }
+  const s = sleeveView.init ? sleeveView.s : .5;
+  for (let k = 0; k < 4; k++) {
+    const px = (k % cols)*pw, py = ((k/cols) | 0)*ph;
+    ctx.save(); ctx.beginPath(); ctx.rect(px + (k % cols ? gap/2 : 0), py + (k >= cols ? gap/2 : 0), pw - gap/2, ph - gap/2); ctx.clip();
+    ctx.fillStyle = css(LK.bg[k]); ctx.fillRect(px, py, pw, ph);
+    const F = figAt(DELAYS[k], now);
+    if (F && F.ok) { ctx.translate(px + pw/2, py + ph*.47); ctx.scale(s, s); ctx.translate(-sleeveView.x, -sleeveView.y);
+      drawFig(ctx, F, { lw: lw*Math.max(.9, 1.15/s)/1, p: 1, face: true, clothes: k === 0 && ownCol ? null : WALKC[[0, 1, 3, 2][k]] }); }
+    ctx.restore();
+  }
+  ctx.fillStyle = css(LK.dark ? [0, 0, 0] : [20, 20, 20]); ctx.fillRect(0, ph - gap/2, W, gap); ctx.fillRect(pw - gap/2, 0, gap, H);
+}
+// a small gallery label in the corner (it is in the recording too)
+function drawLabel(p){
+  if (p < .9) return; const fs = Math.max(9, SH*.017), x = SH*.045, y = H - H*(150/Math.max(300, innerHeight));
+  ctx.globalAlpha = (p - .9)*10*.75; ctx.fillStyle = css(LK.dark ? [230, 230, 226] : LK.ink);
+  ctx.font = '500 ' + fs + 'px "Azeret Mono", monospace'; ctx.textBaseline = 'alphabetic';
+  ctx.fillText('SUGATA, 2026', x, y); ctx.font = '400 ' + (fs*.8) + 'px "Azeret Mono", monospace'; ctx.fillText(LK.id.toLowerCase() + ' — vinyl on wall', x, y + fs*1.45);
+  ctx.globalAlpha = 1;
+}
+// the LED board: the picture shrunk to a lamp per cell, seen through a board with round holes, with the glow
+function ledPass(p){
+  const lw = LEDLO.width, lh = LEDLO.height;
+  XLO.imageSmoothingEnabled = true; XLO.drawImage(cv, 0, 0, lw, lh);
+  ctx.save(); ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  if (!LEDDIM.pat) { LEDDIM.pat = ctx.createPattern(LEDDIM, 'repeat'); LEDMASK.pat = ctx.createPattern(LEDMASK, 'repeat'); }
+  ctx.fillStyle = LEDDIM.pat; ctx.fillRect(0, 0, W, H);
+  ctx.imageSmoothingEnabled = false; ctx.globalCompositeOperation = 'lighter'; ctx.drawImage(LEDLO, 0, 0, lw*LEDP, lh*LEDP);
+  ctx.globalCompositeOperation = 'source-over'; ctx.fillStyle = LEDMASK.pat; ctx.fillRect(0, 0, W, H);
+  ctx.imageSmoothingEnabled = true; ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = .22; ctx.drawImage(LEDLO, 0, 0, W, H);
+  ctx.restore();
+}
+
+/* ---------------- UI ---------------- */
+function setLook(i){ lookI = (i + LOOKS.length) % LOOKS.length; LK = LOOKS[lookI]; $('look').textContent = LK.jp;
+  $('brand').innerHTML = 'SUGATA<small>' + LK.id + ' ／ ' + LK.jp + '</small>'; document.body.classList.toggle('dark', !!LK.dark && fx); flatten(); }
+let shotReq = false;
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  say('人物の切り抜きを読み込み中…'); initModels();
+};
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  lastVT = -1; mskKey = ''; camKey = ''; for (const g of gF) g.fill(0); faceInit.fill(0); hasSeg = false; hist.n = 0; for (const w of WALK) w.alive = false;
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+cv.addEventListener('pointerdown', () => { const pn = $('panel'); if (!pn.classList.contains('hide')) { pn.classList.add('hide'); return; }
+  if (!fx) { setFx(true); return; } if (fxP > .95) setFour(!four); });
+$('look').onclick = () => setLook(lookI + 1);
+$('fx').onclick = () => { setFx(!fx); if (!fx) setFour(false); document.body.classList.toggle('dark', !!LK.dark && fx); };
+$('four').onclick = () => { if (!fx) setFx(true); setFour(!four); };
+$('lw').oninput = e => { lwK = +e.target.value; };
+$('sm').oninput = e => { smoothN = +e.target.value; };
+$('wn').oninput = e => { walkMax = +e.target.value; let n = 0; for (const w of WALK) if (w.alive && ++n > walkMax) w.alive = false; };
+$('ws').oninput = e => { walkSpeed = +e.target.value; };
+$('wk').oninput = e => { walkK = +e.target.value; };
+$('feat').onclick = e => { featOn = !featOn; e.currentTarget.textContent = featOn ? '顔：あり' : '顔：なし'; };
+$('walk').onclick = e => { walkOn = !walkOn; e.currentTarget.textContent = walkOn ? '歩く人：あり' : '歩く人：なし'; if (!walkOn) for (const w of WALK) w.alive = false; };
+$('own').onclick = e => { ownCol = !ownCol; e.currentTarget.textContent = ownCol ? '服：本人の色' : '服：青'; };
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'sugata_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording') { mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder) { say('このブラウザでは録画できません', 3000); return; }
+  const ms = new MediaStream([...cv.captureStream(30).getVideoTracks()]), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err) { say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'sugata_' + Date.now() + '.' + ext;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+// for the checks
+window.__sugata = {
+  state: () => { const F = curFig(); return { fx, fxP: +fxP.toFixed(2), four, look: LK.id, seg: hasSeg, segLive: segLive(performance.now()), modelFailed,
+    figOK: !!(F && F.ok), loops: F ? F.nl : 0, pts: F ? F.np : 0, cx: F && F.ok ? +((F.x0 + F.x1)/2).toFixed(1) : null, cy: F && F.ok ? +((F.y0 + F.y1)/2).toFixed(1) : null,
+    feats: F ? F.nfeat : 0, eyeX: F && F.nfeat ? +F.feat[0].toFixed(1) : null, eyeY: F && F.nfeat ? +F.feat[1].toFixed(1) : null, faces: nFaces,
+    motion: +motionS.toFixed(3), still: +stillT.toFixed(2), vx: +pvx.toFixed(1), walkers: WALK.filter(w => w.alive).length, peeled: peelN,
+    colors: FLAT.map(c => css(c)), fps: +fpsA.toFixed(1), maskN, vt: +vid.currentTime.toFixed(2), maskAge: Math.round(performance.now() - lastMaskAt), maskDt: Math.round(maskDtA), W, H, GW, GH, err: $('err').textContent }; },
+  set: o => { if ('seed' in o) rnd = srand(o.seed); if ('fx' in o) setFx(!!o.fx); if ('settle' in o) fxP = fx ? 1 : 0; if ('p' in o) { window.__sugataP = o.p; }
+    if ('four' in o) setFour(!!o.four); if ('look' in o) { const i = LOOKS.findIndex(l => l.id === o.look); if (i >= 0) setLook(i); }
+  },
+  ingest: (masks, w, h) => ingestMasks(masks, w, h, performance.now()),
+  faces: list => ingestFaces(list, performance.now()),
+};
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
