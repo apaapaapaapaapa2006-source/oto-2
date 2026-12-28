@@ -1,0 +1,916 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#050403">
+<title>TSURIBI ─ 吊られた電球のあなた</title>
+<meta name="description" content="暗い部屋に吊られた何千もの電球で、あなたが灯る。動くと少し前のあなたが奥の電球へ流れて残り、電線が揺れて光の像がゆらぐ。">
+<!--
+  TSURIBI 吊灯 ─ 吊られた電球のあなた（エフェクト）
+
+  REFERENCE  ジム・キャンベルの「Scattered Light」（2010、マディソン・スクエア・パーク）と「Exploded View」。
+             何本もの電線に何千個もの電球を吊って奥行きのある格子にし、その明滅だけで歩く人の影を映す低解像度の彫刻。
+             追いかけた細部：近くで見ると一つひとつはただの裸電球で、像は離れて見たときだけ立ち上がる／止まった像は
+             読みにくく、動いた瞬間に人だと分かる／電球の格子は何層も奥へ重なり、斜めから見ると像が層ごとに少しずつ
+             ずれて厚みになる／白熱電球は点くときに赤からゆっくり白くなり、消えるときは橙の余熱を残して冷える／
+             吊った電線は風でゆっくり揺れ、下の電球ほど大きく振れる／暗い床に光が映り込み、空気にかすかに光が回る。
+  ONE LINE   「黒い部屋に何千もの裸電球が吊られ、その明かりだけであなたが立ち上がる。動いた跡は奥の層の電球に少し遅れて
+              灯り、像が奥へ流れて厚みになり、電線がゆっくり揺れて光のあなたがたゆたう」
+  LAYERS     1 電球の像（主役）。切り抜いたあなたの明るさを、吊られた電球一つひとつの明るさにする。輪郭はわずかに強める
+             2 時間の奥行き。手前の層がいまのあなた、奥の層ほど少し前のあなた。止まれば像は奥へ伸びた一つの塊になり、
+               動けば層ごとにずれて、動いた跡が奥へ流れる光の帯になる
+             3 白熱の熱。点くときは赤→橙→白とゆっくり、消えるときは橙の余熱を引いて冷える。暗い電球は色温度が下がる
+             4 電線の揺れ。動いた場所の電線に風が当たり、振り子として揺れて隣へ伝わる。下の電球ほど大きく振れる
+             5 部屋。黒い床への映り込み、灯った量に応じて壁と床に回るかすかな光、明るい電球の横に流れる細い光条、粒子
+             6 音。電球の数に比例する電源のうなり。切り替えのときは継電器がカチ、カチと層ごとに鳴る
+  SWITCH     素のカメラ → 電球：映像が暗転し、映像の画素の位置にそのまま電球が灯り（赤から白へ）、視点が斜めへ回り込んで
+             奥の層が手前から順にカチ、カチと点いていく。電球 → カメラ：奥の層から消え、正面に戻って映像が明るくなる
+  PALETTE    TUNGSTEN 黒 #050403 ／ 余熱 #b3330a ／ 白熱 #ffd7a0     LED 黒 #03050a ／ 青白 #cfe2ff
+             RUBY 黒 #070203 ／ 深紅 #a1081a ／ 芯 #ffd2c4
+  TYPE       Sono（題字と小さな英字、細いウェイト）・Zen Kaku Gothic New（日本語）
+  MOTION     止まれば静かに灯る塊。動けば奥へ光が流れ、電線がゆっくり何秒も揺れつづける。視点はゆっくり左右にたゆたう
+  TECH       WebGL2。MediaPipe ImageSegmenter（selfie_multiclass）の人物の確からしさとカメラの明るさを格子の解像度に縮め、
+             実時間の履歴の輪から層ごとに遅れた像を取り出す。電球は点スプライトの加算合成（芯＋光暈）、電線は線、
+             床は同じ電球を鏡映しにぼかして描く。電線は一本ずつ減衰振動子で、1 次元の光の流れ（-It/Ix）で横に押す。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Sono:wght@200;300;400&family=Zen+Kaku+Gothic+New:wght@300;400&display=swap">
+<style>
+  :root{--bg:#050403;--ink:#f1e6d6;--dim:rgba(241,230,214,.5);--line:rgba(241,230,214,.16);--pill:rgba(8,7,6,.58);--acc:#ffb35c}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);overflow:hidden;font-family:"Zen Kaku Gothic New","Hiragino Sans",sans-serif;font-weight:300;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #cv{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  #brand{position:fixed;left:calc(env(safe-area-inset-left) + 20px);top:calc(env(safe-area-inset-top) + 16px);pointer-events:none;z-index:2;
+    font-family:"Sono",monospace;font-weight:200;font-size:19px;letter-spacing:.62em;line-height:1;color:var(--ink)}
+  #brand small{display:block;margin-top:9px;font-weight:300;font-size:9px;letter-spacing:.3em;color:var(--dim)}
+  #status{position:fixed;left:calc(env(safe-area-inset-left) + 20px);top:calc(env(safe-area-inset-top) + 62px);font-size:11.5px;letter-spacing:.06em;
+    pointer-events:none;white-space:pre-line;line-height:1.9;max-width:calc(100vw - 130px);z-index:2;color:var(--ink)}
+  #status:not(:empty){background:var(--pill);padding:4px 10px;border-radius:2px}
+  .btn{appearance:none;font:inherit;font-size:11.5px;letter-spacing:.1em;color:var(--ink);background:var(--pill);border:1px solid var(--line);
+    border-radius:999px;height:38px;min-width:38px;padding:0 16px;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);white-space:nowrap}
+  .btn:active{border-color:var(--acc)}
+  .mono{font-family:"Sono",monospace;font-weight:300;font-size:10.5px;letter-spacing:.2em}
+  #rec.on{border-color:#d2361f;color:#fff;background:#b8301b}
+  #fx{border-color:rgba(255,200,140,.6)}
+  #fx.on{background:rgba(255,190,120,.92);color:#140b04;border-color:transparent}
+  .tb{position:fixed;right:calc(env(safe-area-inset-right) + 14px);z-index:3;display:none}
+  .live .tb{display:block}
+  #gear{top:calc(env(safe-area-inset-top) + 12px);padding:0;font-size:15px}
+  #flip{top:calc(env(safe-area-inset-top) + 58px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:7px;align-items:center;z-index:3;
+    padding:14px 10px calc(env(safe-area-inset-bottom) + 18px);pointer-events:none;flex-wrap:wrap}
+  .live #bar{display:flex}
+  #bar .btn{pointer-events:auto}
+  #shot{width:44px;height:44px;padding:0;position:relative}
+  #shot::after{content:"";position:absolute;inset:12px;border-radius:50%;border:1px solid var(--ink)}
+  #look,#view{min-width:84px}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 14px);top:calc(env(safe-area-inset-top) + 106px);z-index:3;width:min(292px,calc(100vw - 28px));
+    padding:14px 16px;border:1px solid var(--line);border-radius:8px;background:rgba(8,7,6,.9);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+    display:flex;flex-direction:column;gap:10px;transition:opacity .25s}
+  #panel.hide{opacity:0;pointer-events:none}
+  .sl{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px;color:var(--dim)}
+  .sl input{width:146px;accent-color:var(--acc)}
+  .row{display:flex;flex-wrap:wrap;gap:7px}
+  .row .btn{height:31px;font-size:10.5px;padding:0 12px;letter-spacing:.06em}
+  #panel .note{font-size:10.5px;line-height:1.9;color:var(--dim)}
+  #start{position:fixed;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px;text-align:center;
+    background:radial-gradient(ellipse 60% 50% at 50% 42%,#1a0f07,#050403 70%)}
+  #start canvas{width:clamp(150px,44vw,230px);height:auto;aspect-ratio:1}
+  #start h1{margin:0;font-family:"Sono",monospace;font-weight:200;font-size:clamp(30px,9vw,48px);letter-spacing:.7em;padding-left:.7em;line-height:1}
+  #start .jp{font-size:11.5px;letter-spacing:.6em;padding-left:.6em;color:var(--dim)}
+  #start p{margin:8px 0 0;max-width:330px;font-size:13px;line-height:2.15;color:rgba(241,230,214,.82)}
+  #go{appearance:none;font:inherit;font-family:"Sono",monospace;font-weight:300;font-size:12px;letter-spacing:.55em;padding:14px 36px 14px 43px;border-radius:999px;
+    border:1px solid rgba(255,200,140,.55);background:transparent;color:var(--ink);margin-top:10px}
+  #go:active{background:rgba(255,190,120,.9);color:#140b04}
+  #err{color:#ff9a7a;font-size:12px;line-height:1.8;max-width:340px;white-space:pre-line;min-height:1em}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<div id="brand">TSURIBI<small id="sub">TUNGSTEN ／ 裸電球</small></div>
+<div id="status"></div>
+
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<div id="bar">
+  <button class="btn mono" id="look">TUNGSTEN</button>
+  <button class="btn" id="view">斜めから</button>
+  <button class="btn" id="fx">電球を灯す</button>
+  <button class="btn mono" id="rec">● REC</button>
+  <button class="btn" id="shot" aria-label="いまの画面を保存"></button>
+</div>
+<div id="panel" class="hide">
+  <div class="row" id="dens">
+    <button class="btn" data-d="LO">粗い</button><button class="btn" data-d="MID">ふつう</button><button class="btn" data-d="HI">細かい</button>
+  </div>
+  <label class="sl">奥の層の数<input id="layers" type="range" min="1" max="8" step="1" value="6"></label>
+  <label class="sl">奥へ流れる遅れ<input id="echo" type="range" min="0.03" max="0.3" step="0.01" value="0.11"></label>
+  <label class="sl">電線の揺れ<input id="sway" type="range" min="0" max="2.5" step="0.05" value="1"></label>
+  <label class="sl">視点のたゆたい<input id="drift" type="range" min="0" max="1.5" step="0.05" value="1"></label>
+  <label class="sl">電球の明るさ<input id="gain" type="range" min="0.5" max="1.8" step="0.05" value="1"></label>
+  <div class="row">
+    <button class="btn" id="snd">音：あり</button>
+    <button class="btn" id="wires">電線：見せる</button>
+  </div>
+  <div class="note">動くと、少し前のあなたが奥の層へ流れ、電線が揺れる。<br>画面をタップすると視点が替わる。</div>
+</div>
+
+<div id="start">
+  <canvas id="logo" width="240" height="240"></canvas>
+  <h1>TSURIBI</h1>
+  <div class="jp">吊られた電球のあなた</div>
+  <p>暗い部屋に吊られた何千もの電球で、<br>あなたが灯る。動くと少し前のあなたが<br>奥の電球へ流れ、電線がゆっくり揺れる。</p>
+  <button id="go">START</button>
+  <div id="err"></div>
+</div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const cv = $('cv'), vid = $('vid'), statusEl = $('status');
+const say = (t, ms) => { statusEl.textContent = t; clearTimeout(say.t); if (ms) say.t = setTimeout(() => { if (statusEl.textContent === t) statusEl.textContent = ''; }, ms); };
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+const fin = v => typeof v === 'number' && Number.isFinite(v);
+const sstep = (a, b, x) => { const t = clamp((x - a)/(b - a), 0, 1); return t*t*(3 - 2*t); };
+const ease = x => { x = clamp(x, 0, 1); return x < .5 ? 4*x*x*x : 1 - Math.pow(-2*x + 2, 3)/2; };
+const mobile = /iPhone|iPad|Android/i.test(navigator.userAgent) || Math.min(screen.width, screen.height) < 600;
+function srand(seed){ let s = seed >>> 0; return () => ((s = (s*1664525 + 1013904223) >>> 0)/4294967296); }
+let rnd = Math.random;
+const hex = h => [parseInt(h.slice(1, 3), 16)/255, parseInt(h.slice(3, 5), 16)/255, parseInt(h.slice(5, 7), 16)/255];
+
+/* ---------------- the three kinds of lamp ---------------- */
+// c0 = a cold filament (ember), c1 = half power, c2 = full; hot = how far the colour climbs with power (tungsten: a lot; LED: none)
+const LOOKS = [
+  { id: 'TUNGSTEN', jp: '裸電球', c0: hex('#5a1203'), c1: hex('#e0601a'), c2: hex('#ffe2b8'), glass: hex('#a08060'), air: hex('#3a1c0a'), theme: '#050403' },
+  { id: 'LED', jp: '白色 LED', c0: hex('#0d1a33'), c1: hex('#7fa6e6'), c2: hex('#eef5ff'), glass: hex('#8090a8'), air: hex('#0e1626'), theme: '#03050a' },
+  { id: 'RUBY', jp: '暗室の赤', c0: hex('#2a0006'), c1: hex('#c0101e'), c2: hex('#ffd8cc'), glass: hex('#a05058'), air: hex('#2a0508'), theme: '#070203' },
+];
+let lookI = 0, LK = LOOKS[0];
+
+/* ---------------- settings ---------------- */
+const DENS = { LO: 28, MID: 38, HI: 50 };
+let densKey = mobile ? 'LO' : 'MID', LAYERS = 6, ECHO = .11, SWAYK = 1, DRIFTK = 1, GAIN = 1, sndOn = true, wiresOn = true;
+const VIEWS = [
+  { jp: '斜めから', yaw: .42, pitch: -.07 },
+  { jp: '正面', yaw: .05, pitch: -.03 },
+  { jp: '見上げる', yaw: .3, pitch: -.24 },
+  { jp: '真横近く', yaw: .95, pitch: -.05 },
+];
+let viewI = 0;
+
+/* ---------------- sizes & the grid ---------------- */
+let W = 0, H = 0, DPR = 1, A = 1;            // A = aspect W/H
+let C = 4, R = 4, L = 6, S = .1, NB = 0;      // columns, rows, layers, spacing (world), bulb count
+const FOV = 36*Math.PI/180, TF = Math.tan(FOV/2), D0 = 1/TF; // at distance D0 the plane z=0 spans y∈[-1,1]
+let HALF_W = 1;                               // the grid spans x∈[-A,A], y∈[-1,1] in front view
+// per-bulb state
+let I = new Float32Array(0), SEED = new Float32Array(0), VB = new Float32Array(0);
+// per-wire (column x layer) pendulum: angle x/z and their velocities, natural frequency
+let WX = new Float32Array(0), WZ = new Float32Array(0), WVX = new Float32Array(0), WVZ = new Float32Array(0), WOM = new Float32Array(0), WB = new Float32Array(0);
+// the picture at grid resolution: now, previous, motion, edge, and a ring of past pictures
+let TN = new Float32Array(0), TP = new Float32Array(0), MOT = new Float32Array(0), FLOW = new Float32Array(0);
+const RING = 72; let RB = [], RT = new Float64Array(RING), rHead = -1, rCount = 0;
+const acv = document.createElement('canvas'); const actx = acv.getContext('2d', { willReadFrequently: true });
+let gridKey = '';
+function buildGrid(){
+  const n = DENS[densKey] || 38;
+  if (A >= 1) { R = n; C = Math.max(4, Math.round(n*A)); } else { C = n; R = Math.max(4, Math.round(n/A)); }
+  L = LAYERS; S = 2*A/C; HALF_W = A; NB = C*R*L;
+  const key = C + 'x' + R + 'x' + L; if (key === gridKey) return; gridKey = key;
+  I = new Float32Array(NB); SEED = new Float32Array(NB); VB = new Float32Array(NB*5);
+  const r = srand(9173); for (let i = 0; i < NB; i++) SEED[i] = r();
+  const nw = C*L; WX = new Float32Array(nw); WZ = new Float32Array(nw); WVX = new Float32Array(nw); WVZ = new Float32Array(nw); WOM = new Float32Array(nw); WB = new Float32Array(nw*2*4);
+  for (let i = 0; i < nw; i++) WOM[i] = 2*Math.PI*(.42 + .12*r());
+  const g = C*R; TN = new Float32Array(g); TP = new Float32Array(g); MOT = new Float32Array(g); FLOW = new Float32Array(C);
+  RB = []; for (let i = 0; i < RING; i++) RB.push(new Float32Array(g)); rHead = -1; rCount = 0;
+  acv.width = C; acv.height = R; lumBuf = new Float32Array(g); edgeTmp = new Float32Array(g); edgeTmp2 = new Float32Array(g);
+  if (glOK) { gl.bindBuffer(gl.ARRAY_BUFFER, bulbBuf); gl.bufferData(gl.ARRAY_BUFFER, VB.byteLength, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, wireBuf); gl.bufferData(gl.ARRAY_BUFFER, WB.byteLength, gl.DYNAMIC_DRAW); }
+}
+let lumBuf = new Float32Array(0), edgeTmp = new Float32Array(0), edgeTmp2 = new Float32Array(0);
+
+function resize(){
+  const dpr = Math.min(window.devicePixelRatio || 1, mobile ? 2 : 1.75);
+  const w = Math.max(2, Math.round(innerWidth*dpr)), h = Math.max(2, Math.round(innerHeight*dpr));
+  if (w === W && h === H && dpr === DPR) return;
+  W = w; H = h; DPR = dpr; cv.width = W; cv.height = H; A = W/H; buildGrid();
+}
+
+/* ---------------- WebGL ---------------- */
+const gl = cv.getContext('webgl2', { alpha: false, antialias: true, premultipliedAlpha: false, preserveDrawingBuffer: true });
+const glOK = !!gl;
+const ctx2 = gl ? null : cv.getContext('2d');
+function sh(type, src){ const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+function prog(vs, fs, attrs){
+  const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  attrs.forEach((a, i) => gl.bindAttribLocation(p, i, a)); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const U = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const u = gl.getActiveUniform(p, i); U[u.name] = gl.getUniformLocation(p, u.name); }
+  return { p, U };
+}
+const HEAD = `#version 300 es
+precision highp float;
+`;
+// the lamps: one point each. a = (x, y, z, intensity, seed)
+const VS_BULB = HEAD + `
+in vec4 aP; in float aS;
+uniform mat4 uVP; uniform float uPx, uS, uFloor, uFloorY, uGain;
+out float vI, vSeed, vCore, vRefl, vSize;
+void main(){
+  vec3 p = aP.xyz;
+  float refl = 1.;
+  if (uFloor > .5) { p.y = 2.*uFloorY - p.y; refl = exp(-(uFloorY - p.y)*1.3)*.32; }
+  vec4 c = uVP*vec4(p, 1.);
+  float I = aP.w*uGain;
+  // glass diameter ~ a third of the spacing; the glow reaches further the hotter it is
+  float core = uS*.36;
+  float halo = core*(1.25 + 4.2*sqrt(clamp(I, 0., 1.6)));
+  if (uFloor > .5) halo *= 1.5;
+  float px = halo*uPx/max(c.w, .05);
+  gl_PointSize = clamp(px, 1.5, 96.);
+  vCore = clamp(core/halo, .05, 1.);
+  vSize = px;
+  vI = I; vSeed = aS; vRefl = refl;
+  gl_Position = c;
+}`;
+const FS_BULB = HEAD + `
+in float vI, vSeed, vCore, vRefl, vSize;
+uniform vec3 uC0, uC1, uC2, uGlass; uniform float uAmb, uFloor, uFade;
+out vec4 o;
+vec3 ramp(float t){ t = clamp(t, 0., 1.); return t < .5 ? mix(uC0, uC1, t*2.) : mix(uC1, uC2, (t - .5)*2.); }
+void main(){
+  vec2 q = gl_PointCoord*2. - 1.;
+  float r = length(q);
+  if (r > 1.) discard;
+  float I = vI;
+  float t = pow(clamp(I, 0., 1.), .85);
+  vec3 col = ramp(t);
+  float pw = pow(max(I, 0.), 1.55)*(1.7 + .25*vSeed);              // light output climbs steeply with power
+  // the glass: a filled disc at the core, a white-hot centre when bright
+  float rc = r/vCore;
+  float disc = 1. - smoothstep(.72, 1.05, rc);
+  float fil = exp(-rc*rc*5.)*smoothstep(.45, 1., t);
+  // the glow in the air around it
+  float halo = exp(-r*r*5.2)*(1. - smoothstep(.85, 1., r));
+  float wide = exp(-r*r*1.9)*(1. - smoothstep(.7, 1., r));
+  // a thin horizontal streak on the hottest lamps (the lens)
+  float st = exp(-abs(q.y)*vSize*.35)*(1. - abs(q.x))*smoothstep(.75, 1.05, I);
+  vec3 c = col*(disc*pw*1.15 + halo*pw*.55 + wide*pw*.12) + mix(col, vec3(1.), .7)*fil*pw*.9 + col*st*.35*pw;
+  // unlit glass still catches a little of the room
+  float ring = smoothstep(.55, .85, rc)*(1. - smoothstep(.85, 1.05, rc));
+  float spec = exp(-dot(q/vCore - vec2(-.3, -.35), q/vCore - vec2(-.3, -.35))*9.);
+  c += uGlass*(ring*.05 + spec*.07 + disc*.012)*uAmb*(1. - smoothstep(.2, .6, t));
+  c *= vRefl*uFade;
+  o = vec4(c, 1.);
+}`;
+// the wires: a = (x, y, z, light at that end)
+const VS_WIRE = HEAD + `
+in vec4 aP; uniform mat4 uVP; out float vB; out float vD;
+void main(){ vec4 c = uVP*vec4(aP.xyz, 1.); vB = aP.w; vD = c.w; gl_Position = c; }`;
+const FS_WIRE = HEAD + `
+in float vB; in float vD; uniform vec3 uC1, uGlass; uniform float uA; out vec4 o;
+void main(){ o = vec4((uGlass*.035 + uC1*vB*.16)*uA, 1.); }`;
+// full-screen passes
+const VS_FULL = HEAD + `
+in vec2 aP; out vec2 vS; void main(){ vS = aP*.5 + .5; gl_Position = vec4(aP, 0., 1.); }`;
+// the room: light thrown on the back wall and the floor by everything that is lit
+const FS_ROOM = HEAD + `
+in vec2 vS; uniform vec2 uRes; uniform vec2 uCen; uniform float uPow, uFloorS, uFade; uniform vec3 uAir, uC1; out vec4 o;
+void main(){
+  vec2 p = (vS - uCen)*vec2(uRes.x/uRes.y, 1.);
+  float wall = exp(-dot(p, p)*1.6)*uPow;
+  float fl = smoothstep(uFloorS + .02, uFloorS - .25, vS.y);
+  vec2 pf = (vS - vec2(uCen.x, uFloorS - .06))*vec2(uRes.x/uRes.y*.55, 2.6);
+  float pool = exp(-dot(pf, pf)*2.2)*uPow*fl;
+  vec3 c = uAir*wall*1.5 + uC1*pool*.16 + uAir*fl*.08*uPow;
+  o = vec4(c*uFade, 1.);
+}`;
+// the camera picture, on the plane z = 0
+const VS_VID = HEAD + `
+in vec2 aP; uniform mat4 uVP; uniform float uA; out vec2 vS;
+void main(){ vS = vec2(aP.x*.5 + .5, .5 - aP.y*.5); gl_Position = uVP*vec4(aP.x*uA, aP.y, 0., 1.); }`;
+const FS_VID = HEAD + `
+in vec2 vS; uniform sampler2D uTex; uniform vec2 uScale; uniform float uMir, uAlpha, uDark; out vec4 o;
+void main(){
+  vec2 v = .5 + (vS - .5)*uScale; if (uMir > .5) v.x = 1. - v.x;
+  vec3 c = texture(uTex, v).rgb;
+  c = -log(max(1. - c*.985, .001))/1.15;   // undo the film curve so the plain camera looks plain
+  o = vec4(c*uDark, uAlpha);
+}`;
+// bloom: downsample, blur, then composite with a soft film curve, the vignette and grain
+const FS_DOWN = HEAD + `
+in vec2 vS; uniform sampler2D uSrc; uniform vec2 uTx; uniform float uTh; out vec4 o;
+void main(){
+  vec3 c = (texture(uSrc, vS + uTx*vec2(-1, -1)).rgb + texture(uSrc, vS + uTx*vec2(1, -1)).rgb + texture(uSrc, vS + uTx*vec2(-1, 1)).rgb + texture(uSrc, vS + uTx*vec2(1, 1)).rgb)*.25;
+  float l = max(c.r, max(c.g, c.b)); c *= smoothstep(uTh, uTh + .25, l);
+  o = vec4(c, 1.);
+}`;
+const FS_BLUR = HEAD + `
+in vec2 vS; uniform sampler2D uSrc; uniform vec2 uDir; out vec4 o;
+void main(){
+  vec3 c = texture(uSrc, vS).rgb*.2270;
+  c += (texture(uSrc, vS + uDir*1.3846).rgb + texture(uSrc, vS - uDir*1.3846).rgb)*.3162;
+  c += (texture(uSrc, vS + uDir*3.2308).rgb + texture(uSrc, vS - uDir*3.2308).rgb)*.0703;
+  o = vec4(c, 1.);
+}`;
+const FS_COMP = HEAD + `
+in vec2 vS; uniform sampler2D uScene, uB1, uB2; uniform vec2 uRes; uniform float uT, uK, uBl; out vec4 o;
+float h(vec2 p){ p = fract(p*vec2(443.897, 441.423)); p += dot(p, p.yx + 19.19); return fract((p.x + p.y)*p.x); }
+void main(){
+  vec3 c = texture(uScene, vS).rgb + (texture(uB1, vS).rgb*1.1 + texture(uB2, vS).rgb*2.0)*uBl;
+  // a soft shoulder: hot lamps clip to warm white, not to flat colour
+  vec3 m = 1. - exp(-c*1.15);
+  float lm = max(m.r, max(m.g, m.b));
+  m = mix(m, vec3(lm), smoothstep(.9, 1., lm)*.35);
+  vec2 p = (vS - .5)*vec2(uRes.x/uRes.y, 1.);
+  float vig = mix(1., clamp(1.1 - dot(p, p)*.55, 0., 1.), uK);
+  float g = (h(gl_FragCoord.xy + fract(uT*7.13)*97.) - .5)*.03*uK;
+  o = vec4(m*vig + g*(.4 + lm), 1.);
+}`;
+let P = null, bulbBuf = null, wireBuf = null, quadBuf = null, vaoB = null, vaoW = null, vaoQ = null, texVid = null;
+if (glOK) {
+  try {
+    P = { bulb: prog(VS_BULB, FS_BULB, ['aP', 'aS']), wire: prog(VS_WIRE, FS_WIRE, ['aP']), room: prog(VS_FULL, FS_ROOM, ['aP']),
+      vid: prog(VS_VID, FS_VID, ['aP']), down: prog(VS_FULL, FS_DOWN, ['aP']), blur: prog(VS_FULL, FS_BLUR, ['aP']), comp: prog(VS_FULL, FS_COMP, ['aP']) };
+  } catch (e) { console.error(e); }
+  bulbBuf = gl.createBuffer(); wireBuf = gl.createBuffer(); quadBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  vaoB = gl.createVertexArray(); gl.bindVertexArray(vaoB); gl.bindBuffer(gl.ARRAY_BUFFER, bulbBuf);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 20, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 20, 16);
+  vaoW = gl.createVertexArray(); gl.bindVertexArray(vaoW); gl.bindBuffer(gl.ARRAY_BUFFER, wireBuf);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, 0);
+  vaoQ = gl.createVertexArray(); gl.bindVertexArray(vaoQ); gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+  gl.bindVertexArray(null);
+  texVid = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, texVid);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+}
+const glReady = () => glOK && P && !gl.isContextLost();
+const halfF = glOK && !!gl.getExtension('EXT_color_buffer_float');
+if (glOK) gl.getExtension('OES_texture_float_linear');
+function fbo(w, h){
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  if (halfF) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+  else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); return { t, f, w, h };
+}
+function freeF(x){ if (x) { gl.deleteTexture(x.t); gl.deleteFramebuffer(x.f); } }
+let FB = null, fbKey = '';
+function fbSetup(){
+  const key = W + 'x' + H; if (key === fbKey && FB) return; fbKey = key;
+  if (FB) Object.values(FB).forEach(freeF);
+  const w1 = Math.max(2, W >> 2), h1 = Math.max(2, H >> 2), w2 = Math.max(2, W >> 4), h2 = Math.max(2, H >> 4);
+  FB = { scene: fbo(W, H), a1: fbo(w1, h1), b1: fbo(w1, h1), a2: fbo(w2, h2), b2: fbo(w2, h2) };
+}
+
+/* ---------------- matrices ---------------- */
+const VP = new Float32Array(16), PM = new Float32Array(16), VM = new Float32Array(16);
+function persp(out, fy, a, n, f){ const t = 1/Math.tan(fy/2); out.fill(0); out[0] = t/a; out[5] = t; out[10] = (f + n)/(n - f); out[11] = -1; out[14] = 2*f*n/(n - f); }
+function lookAt(out, e, c, u){
+  let zx = e[0] - c[0], zy = e[1] - c[1], zz = e[2] - c[2]; let l = Math.hypot(zx, zy, zz) || 1; zx /= l; zy /= l; zz /= l;
+  let xx = u[1]*zz - u[2]*zy, xy = u[2]*zx - u[0]*zz, xz = u[0]*zy - u[1]*zx; l = Math.hypot(xx, xy, xz) || 1; xx /= l; xy /= l; xz /= l;
+  const yx = zy*xz - zz*xy, yy = zz*xx - zx*xz, yz = zx*xy - zy*xx;
+  out[0] = xx; out[1] = yx; out[2] = zx; out[3] = 0; out[4] = xy; out[5] = yy; out[6] = zy; out[7] = 0; out[8] = xz; out[9] = yz; out[10] = zz; out[11] = 0;
+  out[12] = -(xx*e[0] + xy*e[1] + xz*e[2]); out[13] = -(yx*e[0] + yy*e[1] + yz*e[2]); out[14] = -(zx*e[0] + zy*e[1] + zz*e[2]); out[15] = 1;
+}
+function mul(out, a, b){ for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) { let s = 0; for (let k = 0; k < 4; k++) s += a[k*4 + j]*b[i*4 + k]; out[i*4 + j] = s; } }
+const EYE = [0, 0, 1], CEN = [0, 0, 0], UP = [0, 1, 0];
+function project(x, y, z, out){ // world -> screen uv (0..1, y up)
+  const cx = VP[0]*x + VP[4]*y + VP[8]*z + VP[12], cy = VP[1]*x + VP[5]*y + VP[9]*z + VP[13], cw = VP[3]*x + VP[7]*y + VP[11]*z + VP[15];
+  out[0] = (cx/Math.max(cw, 1e-3))*.5 + .5; out[1] = (cy/Math.max(cw, 1e-3))*.5 + .5; return out;
+}
+
+/* ---------------- camera ---------------- */
+let facing = 'user', stream = null, camOK = false;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+const mirrored = () => facing === 'user';
+// cover-crop: which part of the video the screen shows (video uv)
+function crop(){ const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, va = vw/vh;
+  if (va > A) { const sw = A/va; return [(1 - sw)/2, 0, sw, 1]; } const shh = va/A; return [0, (1 - shh)/2, 1, shh]; }
+
+/* ---------------- the person mask ---------------- */
+let MW = 4, MH = 4, MP = new Float32Array(16), hasSeg = false, lastSegAt = -1e9, modelFailed = false, segKey = '';
+const segLive = now => hasSeg && now - lastSegAt < 900;
+function segSetup(){
+  const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, key = vw + 'x' + vh; if (key === segKey) return; segKey = key;
+  const s = 256/Math.max(vw, vh); MW = Math.max(8, Math.round(vw*s)); MH = Math.max(8, Math.round(vh*s));
+  MP = new Float32Array(MW*MH); hasSeg = false;
+}
+// masks: either the six confidences of selfie_multiclass (0 = background) or one person confidence
+function ingestSeg(masks, w, h, now){
+  if (!Array.isArray(masks) || !masks.length || !(w > 0) || !(h > 0) || w*h > 4e6 || !Number.isInteger(w) || !Number.isInteger(h)) return false;
+  const multi = masks.length >= 5;
+  const m0 = masks[0]; if (!m0 || !(m0.length >= w*h)) return false;
+  segSetup();
+  const fresh = now - lastSegAt > 700, k = fresh ? 1 : .7;
+  for (let y = 0; y < MH; y++) { const yy = Math.min(h - 1, (y + .5)*h/MH | 0);
+    for (let x = 0; x < MW; x++) { const xx = Math.min(w - 1, (x + .5)*w/MW | 0), si = yy*w + xx, i = y*MW + x;
+      let pp = m0[si]; if (!fin(pp)) pp = multi ? 1 : 0; pp = clamp(multi ? 1 - pp : pp, 0, 1);
+      MP[i] += (pp - MP[i])*k; } }
+  hasSeg = true; lastSegAt = now; return true;
+}
+function maskAt(u, v){ // bilinear, video uv
+  if (!hasSeg) return modelFailed ? 1 : 0;
+  const fx = u*MW - .5, fy = v*MH - .5; const x0 = Math.floor(fx), y0 = Math.floor(fy), tx = fx - x0, ty = fy - y0;
+  const g = (x, y) => (x < 0 || y < 0 || x >= MW || y >= MH) ? 0 : MP[y*MW + x];
+  return (g(x0, y0)*(1 - tx) + g(x0 + 1, y0)*tx)*(1 - ty) + (g(x0, y0 + 1)*(1 - tx) + g(x0 + 1, y0 + 1)*tx)*ty;
+}
+
+/* ---------------- looking: the picture at bulb resolution ---------------- */
+const HIST = new Float32Array(64);
+let area = 0, motion = 0, cenX = 0, cenY = 0, velX = 0, lastAnaAt = -1e9, anaFirst = true, power = 0, lo = .1, hi = .8;
+function analyse(now, live = true){
+  const g = C*R; if (!g || vid.readyState < 2 || !vid.videoWidth) return false;
+  const vw = vid.videoWidth, vh = vid.videoHeight, cr = crop();
+  try {
+    actx.setTransform(1, 0, 0, 1, 0, 0);
+    if (mirrored()) { actx.translate(C, 0); actx.scale(-1, 1); }
+    actx.drawImage(vid, cr[0]*vw, cr[1]*vh, cr[2]*vw, cr[3]*vh, 0, 0, C, R);
+  } catch (e) { return false; }
+  let px; try { px = actx.getImageData(0, 0, C, R).data; } catch (e) { return false; }
+  HIST.fill(0); let hs = 0, ar = 0, sx = 0, sy = 0;
+  for (let j = 0; j < R; j++) for (let i = 0; i < C; i++) {
+    const k = j*C + i, q = k*4;
+    const l = (px[q]*.299 + px[q + 1]*.587 + px[q + 2]*.114)/255;
+    let u = cr[0] + (i + .5)/C*cr[2]; if (mirrored()) u = cr[0] + (1 - (i + .5)/C)*cr[2];
+    const v = cr[1] + (j + .5)/R*cr[3];
+    const m = sstep(.3, .7, maskAt(u, v));
+    lumBuf[k] = l; edgeTmp[k] = m;
+    if (m > .5) { HIST[Math.min(63, l*64 | 0)]++; hs++; }
+    ar += m; sx += m*(i + .5)/C; sy += m*(j + .5)/R;
+  }
+  // exposure: stretch the person's own tones (5th..97th percentile)
+  if (hs > 8) { let c = 0, a = -1, b = -1; for (let i = 0; i < 64; i++) { c += HIST[i]; if (a < 0 && c >= hs*.05) a = i/64; if (b < 0 && c >= hs*.97) b = (i + 1)/64; }
+    if (b - a < .18) { const mid = (a + b)/2; a = mid - .09; b = mid + .09; }
+    const k = anaFirst ? 1 : .08; lo += (a - lo)*k; hi += (b - hi)*k; }
+  for (let k = 0; k < g; k++) TP[k] = TN[k];
+  for (let j = 0; j < R; j++) for (let i = 0; i < C; i++) {
+    const k = j*C + i, m = edgeTmp[k];
+    let t = clamp((lumBuf[k] - lo)/Math.max(hi - lo, .05), 0, 1);
+    t = .27 + .55*Math.pow(t, 1.35);
+    // the outline reads first: a mask cell next to empty cells is pushed a little brighter
+    let nb = 0, nc = 0; for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) { const ii = i + di, jj = j + dj; if (ii < 0 || jj < 0 || ii >= C || jj >= R) continue; nb += edgeTmp[jj*C + ii]; nc++; }
+    const edge = clamp(m - nb/nc, 0, 1);
+    TN[k] = m*t; edgeTmp2[k] = edge;
+  }
+  // local contrast (eyes, mouth, the line of the jaw survive at lamp resolution), then the outline
+  for (let j = 0; j < R; j++) for (let i = 0; i < C; i++) {
+    const k = j*C + i; let s = 0, n = 0;
+    for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) { const ii = i + di, jj = j + dj; if (ii < 0 || jj < 0 || ii >= C || jj >= R) continue; s += TN[jj*C + ii]; n++; }
+    lumBuf[k] = clamp(TN[k] + (TN[k] - s/n)*.9*edgeTmp[k] + edgeTmp2[k]*.5, 0, 1);
+  }
+  for (let k = 0; k < g; k++) TN[k] = lumBuf[k];
+  if (anaFirst) { for (let k = 0; k < g; k++) TP[k] = TN[k]; }
+  // motion and 1-D flow along each column
+  let mo = 0;
+  for (let k = 0; k < g; k++) { const d = Math.abs(TN[k] - TP[k]); MOT[k] = MOT[k]*.6 + d*.4; mo += d; }
+  for (let i = 0; i < C; i++) { let num = 0, den = 1e-3;
+    for (let j = 0; j < R; j++) { const k = j*C + i, ix = (TP[j*C + Math.min(C - 1, i + 1)] - TP[j*C + Math.max(0, i - 1)])*.5, it = TN[k] - TP[k]; num += -it*ix; den += ix*ix; }
+    FLOW[i] = clamp(num/den, -3, 3)*clamp(den*4, 0, 1); }
+  const dtA = clamp((now - lastAnaAt)/1000, .001, .5);
+  motion += ((anaFirst || !live ? 0 : mo/g/dtA) - motion)*.25;
+  area = ar/g;
+  if (ar > 2) { const nx = sx/ar, ny = sy/ar; if (!anaFirst) velX += (((nx - cenX)/dtA) - velX)*.3; cenX = nx; cenY = ny; } else velX *= .8;
+  // into the ring of the past
+  rHead = (rHead + 1) % RING; RB[rHead].set(TN); RT[rHead] = now; rCount = Math.min(RING, rCount + 1);
+  lastAnaAt = now; anaFirst = false; return true;
+}
+function pastFrame(ago, now){ // the newest picture at least `ago` seconds old (or the oldest we have)
+  if (rCount === 0) return null;
+  const tgt = now - ago*1000; let best = rHead;
+  for (let n = 0; n < rCount; n++) { const i = (rHead - n + RING) % RING; best = i; if (RT[i] <= tgt) break; }
+  return RB[best];
+}
+
+/* ---------------- switching ---------------- */
+let fx = false, fxP = 0, fxT0 = -1e9, layerOn = new Float32Array(8), clicked = new Uint8Array(8);
+const ON_S = 2.6, OFF_S = 1.9;
+function setFx(on, now = performance.now()){
+  if (on === fx) return;
+  fx = on; const b = $('fx'); b.textContent = on ? 'カメラに戻す' : '電球を灯す'; b.classList.toggle('on', on);
+  fxT0 = now; clicked.fill(0); relay(.6);
+  if (on && !setFx.told) { setFx.told = 1; say('動いてみてください。少し前のあなたが奥の電球へ流れます。', 5200); }
+}
+let switchOverride = null;
+function stepSwitch(now){
+  if (switchOverride !== null) { fxP = switchOverride; }
+  else { const t = (now - fxT0)/1000; fxP = fx ? clamp(t/ON_S, 0, 1) : clamp(1 - t/OFF_S, 0, 1); }
+  // layers light front-to-back on the way in, go out back-to-front on the way out
+  for (let k = 0; k < 8; k++) {
+    const a = fx ? .16 + k*.085 : .3 + k*.07, on = sstep(a, a + .05, fxP);
+    if (fx && switchOverride === null && on > .5 && !clicked[k] && k < L) { clicked[k] = 1; relay(.18 + .06*rnd(), k); }
+    layerOn[k] = on;
+  }
+}
+
+/* ---------------- the frame's physics ---------------- */
+let camYaw = VIEWS[0].yaw, camPitch = VIEWS[0].pitch, camDist = D0, camTY = 0, camTZ = 0, tNow = 0;
+const pv = [0, 0];
+function physics(dt, now){
+  const g = C*R, nw = C*L, h = 1 - Math.exp(-dt/0.055), c = 1 - Math.exp(-dt/0.24);
+  // camera: front-on and exactly over the video when off; swings round when on
+  const cb = ease(sstep(.12, 1, fxP)), V = VIEWS[viewI];
+  const drift = DRIFTK*(Math.sin(now*.00021)*.16 + Math.sin(now*.000083 + 1.3)*.08);
+  const par = DRIFTK*clamp((cenX - .5)*.5, -.2, .2);
+  const ys = A < 1 ? .62 : 1, ty = (V.yaw + drift + par)*cb*ys, tp = (V.pitch + drift*.12)*cb;
+  const kk = 1 - Math.exp(-dt*2.2); camYaw += (ty - camYaw)*(switchOverride !== null ? 1 : kk); camPitch += (tp - camPitch)*(switchOverride !== null ? 1 : kk);
+  const depth = (L - 1)*S*2.2;
+  camDist = D0*(1 + cb*(A < 1 ? .45 : .3)); camTY = -cb*.16; camTZ = -cb*depth*.5;
+  // lamps: target = the picture this layer remembers, held a little dimmer further back
+  const yTop = 1 + 3.2, floorY = -1 - S*1.6;
+  for (let k = 0; k < L; k++) {
+    const pf = pastFrame(k*ECHO, now) || TN, lo = layerOn[k], fade = k === 0 ? 1 : .62 - .32*(k - 1)/Math.max(1, L - 2);
+    const z0 = -k*S*2.2, off = k*.5*S*0;    // layers stay on the same grid
+    for (let i = 0; i < C; i++) {
+      const w = i*L + k, x0 = -A + (i + .5)*S + off;
+      // the wire: a damped pendulum pushed by what moved in its column (only the front layers feel the air directly)
+      let push = 0, pz = 0; if (k <= 1 || true) { let e = 0; for (let j = 0; j < R; j++) e += MOT[j*C + i]; push = FLOW[i]*e; pz = e; }
+      const om = WOM[w], fall = k === 0 ? 1 : .55/Math.sqrt(k);
+      const ax = -om*om*WX[w] - 2*.07*om*WVX[w] + SWAYK*fall*push*.05*(fxP > .99 ? 1 : 0);
+      const az = -om*om*WZ[w] - 2*.07*om*WVZ[w] - SWAYK*fall*pz*.03*(fxP > .99 ? 1 : 0);
+      WVX[w] += ax*dt; WVZ[w] += az*dt;
+      // a little coupling to the neighbours so a push travels along the row
+      if (i > 0 && i < C - 1) { WVX[w] += (WX[w - L] + WX[w + L] - 2*WX[w])*om*om*.18*dt; WVZ[w] += (WZ[w - L] + WZ[w + L] - 2*WZ[w])*om*om*.18*dt; }
+      WX[w] = clamp(WX[w] + WVX[w]*dt, -.06, .06); WZ[w] = clamp(WZ[w] + WVZ[w]*dt, -.06, .06);
+      let wl = 0;
+      for (let j = 0; j < R; j++) {
+        const b = (k*R + j)*C + i, y0 = 1 - (j + .5)*S*(A >= 1 ? 1 : 1);
+        const tgt = pf[j*C + i]*lo*fade;
+        const cur = I[b]; I[b] = cur + (tgt - cur)*(tgt > cur ? h : c);
+        const arm = yTop - y0;
+        const flick = 1 + (SEED[b] - .5)*.05 + Math.sin(now*.0123*(1 + SEED[b]) + SEED[b]*40)*.012;
+        const o = b*5; VB[o] = x0 + WX[w]*arm; VB[o + 1] = y0; VB[o + 2] = z0 + WZ[w]*arm; VB[o + 3] = I[b]*flick; VB[o + 4] = SEED[b];
+        wl += I[b];
+      }
+      // the wire from the ceiling down to the last lamp, catching a little light
+      const yb = 1 - (R - .5)*S, ab = yTop - yb, q = w*8;
+      WB[q] = x0; WB[q + 1] = yTop; WB[q + 2] = z0; WB[q + 3] = 0;
+      WB[q + 4] = x0 + WX[w]*ab; WB[q + 5] = yb; WB[q + 6] = z0 + WZ[w]*ab; WB[q + 7] = clamp(wl/R*1.6, 0, 1)*lo;
+    }
+  }
+  return floorY;
+}
+
+/* ---------------- draw ---------------- */
+let lastT = performance.now(), fpsA = 30, shotReq = false;
+function draw(now, floorY){
+  fbSetup(); gl.bindFramebuffer(gl.FRAMEBUFFER, FB.scene.f); gl.viewport(0, 0, W, H);
+  gl.clearColor(LK.theme === '#03050a' ? .008 : .016, .012, .01, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  // view-projection
+  const piv = [0, camTY, camTZ], cy = Math.cos(camYaw), sy = Math.sin(camYaw), cp = Math.cos(camPitch), sp = Math.sin(camPitch);
+  const d = camDist - camTZ; // keep the distance to z=0 equal to D0 when front-on and off
+  EYE[0] = piv[0] + sy*cp*d; EYE[1] = piv[1] - sp*d; EYE[2] = piv[2] + cy*cp*d;
+  CEN[0] = piv[0]; CEN[1] = piv[1]; CEN[2] = piv[2];
+  persp(PM, FOV, A, .05, 60); lookAt(VM, EYE, CEN, UP); mul(VP, PM, VM);
+  const pxScale = H/(2*TF);
+  const vA = 1 - sstep(.04, .4, fxP), dark = 1 - sstep(.0, .28, fxP)*.92;
+  // total light (for the room and the hum)
+  let sum = 0, swx = 0, swy = 0; for (let b = 0; b < NB; b += 3) { const v = I[b]*I[b]; sum += v; const o = b*5; swx += v*VB[o]; swy += v*VB[o + 1]; }
+  power = sum*3/Math.max(1, NB);
+  const lx = sum > 1e-4 ? swx/sum : 0, ly = sum > 1e-4 ? swy/sum : 0;
+  project(lx, ly, camTZ, pv); const cxu = pv[0], cyu = pv[1];
+  project(0, floorY, camTZ, pv); const fs = pv[1];
+  gl.disable(gl.DEPTH_TEST);
+  // the room
+  gl.disable(gl.BLEND); gl.useProgram(P.room.p); gl.bindVertexArray(vaoQ);
+  gl.uniform2f(P.room.U.uRes, W, H); gl.uniform2f(P.room.U.uCen, cxu, cyu); gl.uniform1f(P.room.U.uPow, clamp(power*GAIN*6, 0, 1.4));
+  gl.uniform1f(P.room.U.uFloorS, fs); gl.uniform1f(P.room.U.uFade, 1 - vA); gl.uniform3fv(P.room.U.uAir, LK.air); gl.uniform3fv(P.room.U.uC1, LK.c1);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  // the camera picture on the plane, dimming as the lamps take over
+  if (vA > .002 && camOK && vid.readyState >= 2) {
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(P.vid.p); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texVid);
+    try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, vid); } catch (e) {}
+    const cr = crop(); gl.uniformMatrix4fv(P.vid.U.uVP, false, VP); gl.uniform1f(P.vid.U.uA, A);
+    gl.uniform2f(P.vid.U.uScale, cr[2], cr[3]); gl.uniform1i(P.vid.U.uTex, 0); gl.uniform1f(P.vid.U.uMir, mirrored() ? 1 : 0);
+    gl.uniform1f(P.vid.U.uAlpha, vA); gl.uniform1f(P.vid.U.uDark, dark);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+  // wires
+  if (wiresOn && fxP > .02) {
+    gl.useProgram(P.wire.p); gl.bindVertexArray(vaoW); gl.bindBuffer(gl.ARRAY_BUFFER, wireBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, WB, 0, C*L*8);
+    gl.uniformMatrix4fv(P.wire.U.uVP, false, VP); gl.uniform3fv(P.wire.U.uC1, LK.c1); gl.uniform3fv(P.wire.U.uGlass, LK.glass);
+    gl.uniform1f(P.wire.U.uA, sstep(.1, .6, fxP)*(.6 + .4*clamp(power*10, 0, 1)));
+    gl.drawArrays(gl.LINES, 0, C*L*2);
+  }
+  // lamps: the floor's reflection first, then the lamps
+  gl.useProgram(P.bulb.p); gl.bindVertexArray(vaoB); gl.bindBuffer(gl.ARRAY_BUFFER, bulbBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, VB, 0, NB*5);
+  const U = P.bulb.U;
+  gl.uniformMatrix4fv(U.uVP, false, VP); gl.uniform1f(U.uPx, pxScale); gl.uniform1f(U.uS, S); gl.uniform1f(U.uFloorY, floorY); gl.uniform1f(U.uGain, GAIN);
+  gl.uniform3fv(U.uC0, LK.c0); gl.uniform3fv(U.uC1, LK.c1); gl.uniform3fv(U.uC2, LK.c2); gl.uniform3fv(U.uGlass, LK.glass);
+  gl.uniform1f(U.uAmb, .35 + clamp(power*12, 0, 1.2));
+  const ga = sstep(.02, .3, fxP);
+  if (fxP > .25) { gl.uniform1f(U.uFloor, 1); gl.uniform1f(U.uFade, ga*sstep(.25, .7, fxP)); gl.drawArrays(gl.POINTS, 0, NB); }
+  gl.uniform1f(U.uFloor, 0); gl.uniform1f(U.uFade, ga); gl.drawArrays(gl.POINTS, 0, NB);
+  // bloom and the film
+  gl.disable(gl.BLEND); gl.bindVertexArray(vaoQ);
+  const pass = (pr, dst, src, set) => { gl.bindFramebuffer(gl.FRAMEBUFFER, dst.f); gl.viewport(0, 0, dst.w, dst.h); gl.useProgram(pr.p);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, src.t); gl.uniform1i(pr.U.uSrc, 0); set(pr.U); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); };
+  pass(P.down, FB.a1, FB.scene, u => { gl.uniform2f(u.uTx, 1/W, 1/H); gl.uniform1f(u.uTh, .08); });
+  pass(P.blur, FB.b1, FB.a1, u => gl.uniform2f(u.uDir, 1/FB.a1.w, 0));
+  pass(P.blur, FB.a1, FB.b1, u => gl.uniform2f(u.uDir, 0, 1/FB.a1.h));
+  pass(P.down, FB.a2, FB.a1, u => { gl.uniform2f(u.uTx, 1/FB.a1.w, 1/FB.a1.h); gl.uniform1f(u.uTh, 0); });
+  pass(P.blur, FB.b2, FB.a2, u => gl.uniform2f(u.uDir, 1/FB.a2.w, 0));
+  pass(P.blur, FB.a2, FB.b2, u => gl.uniform2f(u.uDir, 0, 1/FB.a2.h));
+  pass(P.blur, FB.b2, FB.a2, u => gl.uniform2f(u.uDir, 2/FB.a2.w, 0));
+  pass(P.blur, FB.a2, FB.b2, u => gl.uniform2f(u.uDir, 0, 2/FB.a2.h));
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H); const U2 = P.comp.U; gl.useProgram(P.comp.p);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, FB.scene.t); gl.uniform1i(U2.uScene, 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, FB.a1.t); gl.uniform1i(U2.uB1, 1);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, FB.a2.t); gl.uniform1i(U2.uB2, 2);
+  gl.uniform2f(U2.uRes, W, H); gl.uniform1f(U2.uT, now/1000); gl.uniform1f(U2.uK, sstep(.1, .6, fxP)); gl.uniform1f(U2.uBl, sstep(.05, .5, fxP));
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.activeTexture(gl.TEXTURE0); gl.bindVertexArray(null);
+}
+function draw2d(){ // no WebGL2: the plain camera only
+  const g = ctx2; if (!g) return; g.fillStyle = '#050403'; g.fillRect(0, 0, W, H);
+  if (!camOK || vid.readyState < 2) return; const cr = crop(), vw = vid.videoWidth, vh = vid.videoHeight;
+  g.save(); if (mirrored()) { g.translate(W, 0); g.scale(-1, 1); } g.drawImage(vid, cr[0]*vw, cr[1]*vh, cr[2]*vw, cr[3]*vh, 0, 0, W, H); g.restore();
+}
+
+/* ---------------- sound: the mains hum and the relays ---------------- */
+let ac = null, master = null, recDest = null, humG = null, humF = null, noiseB = null;
+function audioInit(){
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+    if (!ac) {
+      ac = new AC(); master = ac.createGain(); master.gain.value = .9; master.connect(ac.destination);
+      recDest = ac.createMediaStreamDestination(); master.connect(recDest);
+      humF = ac.createBiquadFilter(); humF.type = 'lowpass'; humF.frequency.value = 420; humF.Q.value = .7;
+      humG = ac.createGain(); humG.gain.value = 0; humF.connect(humG); humG.connect(master);
+      [[100, .55], [200, .3], [300, .16], [400, .07]].forEach(([f, a]) => { const o = ac.createOscillator(); o.type = 'sine'; o.frequency.value = f*(1 + (Math.random() - .5)*.002);
+        const gg = ac.createGain(); gg.gain.value = a; o.connect(gg); gg.connect(humF); o.start(); });
+      noiseB = ac.createBuffer(1, ac.sampleRate, ac.sampleRate); const d = noiseB.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random()*2 - 1;
+    }
+    if (ac.state !== 'running') ac.resume().catch(() => {});
+  } catch (e) { ac = null; }
+}
+function relay(g, k = 0){
+  if (!ac || !sndOn || !noiseB) return; const t = ac.currentTime + .005;
+  const s = ac.createBufferSource(); s.buffer = noiseB; s.playbackRate.value = .8 + k*.04;
+  const f = ac.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 1500 - k*90; f.Q.value = 5;
+  const e = ac.createGain(); e.gain.setValueAtTime(g, t); e.gain.exponentialRampToValueAtTime(.001, t + .05);
+  s.connect(f); f.connect(e); e.connect(master); s.start(t, Math.random()*.8, .07);
+  const o = ac.createOscillator(); o.type = 'square'; o.frequency.value = 95; const oe = ac.createGain();
+  oe.gain.setValueAtTime(g*.12, t); oe.gain.exponentialRampToValueAtTime(.001, t + .03); o.connect(oe); oe.connect(master); o.start(t); o.stop(t + .05);
+}
+function soundFrame(){
+  if (!ac || !humG) return;
+  const v = sndOn ? clamp(power*GAIN*1.1, 0, .06)*(fxP > .05 ? 1 : 0) : 0;
+  humG.gain.setTargetAtTime(v, ac.currentTime, .15);
+  humF.frequency.setTargetAtTime(300 + clamp(motion, 0, 2)*500, ac.currentTime, .2);
+}
+
+/* ---------------- models ---------------- */
+let seg = null, loading = false, lastTs = 0, lastVT = -1;
+async function initModels(){
+  if (loading || seg) return; loading = true;
+  if (typeof window.__tsuribiTestSeg === 'function') { seg = { test: true }; loading = false; readyMsg(); return; }
+  try {
+    const V = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+    const fs = await V.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    const so = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite', delegate: d },
+      runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false });
+    try { seg = await V.ImageSegmenter.createFromOptions(fs, so('GPU')); } catch (e) { seg = await V.ImageSegmenter.createFromOptions(fs, so('CPU')); }
+    readyMsg();
+  } catch (e) { console.warn(e); seg = null; modelFailed = true;
+    say('人物の切り抜きを読み込めませんでした：' + (e && e.message || e) + '\n（ネット接続を確認）画面全体を電球で灯します。', 12000); }
+  loading = false;
+}
+function readyMsg(){ say(fx ? '' : '下の「電球を灯す」を押してください。', 6000); }
+function detect(now){
+  if (!seg || !camOK || vid.readyState < 2) return;
+  if (seg.test) { let r = null; try { r = window.__tsuribiTestSeg(vid, now); } catch (e) { r = null; } if (r && r.masks) ingestSeg(r.masks, r.width, r.height, now); return; }
+  const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts;
+  try { seg.segmentForVideo(vid, ts, r => { const ms = r && r.confidenceMasks; if (!ms || !ms.length) return;
+    try { ingestSeg([ms[0].getAsFloat32Array(), null, null, null, null], ms[0].width, ms[0].height, now); } catch (e) {} }); } catch (e) {}
+}
+
+/* ---------------- the frame ---------------- */
+function frame(now){
+  requestAnimationFrame(frame);
+  const dt = clamp((now - lastT)/1000, 0, .1); lastT = now; if (dt > 0) fpsA += (1/Math.max(dt, .001) - fpsA)*.05;
+  resize();
+  if (!glReady()) { draw2d(); return; }
+  let newFrame = false;
+  if (camOK && vid.readyState >= 2 && vid.videoWidth) { const vt = vid.currentTime; newFrame = vt !== lastVT || (seg && seg.test); lastVT = vt; }
+  // the person left or tracking stalled: let the picture cool rather than freeze
+  // the person left or tracking stalled: let the lamps cool rather than freeze, and invent no motion
+  const live = segLive(now) || modelFailed;
+  if (!live && hasSeg) { const k = Math.exp(-dt*3); for (let i = 0; i < MP.length; i++) MP[i] *= k; }
+  if (newFrame) { detect(now); analyse(now, live); }
+  if (!live) { MOT.fill(0); FLOW.fill(0); motion = 0; velX = 0; }
+  stepSwitch(now);
+  const fy = physics(dt, now);
+  draw(now, fy);
+  soundFrame();
+  if (shotReq) { shotReq = false; saveShot(); }
+}
+
+/* ---------------- the start screen's little lamp field ---------------- */
+(function logo(){
+  const c = $('logo'), g = c.getContext('2d'); const n = 15, s = c.width/n;
+  g.fillStyle = '#050403'; g.fillRect(0, 0, c.width, c.height);
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    const x = (i + .5)/n - .5, y = (j + .5)/n;
+    const head = Math.hypot(x/.17, (y - .36)/.21) < 1, body = y > .62 && Math.abs(x) < .12 + (y - .62)*1.25;
+    const v = head ? .55 + .45*Math.max(0, 1 - Math.hypot(x + .05, y - .3)/.2) : body ? .4 : 0;
+    const cx = (i + .5)*s, cy = (j + .5)*s;
+    if (v > 0) { const gr = g.createRadialGradient(cx, cy, 0, cx, cy, s*.95); gr.addColorStop(0, `rgba(255,${200 + v*40 | 0},${130 + v*80 | 0},${.9*v})`); gr.addColorStop(.25, `rgba(230,110,30,${.45*v})`); gr.addColorStop(1, 'rgba(120,30,0,0)');
+      g.fillStyle = gr; g.fillRect(cx - s, cy - s, 2*s, 2*s); }
+    else { g.fillStyle = 'rgba(160,128,96,.13)'; g.beginPath(); g.arc(cx, cy, s*.13, 0, 7); g.fill(); }
+  }
+})();
+
+/* ---------------- UI ---------------- */
+function setLook(i){ lookI = (i + LOOKS.length) % LOOKS.length; LK = LOOKS[lookI]; $('look').textContent = LK.id; $('sub').textContent = LK.id + ' ／ ' + LK.jp;
+  document.querySelector('meta[name=theme-color]').content = LK.theme; }
+function setView(i){ viewI = (i + VIEWS.length) % VIEWS.length; $('view').textContent = VIEWS[viewI].jp; }
+function setDens(k){ densKey = k; gridKey = ''; buildGrid(); document.querySelectorAll('#dens .btn').forEach(b => b.classList.toggle('on', b.dataset.d === k));
+  document.querySelectorAll('#dens .btn').forEach(b => { b.style.borderColor = b.dataset.d === k ? 'var(--acc)' : ''; }); }
+$('go').onclick = async () => {
+  $('go').disabled = true; $('err').textContent = ''; audioInit();
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  if (!glReady()) say('この端末では WebGL2 が使えないため、素のカメラのみです。', 8000);
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  say('人物の切り抜きを読み込み中…'); initModels();
+};
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  lastVT = -1; segKey = ''; hasSeg = false; anaFirst = true; rCount = 0;
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+cv.addEventListener('pointerdown', () => { const pn = $('panel'); if (!pn.classList.contains('hide')) { pn.classList.add('hide'); return; }
+  audioInit(); if (!fx) { setFx(true); return; } setView(viewI + 1); });
+$('look').onclick = () => setLook(lookI + 1);
+$('view').onclick = () => setView(viewI + 1);
+$('fx').onclick = () => { audioInit(); setFx(!fx); };
+document.querySelectorAll('#dens .btn').forEach(b => b.onclick = () => setDens(b.dataset.d));
+$('layers').oninput = e => { LAYERS = clamp(+e.target.value | 0, 1, 8); gridKey = ''; buildGrid(); };
+$('echo').oninput = e => { ECHO = +e.target.value; };
+$('sway').oninput = e => { SWAYK = +e.target.value; };
+$('drift').oninput = e => { DRIFTK = +e.target.value; };
+$('gain').oninput = e => { GAIN = +e.target.value; };
+$('snd').onclick = e => { sndOn = !sndOn; e.currentTarget.textContent = sndOn ? '音：あり' : '音：なし'; };
+$('wires').onclick = e => { wiresOn = !wiresOn; e.currentTarget.textContent = wiresOn ? '電線：見せる' : '電線：隠す'; };
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'tsuribi_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording') { mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder) { say('このブラウザでは録画できません', 3000); return; }
+  audioInit();
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracks), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err) { say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'tsuribi_' + Date.now() + '.' + ext;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+// for the checks
+window.__tsuribi = {
+  state: () => ({ fx, fxP: +fxP.toFixed(3), look: LK.id, view: VIEWS[viewI].jp, gl: glReady(), hasSeg, segLive: segLive(performance.now()), modelFailed,
+    C, R, L, NB, area: +area.toFixed(3), motion: +motion.toFixed(3), cen: [+cenX.toFixed(3), +cenY.toFixed(3)], power: +power.toFixed(4),
+    yaw: +camYaw.toFixed(3), sway: +Math.max(...Array.from(WX, Math.abs)).toFixed(4), fps: +fpsA.toFixed(1), W, H, err: $('err').textContent }),
+  set: o => { if ('seed' in o) rnd = srand(o.seed); if ('fx' in o) setFx(!!o.fx); if ('settle' in o) fxT0 = performance.now() - 1e5;
+    if ('p' in o) switchOverride = o.p === null ? null : clamp(+o.p, 0, 1);
+    if ('look' in o) { const i = LOOKS.findIndex(l => l.id === o.look); if (i >= 0) setLook(i); }
+    if ('view' in o) setView(o.view); if ('dens' in o) setDens(o.dens); if ('layers' in o) { LAYERS = o.layers; gridKey = ''; buildGrid(); }
+    if ('echo' in o) ECHO = o.echo; if ('sway' in o) SWAYK = o.sway; if ('drift' in o) DRIFTK = o.drift; if ('gain' in o) GAIN = o.gain; },
+  // bulb intensities around a screen-grid cell of the front layer (for checks)
+  lampAt: (u, v, k = 0) => { const i = clamp(u*C | 0, 0, C - 1), j = clamp(v*R | 0, 0, R - 1); return I[(k*R + j)*C + i]; },
+  target: (u, v) => { const i = clamp(u*C | 0, 0, C - 1), j = clamp(v*R | 0, 0, R - 1); return TN[j*C + i]; },
+  seg: (m, w, h) => ingestSeg(m, w, h, performance.now()),
+};
+setLook(0); setView(0); setDens(densKey);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
