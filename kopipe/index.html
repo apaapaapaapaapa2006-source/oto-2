@@ -150,6 +150,8 @@ GC.getContext=function(type){
   #bar{position:fixed;left:0;right:0;bottom:0;display:none;justify-content:center;gap:8px;align-items:center;z-index:3;pointer-events:none;
     padding:12px 12px calc(env(safe-area-inset-bottom) + 14px)}
   .live #bar{display:flex}
+  #again{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:3;height:52px;padding:0 24px;font-size:15px}
+  #again[hidden]{display:none}
   #bar .btn{pointer-events:auto}
   #shot{width:52px;height:52px;padding:0;position:relative}
   #shot::after{content:"";position:absolute;inset:9px;border-radius:50%;background:#fff}
@@ -197,6 +199,7 @@ GC.getContext=function(type){
 
 <button class="btn tb" id="gear" aria-label="調整">⚙</button>
 <button class="btn tb" id="flip">⟲ カメラ</button>
+<button class="btn" id="again" hidden>カメラをつなぎ直す</button>
 <div id="bar">
   <button class="btn" id="undo" disabled>↶ 戻す</button>
   <button class="btn" id="rec">● REC</button>
@@ -370,16 +373,60 @@ function resize(){ const dpr = Math.min(devicePixelRatio || 1, 2); let w = inner
 addEventListener('resize', resize); resize();
 
 /* ================================================================ camera */
-let facing = 'environment', stream = null, camOK = false, lastCamT = -1, frames = 0;
-const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
-async function startCam(){
+let facing = 'environment', stream = null, camOK = false, switching = false, lastCamT = -1, frames = 0, stall = 0;
+const why = e => e && (e.message || e.name) || String(e);
+const camErr = e => e && e.noPicture ? 'カメラの映像を再生できませんでした：' + why(e) + '\n「もう一度ためす」を押してください。'
+  : 'カメラを起動できませんでした：' + why(e) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+const halt = s => { if (s) s.getTracks().forEach(t => t.stop()); };
+const lives = s => !!s && s.getVideoTracks().some(t => t.readyState === 'live'), flows = s => lives(s) && s.getVideoTracks().some(t => t.readyState === 'live' && !t.muted);
+// has the picture stopped? The clock of the <video> runs on even then, so count the pictures themselves.
+// Where the browser does not report them (or not for a hidden video), only a camera that has really ended counts
+let pics = 0, picAt = 0; if (vid.requestVideoFrameCallback) { const f = () => { pics++; picAt = performance.now(); vid.requestVideoFrameCallback(f); }; vid.requestVideoFrameCallback(f); }
+const cutOff = () => !lives(stream) || (pics > 20 && performance.now() - picAt > 2000);
+const devOf = s => { try { return s.getVideoTracks()[0].getSettings().deviceId || ''; } catch (e) { return ''; } };
+// a request that never answers must not leave the buttons dead; if it answers too late, late() tidies up
+const limit = (p, ms, late) => new Promise((ok, no) => { let over = false; const t = setTimeout(() => { over = true; no(new Error('応答がありません')); }, ms);
+  Promise.resolve(p).then(v => { if (over) { if (late) late(v); return; } clearTimeout(t); ok(v); }, e => { clearTimeout(t); no(e); }); });
+async function askCam(f, ms){
   const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
-  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
-  if (stream) stream.getTracks().forEach(t => t.stop());
-  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+  const q = md.getUserMedia({ audio: false, video: { facingMode: { ideal: f }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  return ms ? limit(q, ms, halt) : q;
 }
-let mir = false, csx = 1, csy = 1;
-function view(){ const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, sa = W/H, va = vw/vh; mir = facing === 'user'; if (sa < va) { csx = sa/va; csy = 1; } else { csx = 1; csy = va/sa; } }
+// give the stream to the <video> and wait until pictures really come; play() alone can fail, or succeed with nothing to show
+async function showCam(s, tries = 3){
+  let err = null; vid.srcObject = s;
+  for (let i = 0; i < tries; i++) {
+    if (i) await new Promise(r => setTimeout(r, 300));
+    err = null; try { await limit(vid.play(), 4000); } catch (e) { err = e; }
+    for (let t0 = performance.now(), c0 = -1; performance.now() - t0 < (err ? 400 : 2500);) { if (!vid.paused && vid.readyState >= 2 && vid.videoWidth) { if (c0 < 0) c0 = vid.currentTime; if (flows(s) || (lives(s) && vid.currentTime > c0 + .04)) return; } await new Promise(r => setTimeout(r, 50)); }
+  }
+  const e = new Error(err ? why(err) : '映像が届きません'); e.noPicture = true; throw e;
+}
+function adopt(s){ stream = s; camOK = true; lastCamT = -1; stall = pics = 0; $('again').hidden = true; }
+async function startCam(){ const s = await askCam(facing); try { await showCam(s); } catch (e) { halt(s); vid.srcObject = null; throw e; } adopt(s); }
+/* Changing cameras, or taking the same one again (next === facing). Nothing is thrown away until the new camera shows a picture:
+   if it does not, the old one goes back in and everything that was pasted is still there. */
+async function changeCam(next){
+  if (switching) return; switching = true; $('flip').disabled = $('again').disabled = true;
+  const old = stream, was = facing, oldDev = devOf(old); if (G.mode !== 'idle') up(true);
+  camOK = hand.on = false; vid.srcObject = null;                           // the last picture stays up. Off the <video>, the old stream is also left alone by RESUME-FIX
+  try {
+    let s; try { s = await askCam(next, 15000); }
+    catch (e) { if (!old || !/^(NotReadable|Abort|TrackStart)/.test(e && e.name)) throw e; halt(old); s = await askCam(next, 15000); }   // phones that open one camera at a time
+    try { await showCam(s); } catch (e) { halt(s); throw e; }
+    halt(old); const dev = devOf(s); facing = next; adopt(s);
+    if (next !== was && !(oldDev && oldDev === dev)) { hand.p = null; world.keys = []; dropScene(); }     // another camera, another scene
+  } catch (e) {
+    let back = null;
+    if (flows(old)) try { await showCam(old, 1); back = old; } catch (e2) {}
+    if (!back) { halt(old); try { const s = await askCam(was, 15000); try { await showCam(s); back = s; } catch (e2) { halt(s); } } catch (e2) {} }
+    if (back) adopt(back); else { stream = null; vid.srcObject = null; $('again').hidden = false; }
+    if (next !== was) say('カメラを切り替えられませんでした：' + why(e) + (back ? '\n元のカメラのまま続けます。' : ''), 6000);
+    else if (!back) say('カメラにつなげませんでした：' + why(e), 6000);
+  } finally { switching = false; $('flip').disabled = $('again').disabled = false; }
+}
+let mir = false, csx = 1, csy = 1, vidW = 16, vidH = 9;
+function view(){ if (camOK && vid.videoWidth) { vidW = vid.videoWidth; vidH = vid.videoHeight; } const sa = W/H, va = vidW/vidH; mir = facing === 'user'; if (sa < va) { csx = sa/va; csy = 1; } else { csx = 1; csy = va/sa; } }
 
 /* ================================================================ holding on to the world
    T-space: the camera frame shrunk so its long side is 320. World: the T-space of the first keyframe.
@@ -539,19 +586,29 @@ function detectHand(now){
   const x = (p[4][0] + p[8][0])/2, y = (p[4][1] + p[8][1])/2, mv = Math.hypot(x - hand.x, y - hand.y), k = fresh ? 1 : clamp(.34 + mv*.11, 0, 1);
   hand.x = lerp(hand.x, x, k); hand.y = lerp(hand.y, y, k); drawPrior();
 }
+// how far along the loading is. It gives way to any other message
+const progress = t => { if (!stEl.textContent || stEl.textContent === progress.t) say(t); progress.t = t; };
+const HAND_URL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', CUT_URL = 'https://storage.googleapis.com/mediapipe-models/interactive_segmenter/magic_touch/float32/1/magic_touch.tflite';
+const got = { hand: 0, cut: 0 }, SIZE = { hand: 7819105, cut: 6227884 };
+const showLoad = () => { if (!modelFailed && !(hl && segm)) progress('手と物を見わける準備をしています… ' + Math.min(99, Math.floor((got.hand + got.cut)/(SIZE.hand + SIZE.cut)*100)) + '%'); };
+// fetched here so the progress can be shown. If that fails, null: MediaPipe is then given the address and fetches it itself
+async function fetchModel(url, k){ try { const r = await fetch(url); if (!r.ok || !r.body) return null; const rd = r.body.getReader(), parts = []; let n = 0; for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); n += value.length; got[k] = Math.min(n, SIZE[k]); showLoad(); }
+    got[k] = SIZE[k]; const a = new Uint8Array(n); let o = 0; for (const q of parts) { a.set(q, o); o += q.length; } return n > 1e5 ? a : null; } catch (e) { return null; } }
 async function initModels(){
+  showLoad(); const again = setInterval(showLoad, 600), files = { hand: fetchModel(HAND_URL, 'hand'), cut: fetchModel(CUT_URL, 'cut') }, asset = async (k, url) => { const a = await files[k]; return a ? { modelAssetBuffer: a.slice() } : { modelAssetPath: url }; };
   const base = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
   try { V = await import(base + '/vision_bundle.mjs'); FSR = await V.FilesetResolver.forVisionTasks(base + '/wasm');
-    const o = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate: d }, runningMode: 'VIDEO', numHands: 1 });
-    try { hl = await V.HandLandmarker.createFromOptions(FSR, o('GPU')); } catch (e) { hl = await V.HandLandmarker.createFromOptions(FSR, o('CPU')); }
+    const o = async d => ({ baseOptions: { ...await asset('hand', HAND_URL), delegate: d }, runningMode: 'VIDEO', numHands: 1 });
+    try { hl = await V.HandLandmarker.createFromOptions(FSR, await o('GPU')); } catch (e) { hl = await V.HandLandmarker.createFromOptions(FSR, await o('CPU')); }
   } catch (e) { console.warn(e); modelFailed = true; }
   try { if (!FSR) throw new Error('no runtime');
-    const o = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/interactive_segmenter/magic_touch/float32/1/magic_touch.tflite', delegate: d }, outputConfidenceMasks: true, outputCategoryMask: false });
+    const o = async d => ({ baseOptions: { ...await asset('cut', CUT_URL), delegate: d }, outputConfidenceMasks: true, outputCategoryMask: false });
     // the first run is slow, so get it over with; and check the answer, since on some phones the GPU quietly returns nothing
     const works = () => { cg.fillStyle = '#d8c7ac'; cg.fillRect(0, 0, 512, 512); cg.fillStyle = '#1f6f8b'; cg.beginPath(); cg.arc(256, 270, 110, 0, 7); cg.fill(); const m = infer(.5, .53); if (!m) return false; const v = (x, y) => m.a[(y*m.h | 0)*m.w + (x*m.w | 0)]; return v(.5, .53) > .5 && v(.06, .06) < .5 && v(.94, .5) < .5; };
-    try { segm = await V.InteractiveSegmenter.createFromOptions(FSR, o('GPU')); } catch (e) { segm = null; }
-    if (!segm || !works()) { try { segm && segm.close(); } catch (e) {} segm = await V.InteractiveSegmenter.createFromOptions(FSR, o('CPU')); works(); }
+    try { segm = await V.InteractiveSegmenter.createFromOptions(FSR, await o('GPU')); } catch (e) { segm = null; }
+    if (!segm || !works()) { try { segm && segm.close(); } catch (e) {} segm = await V.InteractiveSegmenter.createFromOptions(FSR, await o('CPU')); works(); }
   } catch (e) { console.warn(e); segFailed = true; }
+  clearInterval(again); if (stEl.textContent === progress.t) say('');
   if (modelFailed) say('手の検出を読み込めませんでした（ネット接続を確認）。\n画面を指でなぞって囲むのは使えます。', 9000); else coach(true);
 }
 const coach = first => { if (!clip) say(first ? '指でつまんだまま斜めに引いて、\n物を囲んでください。' : 'つまんだまま引いて、物を囲んでください。', 9000); };
@@ -592,7 +649,8 @@ function smoothEdge(c, al, rs){
   for (let i = 0; i < N*N; i++) { const k = sst(E + 9, E + 3, deepIn[i]), d = lerp(sd[i], calm[i], k); al[i] = sst(-.4, 1.9, d); }
 }
 let clips = [], clip = null, copies = [], busy = null;
-async function capture(r){                                                // r: the frame, in T-space, on the current picture
+async function capture(r, job){                                                // r: the frame, in T-space, on the current picture
+  const beat = async () => { await nextFrame(); if (busy !== job) throw new Error('stopped'); };
   const vw = vid.videoWidth, vh = vid.videoHeight, kx = vw/tw, M0 = world.M.slice(), Mi0 = world.Mi.slice(), g0 = world.gain;
   snap.width = vw; snap.height = vh; sng.drawImage(vid, 0, 0, vw, vh);
   const hp = hand.p && performance.now() - hand.seen < 250 ? hand.p.map(q => q.slice()) : null, hs = hand.palm;
@@ -606,7 +664,7 @@ async function capture(r){                                                // r: 
       if (i && Math.min(u - bf[0], bf[2] - u, v - bf[1], bf[3] - v) < .02) { rn++; if (on) rim++; } }
     const cov = ins/Math.max(1, cn), inn = ins/Math.max(1, all); return inn*inn*sst(.004, .05, cov)*(1 - .75*sst(.82, .98, cov))*(1 - .8*rim/Math.max(1, rn)); };
   const spots = [[.5, .55], [.5, .72], [.5, .36], [.34, .55], [.66, .55]];
-  if (segm) for (const [sx, sy] of spots) { await nextFrame(); const px = lerp(bf[0], bf[2], sx), py = lerp(bf[1], bf[3], sy); if (isHand((L.x0 + px*L.side)/kx, (L.y0 + py*L.side)/kx)) continue; const m = infer(px, py); if (!m) continue; const s = judge(m); if (!best || s > best.s) best = { m, s, px, py }; if (s > .72) break; }
+  if (segm) for (const [sx, sy] of spots) { await beat(); const px = lerp(bf[0], bf[2], sx), py = lerp(bf[1], bf[3], sy); if (isHand((L.x0 + px*L.side)/kx, (L.y0 + py*L.side)/kx)) continue; const m = infer(px, py); if (!m) continue; const s = judge(m); if (!best || s > best.s) best = { m, s, px, py }; if (s > .72) break; }
   if (!best || best.s < .06) { const m = byColour(bf), s = judge(m); if (!best || s > best.s) best = { m, s, px: .5, py: .5, col: true }; }
   if (!best || best.s < .03) return null;
   // second look, closer: the thin parts (a straw, a handle) come out when the thing fills the picture
@@ -614,23 +672,23 @@ async function capture(r){                                                // r: 
   const slack = .02, lim = [bf[0] - slack, bf[1] - slack, bf[2] + slack, bf[3] + slack], b1 = region(best.m, lim); if (!b1) return null;
   let m = best.m, B = [L.x0 + b1[0]*L.side, L.y0 + b1[1]*L.side, L.x0 + b1[2]*L.side, L.y0 + b1[3]*L.side];
   const px0 = L.x0 + best.px*L.side, py0 = L.y0 + best.py*L.side;
-  const L2 = { cx: (B[0] + B[2])/2, cy: (B[1] + B[3])/2, side: Math.max(B[2] - B[0], B[3] - B[1])*1.5 }; await nextFrame();
+  const L2 = { cx: (B[0] + B[2])/2, cy: (B[1] + B[3])/2, side: Math.max(B[2] - B[0], B[3] - B[1])*1.5 }; await beat();
   const old = { m: best.m, L }; L = lay(L2.cx, L2.cy, L2.side);
   const at = (mm, l, x, y) => { const u = (x - l.x0)/l.side*mm.w - .5, v = (y - l.y0)/l.side*mm.h - .5; if (u < 0 || v < 0 || u > mm.w - 1.01 || v > mm.h - 1.01) return 0; const i = (v | 0)*mm.w + (u | 0), fx = u % 1, fy = v % 1; return (mm.a[i]*(1 - fx) + mm.a[i + 1]*fx)*(1 - fy) + (mm.a[i + mm.w]*(1 - fx) + mm.a[i + mm.w + 1]*fx)*fy; };
   // three questions (upper, middle, lower part of what was found), and a vote: each answer misses something, never the same thing
   const c = new Float32Array(N*N), s = L.side/N, Q = 128, q0 = new Uint8Array(Q*Q); for (let y = 0; y < Q; y++) for (let x = 0; x < Q; x++) q0[y*Q + x] = at(old.m, old.L, L.x0 + (x + .5)/Q*L.side, L.y0 + (y + .5)/Q*L.side) > .5 ? 1 : 0;
   const deep = edt(k => !q0[k], Q), t0 = (B[1] - L.y0)/L.side*Q, tb = (B[3] - B[1])/L.side*Q; let votes = 0;
   if (segm && !best.col) for (const [a, b] of [[.38, .62], [.14, .4], [.62, .9]]) { let bd = 0, bi = -1; for (let y = Math.max(0, t0 + tb*a | 0); y < Math.min(Q, t0 + tb*b); y++) for (let x = 0; x < Q; x++) if (deep[y*Q + x] > bd) { bd = deep[y*Q + x]; bi = y*Q + x; } if (bi < 0 || bd < 1.5) continue;
-    await nextFrame(); const m2 = infer((bi % Q + .5)/Q, ((bi/Q | 0) + .5)/Q); if (!m2 || m2.w !== N || m2.h !== N) continue; let n = 0, u = 0; for (let y = 1; y < Q; y += 2) for (let x = 1; x < Q; x += 2) { const p = m2.a[(y*N/Q | 0)*N + (x*N/Q | 0)] > .5, r = q0[y*Q + x]; if (p && r) n++; if (p || r) u++; } if (n/Math.max(1, u) < .5) continue; votes++; for (let k = 0; k < N*N; k++) c[k] += m2.a[k]; }
+    await beat(); const m2 = infer((bi % Q + .5)/Q, ((bi/Q | 0) + .5)/Q); if (!m2 || m2.w !== N || m2.h !== N) continue; let n = 0, u = 0; for (let y = 1; y < Q; y += 2) for (let x = 1; x < Q; x += 2) { const p = m2.a[(y*N/Q | 0)*N + (x*N/Q | 0)] > .5, r = q0[y*Q + x]; if (p && r) n++; if (p || r) u++; } if (n/Math.max(1, u) < .5) continue; votes++; for (let k = 0; k < N*N; k++) c[k] += m2.a[k]; }
   if (votes) for (let k = 0; k < N*N; k++) c[k] = clamp(c[k]/votes, 0, 1); else for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) c[y*N + x] = at(old.m, old.L, L.x0 + (x + .5)*s, L.y0 + (y + .5)*s);
   for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) { const X = L.x0 + (x + .5)*s, Y = L.y0 + (y + .5)*s, k = y*N + x; if (c[k] && (X < bx - bw*.03 || X > bx + bw*1.03 || Y < by - bh*.03 || Y > by + bh*1.03 || (hp && c[k] > .1 && isHand(X/kx, Y/kx)))) c[k] = 0; }
-  await nextFrame(); byNeighbours(c, cg.getImageData(0, 0, 512, 512).data); await nextFrame();
+  await beat(); byNeighbours(c, cg.getImageData(0, 0, 512, 512).data); await beat();
   const lab = new Int32Array(N*N), st = []; let nl = 0, bl = 0, bn = 0; for (let i0 = 0; i0 < N*N; i0++) { if (lab[i0] || c[i0] < .5) continue; nl++; let n = 0; st.push(i0); lab[i0] = nl; while (st.length) { const i = st.pop(); n += c[i] > .5 ? 1 : 0; const x = i % N; for (const j of [x ? i - 1 : -1, x < N - 1 ? i + 1 : -1, i - N, i + N]) if (j >= 0 && j < N*N && !lab[j] && c[j] > .3) { lab[j] = nl; st.push(j); } } if (n > bn) { bn = n; bl = nl; } }
   if (bn < 60) return null;
   for (let i = 0; i < N*N; i++) c[i] = lab[i] === bl ? (c[i] < .5 ? c[i]*.5 + .33 : c[i]) : 0;
   const cc = document.createElement('canvas'); cc.width = cc.height = N; const cq = cc.getContext('2d', { willReadFrequently: true }); cq.imageSmoothingQuality = 'high'; cq.drawImage(cut512, 0, 0, N, N); const id = cq.getImageData(0, 0, N, N), d = id.data;
   const al = new Float32Array(N*N);
-  await nextFrame();
+  await beat();
   const zoom = 512/L.side; smoothEdge(c, al, clamp(Math.round(1.5 + 1.8*zoom), 3, 7));   // a small thing was enlarged, steps and all
   // colours of the edge pixels come from just inside, so none of the old background comes along
   const wa = al.map(v => v > .93 ? 1 : v*v*v*.12), ch = [0, 1, 2].map(k => { const t = new Float32Array(N*N); for (let i = 0; i < N*N; i++) t[i] = d[i*4 + k]*wa[i]; return box(box(t, N, N, 3), N, N, 3); }), ww = box(box(wa, N, N, 3), N, N, 3); for (let i = 0; i < N*N; i++) { if (ww[i] > 1e-4) for (let k = 0; k < 3; k++) d[i*4 + k] = ch[k][i]/ww[i]; d[i*4 + 3] = 255; } cq.putImageData(id, 0, 0);
@@ -668,7 +726,7 @@ const rectNow = () => { const s = ap(world.M, G.wx, G.wy); return { x: Math.min(
 function up(cancel){ const m = G.mode; G.mode = 'idle'; snd.frame(false);
   if (m === 'marq') { const r = rectNow(), mn = .075*Math.min(tw, th); if (cancel) { fades.push({ r, t: 0 }); return; } if (r.w < mn || r.h < mn) { fades.push({ r, t: 0 }); if (clip && Math.max(r.w, r.h) < mn*2) paste(G.x, G.y); return; } copyIt(r); }
   else if (m === 'down' && !cancel) { if (clip && !busy) paste(G.x, G.y); else if (!clip && !busy) coach(); }
-  else if (m === 'move') { const o = G.o; if (!copies.includes(o)) return; const p = pose(o), c = local(o, p, o.clip.box[0] + o.clip.box[2]/2, o.clip.box[1] + o.clip.box[3]/2), s = toScr(c[0], c[1]); if (s[0] < .02 || s[0] > .98 || s[1] < .02 || s[1] > .98) { copies = copies.filter(q => q !== o); freeClips(); snd.gone(); ui(); } else { o.t = Math.max(o.t, .37); o.lift = 0; o.glow = 1; rings.push({ o, t: 0 }); snd.land(o); } } }
+  else if (m === 'move') { const o = G.o; if (!copies.includes(o)) return; const p = pose(o), c = local(o, p, o.clip.box[0] + o.clip.box[2]/2, o.clip.box[1] + o.clip.box[3]/2), s = toScr(c[0], c[1]); if (!cancel && (s[0] < .02 || s[0] > .98 || s[1] < .02 || s[1] > .98)) { copies = copies.filter(q => q !== o); freeClips(); snd.gone(); ui(); } else { o.t = Math.max(o.t, .37); o.lift = 0; o.glow = 1; rings.push({ o, t: 0 }); snd.land(o); } } }
 const wrect = r => ({ a: ap(world.Mi, r.x, r.y), b: ap(world.Mi, r.x + r.w, r.y + r.h) });
 const srect = q => { const a = ap(world.M, ...q.a), b = ap(world.M, ...q.b); return { x: Math.min(a[0], b[0]), y: Math.min(a[1], b[1]), w: Math.abs(b[0] - a[0]), h: Math.abs(b[1] - a[1]) }; };
 const boxOf = o => { const p = pose(o), [u, v, w, h] = o.clip.box, q = [[u, v], [u + w, v], [u, v + h], [u + w, v + h]].map(([a, b]) => local(o, p, a, b)), xs = q.map(a => a[0]), ys = q.map(a => a[1]), x = Math.min(...xs), y = Math.min(...ys); return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y }; };
@@ -677,8 +735,9 @@ async function copyIt(r){
   // framing something that was pasted copies the paste
   let ins = null, sc = .6; for (const o of copies) { const b = boxOf(o), ix = Math.max(0, Math.min(b.x + b.w, r.x + r.w) - Math.max(b.x, r.x)), iy = Math.max(0, Math.min(b.y + b.h, r.y + r.h) - Math.max(b.y, r.y)), f = ix*iy/(b.w*b.h), k = f*(.4 + .6*Math.min(1, b.w*b.h/(r.w*r.h)*3)); if (f > .7 && k > sc) { sc = k; ins = o; } }
   const n0 = T; let c = null;
-  try { if (ins) c = ins.clip; else c = await capture(r); } catch (e) { console.warn(e); }
-  if (busy !== job) return;
+  if (!ins && !segm && !segFailed) { busy = null; fades.push({ r, t: 0 }); say('物の切り抜きを準備しています。\nもう少し待ってから囲んでください。', 3500); return; }
+  try { if (ins) c = ins.clip; else c = await capture(r, job); } catch (e) { if (busy === job) console.warn(e); }
+  if (busy !== job) { if (c && !clips.includes(c)) { clips.push(c); freeClips(); } return; }
   while (T - n0 < .16) { await nextFrame(); if (busy !== job) return; }
   if (!c) { busy = null; fades.push({ r: srect(job.w), t: 0 }); say('うまく切り抜けませんでした。\n物のまわりを少し広めに囲んでください。', 4500); return; }
   if (!clips.includes(c)) clips.push(c);
@@ -692,7 +751,7 @@ function paste(x, y){
   const o = place(c, w[0] + (c.bu - c.box[0] - c.box[2]/2)*c.side*c.ws*s, wy, s, mixFlip && Math.random() < .5); Object.assign(o, { t: 0, lift: 1, glow: 1, px: w[0], py: w[1], n: pasted++ }); copies.push(o); spark = 1; badge.kick = 1; snd.out(o); ui();
   if (copies.length === 1) say('つまんではなすたびに貼れます。\n貼った物は、つまんで引くと動かせます。', 6000);
 }
-function ui(){ $('undo').disabled = $('clear').disabled = !copies.length; }
+function ui(){ if (!copies.length && arm) disarm(); $('undo').disabled = $('clear').disabled = !copies.length; }
 
 /* ================================================================ sound: soft, no clicks */
 let AC = null, recDest = null, out = null, wet = null, air = null, airF = null, sndOn = true;
@@ -798,23 +857,27 @@ function drawBadge(recent){
 
 let last = performance.now(), shotReq = false;
 function frame(now){
-  requestAnimationFrame(frame); const dt = clamp((now - last)/1000, .001, .05); last = now; T += dt; resize(); view();
+  requestAnimationFrame(frame); const real = clamp((now - last)/1000, 0, .5), dt = clamp(real, .001, .05); last = now; T += dt; resize(); view();
   if (camOK && vid.readyState >= 2 && vid.videoWidth && vid.currentTime !== lastCamT) { lastCamT = vid.currentTime; gl.bindTexture(gl.TEXTURE_2D, camTex); try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, vid); gl.generateMipmap(gl.TEXTURE_2D); } catch (e) {}
     detectHand(now); track(); watchSources(); offscreen(now); frames++; }
+  if (camOK && !switching) { if (!cutOff()) { if (stall > 5) $('again').hidden = true; stall = 0; } else { const s0 = stall; stall += real; if (s0 <= 5 && stall > 5) { $('again').hidden = false; say('カメラの映像が止まっています。', 5000); } } }   // it stopped by itself, while in use
   step(dt, now); render(now); if (shotReq) { shotReq = false; saveShot(); }
 }
 
 /* ================================================================ controls */
 const pick = f => { facing = f; $('cOut').setAttribute('aria-pressed', f === 'environment'); $('cIn').setAttribute('aria-pressed', f === 'user'); };
 $('cOut').onclick = () => pick('environment'); $('cIn').onclick = () => pick('user');
-$('go').onclick = async () => { $('go').disabled = true; $('err').textContent = '';
-  try { initAudio(); if (AC.state === 'suspended') AC.resume().catch(() => {}); } catch (e) { console.warn(e); }
-  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
-  $('start').style.display = 'none'; document.body.classList.add('live'); if (!V && !modelFailed) { say('手と物を見わける準備をしています…'); initModels(); } };
-$('flip').onclick = async () => { const prev = facing; facing = facing === 'user' ? 'environment' : 'user'; try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); } lastCamT = -1; hand.p = null; G.mode = 'idle'; world.keys = []; dropScene(); };
+$('go').onclick = async () => { const all = [$('go'), $('cOut'), $('cIn')]; all.forEach(b => b.disabled = true); $('err').textContent = '';
+  try { if (!AC) initAudio(); if (AC.state === 'suspended') AC.resume().catch(() => {}); } catch (e) { console.warn(e); }
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').textContent = 'もう一度ためす'; all.forEach(b => b.disabled = false); return; }
+  $('start').style.display = 'none'; document.body.classList.add('live'); if (!V && !modelFailed) initModels(); };
+$('flip').onclick = () => changeCam(facing === 'user' ? 'environment' : 'user');
+$('again').onclick = () => changeCam(facing);
 $('gear').onclick = () => $('panel').classList.toggle('hide');
 $('undo').onclick = () => { copies.pop(); freeClips(); snd.gone(); ui(); };
-$('clear').onclick = () => { copies = []; freeClips(); snd.gone(); ui(); };
+let arm = 0, armT = 0; const disarm = () => { clearTimeout(arm); arm = 0; $('clear').textContent = '全部消す'; };
+$('clear').onclick = () => { const now = performance.now(); if (!arm) { armT = now; arm = setTimeout(disarm, 3500); $('clear').textContent = '本当に？'; say('もう一度押すと、貼った物が全部消えます。', 3300); return; }
+  if (now - armT < 400) return; disarm(); say(''); copies = []; freeClips(); snd.gone(); ui(); };                                    // two taps in a row are one slip, not an answer
 $('bHand').onclick = e => { handOn = !handOn; if (!handOn) { hand.on = false; hand.p = null; } e.currentTarget.textContent = '手でつまむ：' + (handOn ? '入' : '切'); };
 $('bSnd').onclick = e => { sndOn = !sndOn; e.currentTarget.textContent = '音：' + (sndOn ? '入' : '切'); };
 $('bFlip').onclick = e => { mixFlip = !mixFlip; e.currentTarget.textContent = '向きをまぜる：' + (mixFlip ? '入' : '切'); };
@@ -823,17 +886,32 @@ let pid = null; const ptT = e => { const r = cv.getBoundingClientRect(); return 
 cv.addEventListener('pointerdown', e => { if (!$('panel').classList.contains('hide')) { $('panel').classList.add('hide'); return; } if (pid !== null || !camOK) return; if (G.mode !== 'idle' && G.src === 'hand') up(true); pid = e.pointerId; try { cv.setPointerCapture(pid); } catch (x) {} down('touch', ...ptT(e)); });
 cv.addEventListener('pointermove', e => { if (e.pointerId === pid && G.src === 'touch') move(...ptT(e)); });
 const pend = c => e => { if (e.pointerId !== pid) return; pid = null; if (G.src === 'touch' && G.mode !== 'idle') { if (!c) move(...ptT(e)); up(c); } }; cv.addEventListener('pointerup', pend(false)); cv.addEventListener('pointercancel', pend(true));
-$('shot').onclick = () => { shotReq = true; };
-function saveShot(){ try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'kopipe_' + Date.now() + '.png'; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); } catch (e) { say('保存できませんでした', 2000); } }
-let mr = null, chunks = [];
-$('rec').onclick = e => { const b = e.currentTarget; if (mr && mr.state === 'recording') { mr.stop(); return; }
+function download(blob, ext){ const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'kopipe_' + Date.now() + '.' + ext; document.body.appendChild(a); a.click(); setTimeout(() => a.remove(), 4000); setTimeout(() => URL.revokeObjectURL(a.href), 60000); }   // iPhone asks first; the file has to still be there when the answer comes
+let shooting = 0;
+$('shot').onclick = () => { if (!shooting) { shooting = performance.now(); shotReq = true; } };
+function saveShot(){
+  const id = shooting, end = (t, ms) => { if (shooting !== id) return false; clearTimeout(slow); shooting = 0; if (t) say(t, ms); return true; }, bad = '画像を作れませんでした。\nもう一度押してください。', slow = setTimeout(() => end(bad, 4000), 10000);
+  try { cv.toBlob(b => { if (!b || !b.size) { end(bad, 4000); return; } if (!end()) return; try { download(b, 'png'); say('画像のダウンロードを始めました。', 2500); } catch (e) { say(bad, 4000); } }, 'image/png'); } catch (e) { end(bad, 4000); }
+}
+let rec = null;
+$('rec').onclick = () => { const b = $('rec'); if (rec) { rec.stop(); return; }
   if (!cv.captureStream || !window.MediaRecorder) { say('このブラウザでは録画できません', 3000); return; }
-  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks()); const types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'], mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
-  let r; try { r = new MediaRecorder(new MediaStream(tracks), mt ? { mimeType: mt } : {}); } catch (err) { say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
-  mr = r; chunks = []; r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
-  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC'; const type = r.mimeType || mt || 'video/mp4', a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'kopipe_' + Date.now() + '.' + (type.includes('mp4') ? 'mp4' : 'webm'); document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
-  r.start(1000); b.classList.add('on'); b.textContent = '■ 停止'; };
-window.__kopipe = { force: f => { forced = f; }, state: () => ({ frames, hl: !!hl, segm: !!segm, modelFailed, segFailed, facing, hand: hand.on, ratio: +hand.ratio.toFixed(2), mode: G.mode, busy: busy && busy.ph, clip: clip ? { box: clip.box.map(v => +v.toFixed(2)), side: +clip.side.toFixed(1), score: +clip.score.toFixed(2), miss: clip.miss } : null, copies: copies.length, q: +world.q.toFixed(2), lost: world.lost, keys: world.keys.length, pts: world.keys[0] ? world.keys[0].pts.length : 0, badge: badge.st, gain: +world.gain.toFixed(2) }),
+  let cap = null, mr = null, type = '', err = null, done = false, timer = 0; const chunks = [];
+  // runs once, however the recording ends: stopped, broken off, or never answering
+  const finish = () => { if (done) return; done = true; type = mr.mimeType || type; clearTimeout(timer); cap.getTracks().forEach(t => t.stop()); rec = null; b.disabled = false; b.classList.remove('on'); b.textContent = '● REC';
+    const blob = new Blob(chunks, { type }); let sent = false; if (blob.size) try { download(blob, type.includes('mp4') ? 'mp4' : 'webm'); sent = true; } catch (e) { err = err || e; }
+    if (sent) say(err ? '録画が途中で止まりました。\nそこまでの動画のダウンロードを始めました。' : '動画のダウンロードを始めました。', err ? 6000 : 2500); else say('録画できませんでした' + (err ? '：' + why(err) : '') + '\nもう一度ためしてください。', 6000); };
+  const stop = ms => { b.disabled = true; clearTimeout(timer); timer = setTimeout(finish, ms); try { if (mr.state !== 'inactive') mr.stop(); } catch (e) { err = err || e; finish(); } };
+  try {
+    cap = cv.captureStream(30); const types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'], mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+    mr = new MediaRecorder(new MediaStream([...cap.getVideoTracks(), ...(recDest ? recDest.stream.getAudioTracks() : [])]), mt ? { mimeType: mt } : {});
+    type = mr.mimeType || mt || 'video/mp4';
+    mr.ondataavailable = e => { if (e.data && e.data.size && !done) chunks.push(e.data); };
+    mr.onstop = finish; mr.onerror = e => { err = e && e.error || new Error('録画が止まりました'); stop(2500); };
+    mr.start(1000);
+  } catch (e) { done = true; if (cap) cap.getTracks().forEach(t => t.stop()); say('録画を開始できませんでした：' + why(e) + '\nもう一度ためしてください。', 5000); return; }
+  rec = { stop: () => stop(8000) }; b.classList.add('on'); b.textContent = '■ 停止'; };
+window.__kopipe = { rec: () => rec && true, cam: () => ({ camOK, switching, stall: +stall.toFixed(1), live: !!stream && stream.getVideoTracks()[0].readyState }), force: f => { forced = f; }, state: () => ({ frames, hl: !!hl, segm: !!segm, modelFailed, segFailed, facing, hand: hand.on, ratio: +hand.ratio.toFixed(2), mode: G.mode, busy: busy && busy.ph, clip: clip ? { box: clip.box.map(v => +v.toFixed(2)), side: +clip.side.toFixed(1), score: +clip.score.toFixed(2), miss: clip.miss } : null, copies: copies.length, q: +world.q.toFixed(2), lost: world.lost, keys: world.keys.length, pts: world.keys[0] ? world.keys[0].pts.length : 0, badge: badge.st, gain: +world.gain.toFixed(2) }),
   world, map: (x, y) => ap(world.M, x, y), copies: () => copies.map(o => { const p = pose(o); return [p.x/tw, p.y/th, p.k]; }), T: () => [tw, th] };
 requestAnimationFrame(frame);
 </script>
