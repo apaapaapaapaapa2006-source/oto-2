@@ -1,0 +1,841 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#20262a">
+<title>KOPIPE ─ 目の前の物をコピペする</title>
+<meta name="description" content="カメラに映った物を、指でつまんで囲むとコピーできる。別の場所でつまんではなすと、同じ物がふくらんで出てきて台の上に落ちる。カメラが動いても物はその場に残り、手はその手前に見える。何個でも貼れて、つまんで動かせる。撮影と録画ができる。">
+<!--
+  KOPIPE コピペ ─ 目の前の物をコピペする（エフェクト）
+
+  REFERENCE  オーナーが見せてくれた動画（Instagram の xbh061010「now you can just press Ctrl+C & Ctrl+V to copy and paste
+             an object in real life」、inspired by xr.architect）。撮影した映像にあとから合成したもので、ここではその場で動く。
+  LAYERS     1 カメラの映像（色も明るさもさわらない）
+             2 貼った物。台に落ちる影、物、その手前にある本物（奥に貼った物は本物に隠れる）
+             3 囲む枠（冷たい硝子、白い角）と、コピーした物の光る輪郭
+             4 手（貼った物と枠のいちばん手前）
+             5 指先についてくる丸い印（くるくる → ✓ → コピー）
+  PLAY       つまんだまま斜めに引く → 物を囲む。はなす → コピー
+             つまんではなす → 貼る。指からふくらんで出て、台に落ちて輪が広がる
+             貼った物の上でつまんで引く → 動かす。画面の外へ出すと消える
+             画面を指でなぞる／たたくのでも同じことができる
+  PALETTE    映像そのまま ／ 硝子の青 #cfe9f5 ／ 光の白 ／ 印の墨 #20262a
+  TYPE       Zen Kaku Gothic New
+  TECH       WebGL2。手は MediaPipe HandLandmarker、物の切り抜きは InteractiveSegmenter（magic_touch、二度抜き）。
+             台への貼りつきは自前：映像の角を九十点ほど選び、覚えた一枚（キーフレーム）と毎コマ見比べて、ずれを一つの射影変換に
+             まとめる。手の切り抜きは、手の骨の形と「手がないときの景色」（plate）との差から作る。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Zen+Kaku+Gothic+New:wght@400;500;900&display=swap">
+<style>
+  :root{--ink:#20262a;--fg:#fff;--dim:rgba(255,255,255,.72);--glass:rgba(32,38,42,.58);--line:rgba(255,255,255,.26);--ice:#cfe9f5}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--ink);color:var(--fg);overflow:hidden;font-family:"Zen Kaku Gothic New","Hiragino Sans",sans-serif;
+    touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+  #gl{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block;touch-action:none}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  #status{position:fixed;left:0;right:0;top:calc(env(safe-area-inset-top) + 16px);display:flex;justify-content:center;pointer-events:none;z-index:2;padding:0 76px 0 16px}
+  #status span{font-size:13px;line-height:1.7;white-space:pre-line;text-align:center;background:var(--glass);padding:7px 16px;border-radius:18px;
+    -webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);transition:opacity .25s}
+  #status span:empty{opacity:0}
+  .btn{appearance:none;font:inherit;font-size:13px;color:var(--fg);background:var(--glass);border:1px solid var(--line);border-radius:999px;height:44px;min-width:44px;
+    padding:0 15px;-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);white-space:nowrap}
+  .btn:active{background:rgba(255,255,255,.28)}
+  .btn:focus-visible{outline:2px solid var(--ice);outline-offset:2px}
+  .btn:disabled{opacity:.4}
+  #rec.on{background:#d3322c;border-color:#d3322c}
+  .tb{position:fixed;right:calc(env(safe-area-inset-right) + 12px);z-index:3;display:none}
+  .live .tb{display:block}
+  #gear{top:calc(env(safe-area-inset-top) + 12px);padding:0;font-size:17px}
+  #flip{top:calc(env(safe-area-inset-top) + 86px)}
+  #bar{position:fixed;left:0;right:0;bottom:0;display:none;justify-content:center;gap:8px;align-items:center;z-index:3;pointer-events:none;
+    padding:12px 12px calc(env(safe-area-inset-bottom) + 14px)}
+  .live #bar{display:flex}
+  #bar .btn{pointer-events:auto}
+  #shot{width:52px;height:52px;padding:0;position:relative}
+  #shot::after{content:"";position:absolute;inset:9px;border-radius:50%;background:#fff}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 12px);top:calc(env(safe-area-inset-top) + 140px);z-index:4;width:min(290px,calc(100vw - 24px));
+    max-height:calc(100dvh - 230px);overflow:auto;touch-action:pan-y;padding:16px;border:1px solid var(--line);border-radius:20px;background:rgba(32,38,42,.9);
+    -webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);display:flex;flex-direction:column;gap:12px;transition:opacity .2s}
+  #panel.hide{opacity:0;pointer-events:none;visibility:hidden}
+  .sl{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:13px}
+  .sl input{width:140px;accent-color:var(--ice)}
+  .row{display:flex;flex-wrap:wrap;gap:8px}
+  .row .btn{height:40px;font-size:12px;padding:0 13px}
+  #panel p{margin:0;font-size:12px;line-height:1.85;color:var(--dim)}
+  #start{position:fixed;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:24px;text-align:center;overflow:auto;
+    background:linear-gradient(#2b3338,#20262a 62%,#191e21)}
+  #demo{width:min(330px,84vw);height:auto;display:block}
+  #start h1{margin:0;font-weight:900;font-size:clamp(46px,14vw,74px);letter-spacing:.04em;line-height:1}
+  #start h2{margin:-6px 0 0;font-weight:500;font-size:16px;color:var(--ice)}
+  #start p{margin:0;max-width:19.5em;font-size:14px;line-height:2;color:var(--dim)}
+  .seg{display:flex;border:1px solid var(--line);border-radius:999px;padding:3px}
+  .seg button{appearance:none;font:inherit;font-size:13px;color:var(--dim);background:none;border:0;border-radius:999px;height:38px;padding:0 18px}
+  .seg button[aria-pressed=true]{background:rgba(255,255,255,.16);color:#fff}
+  #go{appearance:none;font:inherit;font-weight:900;font-size:16px;height:54px;padding:0 46px;border-radius:999px;border:0;background:#fff;color:var(--ink)}
+  #go:active{background:var(--ice)} #go:disabled{opacity:.5}
+  #err{color:#ffb4a8;font-size:13px;line-height:1.8;max-width:340px;white-space:pre-line}
+  #err:empty{display:none}
+  /* the little demonstration: frame it, copy it, paste it, paste it */
+  @keyframes fr{0%,8%{transform:scale(.02);opacity:0}12%{opacity:1}30%,38%{transform:scale(1);opacity:1}44%,100%{transform:scale(1);opacity:0}}
+  @keyframes gl{0%,30%{opacity:0}38%,48%{opacity:1}58%,100%{opacity:0}}
+  @keyframes p1{0%,54%{transform:translateY(-26px) scale(.02);opacity:0}59%{transform:translateY(-20px) scale(1.02);opacity:.7}63%,94%{transform:none;opacity:1}100%{transform:none;opacity:0}}
+  @keyframes p2{0%,68%{transform:translateY(-26px) scale(.02);opacity:0}73%{transform:translateY(-20px) scale(1.02);opacity:.7}77%,94%{transform:none;opacity:1}100%{transform:none;opacity:0}}
+  @keyframes r1{0%,62%{transform:scale(.4);opacity:0}64%{opacity:1}74%,100%{transform:scale(1.25);opacity:0}}
+  @keyframes r2{0%,76%{transform:scale(.4);opacity:0}78%{opacity:1}88%,100%{transform:scale(1.25);opacity:0}}
+  #demo g,#demo ellipse{transform-box:fill-box}
+  .aF{transform-origin:0 0;animation:fr 6s infinite cubic-bezier(.4,0,.3,1)} .aG{animation:gl 6s infinite}
+  .aP1{transform-origin:50% 60%;animation:p1 6s infinite} .aP2{transform-origin:50% 60%;animation:p2 6s infinite}
+  .aR1{transform-origin:center;animation:r1 6s infinite} .aR2{transform-origin:center;animation:r2 6s infinite}
+  @media (prefers-reduced-motion:reduce){#demo *{animation:none!important}.aF,.aG,.aR1,.aR2{opacity:0}}
+  @media (max-height:540px){#demo{display:none}#start{gap:12px}}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<div id="status" role="status"><span></span></div>
+
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<div id="bar">
+  <button class="btn" id="undo" disabled>↶ 戻す</button>
+  <button class="btn" id="rec">● REC</button>
+  <button class="btn" id="shot" aria-label="いまの画面を保存"></button>
+  <button class="btn" id="clear" disabled>全部消す</button>
+</div>
+<div id="panel" class="hide">
+  <div class="row">
+    <button class="btn" id="bHand">手でつまむ：入</button>
+    <button class="btn" id="bSnd">音：入</button>
+    <button class="btn" id="bFlip">向きをまぜる：切</button>
+  </div>
+  <label class="sl">遠近<input id="persp" type="range" min="0" max="1.6" step="0.01" value="0.7"></label>
+  <label class="sl">影の濃さ<input id="shade" type="range" min="0" max="1" step="0.01" value="0.5"></label>
+  <p>つまんだまま斜めに引くと囲めて、はなすとコピー。別の場所でつまんではなすと貼れる。貼った物の上でつまんで引くと動かせて、画面の外へ出すと消える。</p>
+  <p>画面を指でなぞる、たたくのでも同じことができる。模様や角のある台のほうが、カメラを動かしても物がずれにくい。</p>
+</div>
+
+<div id="start">
+  <svg id="demo" viewBox="0 0 330 150" aria-hidden="true">
+    <defs><g id="cup"><path d="M7 20h36l-5 44a4 4 0 0 1-4 3.500H16a4 4 0 0 1-4-3.500z" fill="#e9f3f4" fill-opacity=".85"/><path d="M11.500 52h27l-1.300 12a4 4 0 0 1-4 3.500H16a4 4 0 0 1-4-3.500z" fill="#c4d86a"/><rect x="4" y="14" width="42" height="7" rx="3.500" fill="#fff"/><path d="M26 15l5-19 9-4" fill="none" stroke="#1f8a5b" stroke-width="3.600" stroke-linecap="round" stroke-linejoin="round"/></g></defs>
+    <path d="M26 92h278l26 50a5 5 0 0 1-5 6H5a5 5 0 0 1-5-6z" fill="#d9b98c"/>
+    <ellipse cx="85" cy="122" rx="20" ry="5" fill="#8b6a3e" opacity=".35"/><use href="#cup" x="60" y="54"/>
+    <g class="aF"><rect x="44" y="32" width="84" height="100" fill="#cfe9f5" fill-opacity=".28" stroke="#8fb6c4" stroke-width="1"/><path d="M44 46V32h14M114 32h14v14M128 118v14h-14M58 132H44v-14" fill="none" stroke="#fff" stroke-width="3.500"/></g>
+    <g class="aG"><path d="M66 67h38l-1 8-5 43a4 4 0 0 1-4 4H76a4 4 0 0 1-4-4l-5-43z" fill="#fff" fill-opacity=".45" stroke="#fff" stroke-width="3" stroke-linejoin="round"/></g>
+    <ellipse class="aR1" cx="180" cy="126" rx="27" ry="7.500" fill="none" stroke="#fff" stroke-width="2.500"/><g class="aP1"><use href="#cup" x="155" y="58"/></g>
+    <ellipse class="aR2" cx="258" cy="118" rx="27" ry="7.500" fill="none" stroke="#fff" stroke-width="2.500"/><g class="aP2"><use href="#cup" x="233" y="50"/></g>
+  </svg>
+  <h1>KOPIPE</h1>
+  <h2>目の前の物をコピペする</h2>
+  <p>指でつまんだまま引いて、物を囲む。<br>別の場所でつまんではなすと、<br>同じ物が出てくる。</p>
+  <div class="seg" role="group" aria-label="はじめのカメラ"><button id="cOut" aria-pressed="true">外カメラ</button><button id="cIn" aria-pressed="false">内カメラ</button></div>
+  <button id="go">はじめる</button>
+  <div id="err" role="alert"></div>
+</div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const cv = $('gl'), vid = $('vid'), stEl = $('status').firstElementChild;
+const say = (t, ms) => { stEl.textContent = t; clearTimeout(say.t); if (ms) say.t = setTimeout(() => { if (stEl.textContent === t) stEl.textContent = ''; }, ms); };
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x, lerp = (a, b, t) => a + (b - a)*t;
+const sst = (a, b, x) => { const t = clamp((x - a)/(b - a), 0, 1); return t*t*(3 - 2*t); };
+const nextFrame = () => new Promise(r => requestAnimationFrame(() => r()));
+
+const gl = cv.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: false });
+if (!gl) { $('err').textContent = 'この端末では WebGL2 が使えません。新しい Safari か Chrome で開いてください。'; $('go').disabled = true; throw new Error('no webgl2'); }
+
+/* ================================================================ 3x3 matrices, row major */
+const I3 = () => [1, 0, 0, 0, 1, 0, 0, 0, 1];
+const mul = (a, b) => { const o = new Array(9); for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) o[r*3 + c] = a[r*3]*b[c] + a[r*3 + 1]*b[3 + c] + a[r*3 + 2]*b[6 + c]; const k = o[8] || 1; for (let i = 0; i < 9; i++) o[i] /= k; return o; };
+const inv = m => { const [a, b, c, d, e, f, g, h, i] = m, A = e*i - f*h, B = f*g - d*i, C = d*h - e*g, D = a*A + b*B + c*C; if (Math.abs(D) < 1e-12) return I3();
+  const o = [A, c*h - b*i, b*f - c*e, B, a*i - c*g, c*d - a*f, C, b*g - a*h, a*e - b*d], k = o[8] || 1e-9; return o.map(v => v/k); };
+const ap = (m, x, y) => { const w = m[6]*x + m[7]*y + m[8]; return [(m[0]*x + m[1]*y + m[2])/w, (m[3]*x + m[4]*y + m[5])/w]; };
+const jac = (m, x, y) => { const w = m[6]*x + m[7]*y + m[8], X = (m[0]*x + m[1]*y + m[2])/w, Y = (m[3]*x + m[4]*y + m[5])/w; return [(m[0] - m[6]*X)/w, (m[1] - m[7]*X)/w, (m[3] - m[6]*Y)/w, (m[4] - m[7]*Y)/w]; };
+const simOf = (m, x, y) => { const j = jac(m, x, y); return { s: Math.sqrt(Math.abs(j[0]*j[3] - j[1]*j[2])) || 1, r: Math.atan2(j[2] - j[1], j[0] + j[3]) }; };
+
+/* ================================================================ GL */
+const QVS = `#version 300 es
+in vec2 p; out vec2 vUv; void main(){ vUv = p*.5 + .5; gl_Position = vec4(p, 0., 1.); }`;
+const SVS = `#version 300 es
+in vec2 p; in vec2 t; out vec2 vUv; void main(){ vUv = t; gl_Position = vec4(p, 0., 1.); }`;
+const HEAD = `#version 300 es
+precision highp float; in vec2 vUv; out vec4 o;
+`;
+// screen pixel -> camera texture (y down)
+const CAMUV = `uniform sampler2D uCam; uniform vec2 uRes, uCS; uniform float uMir;
+vec2 camAt(vec2 frag){ vec2 s = frag/uRes; s.y = 1. - s.y; vec2 c = (s - .5)*uCS + .5; if (uMir > .5) c.x = 1. - c.x; return c; }
+`;
+const FS = {
+  cam: HEAD + CAMUV + `void main(){ o = vec4(textureLod(uCam, camAt(gl_FragCoord.xy), 0.).rgb, 1.); }`,
+  // a pasted thing, and the light on the thing being copied
+  spr: HEAD + `uniform sampler2D uCol, uFg, uMsk; uniform float uA, uBase, uGlow, uFill, uFillA, uGhost, uS, uW, uGain; uniform vec4 uBox;
+const float SDR = 48.;
+void main(){
+  vec2 m = texture(uMsk, vUv).rg; float a = m.r, d = -(m.g - .5)*2.*SDR*uS;                // d: screen pixels outside the outline
+  vec3 c = mix(texture(uFg, vUv).rgb, texture(uCol, vUv).rgb, smoothstep(.8, .99, a))*uGain;
+  c = mix(c, c*.72 + .27, uGhost*.7);
+  float A = a*uA*uBase*(1. - .42*uGhost);
+  vec3 rgb = c*A; float al = A;
+  float y = (vUv.y - uBox.y)/max(uBox.w, .001), L = smoothstep(-.12, .1, y - (1. - uFill*1.15))*uFillA*a*.93;   // light rising from the bottom
+  rgb = rgb*(1. - L) + vec3(1., 1., .965)*L; al = al*(1. - L) + L;
+  float line = 1. - smoothstep(uW*.5, uW*.5 + 1.4, abs(d - uW*.25));
+  float halo = exp(-max(d, 0.)/(uW*3.2))*.5*step(0., d) + exp(-max(-d, 0.)/(uW*2.6))*.34*step(d, 0.);
+  float edge = smoothstep(-.999, -.9, -(m.g*2. - 1.)*-1.);                                 // the field ends where the crop does
+  float g = clamp((line*.96 + halo*(1. - line))*uGlow*edge, 0., 1.);
+  vec3 gc = mix(vec3(.74, .95, 1.), vec3(1.), line);
+  rgb = rgb*(1. - g*.85) + gc*g; al = al*(1. - g*.85) + g*.85;
+  vec2 q = min(vUv, 1. - vUv); float inb = step(0., min(q.x, q.y));
+  o = vec4(rgb, al)*inb;
+}`,
+  // the real thing, live, in front of what was pasted behind it
+  occ: HEAD + CAMUV + `uniform sampler2D uMsk; void main(){ float a = texture(uMsk, vUv).r; vec2 q = min(vUv, 1. - vUv); a *= step(0., min(q.x, q.y)); o = vec4(textureLod(uCam, camAt(gl_FragCoord.xy), 0.).rgb*a, a); }`,
+  shd: HEAD + `uniform float uA; void main(){ vec2 q = vUv*2. - 1.; float r = dot(q, q); float a = (exp(-r*3.4)*.75 + exp(-r*13.)*.55)*smoothstep(1., .6, r)*uA; o = vec4(vec3(.055, .045, .04)*a, a); }`,
+  ring: HEAD + `uniform float uT, uPx; void main(){ vec2 q = (vUv*2. - 1.)*1.35; float r = length(q), R = mix(.42, 1., 1. - pow(1. - uT, 2.6)), w = mix(.05, .016, uT);
+  float px = fwidth(r); float l = 1. - smoothstep(w*.5, w*.5 + px*1.5, abs(r - R)); float h = exp(-abs(r - R)/.07)*.4; float a = (l + h*(1. - l))*(1. - smoothstep(.45, 1., uT))*smoothstep(1.35, 1.2, r); o = vec4(vec3(1., .985, .94)*a, a*.8); }`,
+  // the frame: cold glass, a thin edge, white corners
+  marq: HEAD + CAMUV + `uniform vec2 uSize; uniform float uA, uD, uGlassA; void main(){
+  float M = 14.*uD; vec2 p = vUv*(uSize + 2.*M) - M; vec2 e2 = min(p, uSize - p); float e = min(e2.x, e2.y);
+  float ins = smoothstep(-.7, .7, e);
+  vec2 nrm = vec2(e2.x < e2.y ? sign(uSize.x*.5 - p.x) : 0., e2.x < e2.y ? 0. : -sign(uSize.y*.5 - p.y));
+  vec2 fc = gl_FragCoord.xy + nrm*7.*uD*exp(-max(e, 0.)/(5.*uD));
+  vec3 g = mix(textureLod(uCam, camAt(fc), 0.).rgb, textureLod(uCam, camAt(fc), 2.).rgb, .35);
+  float sheen = .5 + .5*sin((p.x + p.y*.7)/max(uSize.x + uSize.y, 1.)*5.2 + .6);
+  g = g*vec3(.80, .915, .985) + vec3(.045, .08, .105)*(.75 + .6*sheen);
+  float ga = ins*uGlassA*uA;
+  vec3 rgb = g*ga; float al = ga;
+  float ln = 1. - smoothstep(.45*uD, .45*uD + 1., abs(e - .2*uD)), ln2 = 1. - smoothstep(.4*uD, .4*uD + 1., abs(e - 2.6*uD));
+  float la = ln*.62*uA*uGlassA; rgb = rgb*(1. - la) + vec3(.13, .25, .3)*la; al = al*(1. - la) + la;
+  la = ln2*.32*uA*uGlassA; rgb = rgb*(1. - la) + vec3(.85, .97, 1.)*la; al = al*(1. - la) + la;
+  float L = min(17.*uD, .3*min(uSize.x, uSize.y)), b = 2.7*uD;
+  vec2 o2 = abs(p - uSize*.5) - uSize*.5;                                                   // >0 outside
+  float band = max(o2.x, o2.y), nearc = min(-o2.x, -o2.y), far = max(-o2.x, -o2.y);
+  float dC = max(abs(band + b*.15) - b*.5, far - L);
+  float cA = (1. - smoothstep(-.6, .7, dC))*uA, cH = exp(-max(dC, 0.)/(3.2*uD))*.38*uA;
+  rgb = rgb*(1. - cA) + cA; al = al*(1. - cA) + cA; rgb += vec3(.85, .97, 1.)*cH*(1. - cA); al = max(al, cH*.7);
+  o = vec4(rgb, al);
+}`,
+  icon: HEAD + `uniform sampler2D uT; uniform float uA; void main(){ o = texture(uT, vUv)*uA; }`,
+  dot: HEAD + `uniform float uA; void main(){ float r = length(vUv*2. - 1.); float a = (exp(-r*r*16.)*1.1 + exp(-r*4.2)*.55)*smoothstep(1., .5, r)*uA; a = min(a, 1.); o = vec4(vec3(1., .99, .95)*a, a*.85); }`,
+  // the scene as it is without a hand, remembered in world coordinates
+  plate: HEAD + `uniform sampler2D uCam, uPrev, uPri; uniform mat3 uH; uniform vec2 uT; uniform float uRate, uGain, uHand;
+void main(){ vec4 pv = texture(uPrev, vUv); vec2 w = (vUv*1.7 - .35)*uT; vec3 q = uH*vec3(w, 1.); vec2 c = q.xy/q.z/uT;
+  vec2 e = min(c, 1. - c); if (min(e.x, e.y) < .004 || q.z < .01) { o = pv; return; }
+  float hd = uHand > .5 ? texture(uPri, c).g : 0.; if (hd > .02) { o = pv; return; }
+  vec3 cc = textureLod(uCam, c, .7).rgb*uGain; o = pv.a < .5 ? vec4(cc, 1.) : vec4(mix(pv.rgb, cc, uRate), 1.); }`,
+  // hand matte, first guess: bones for sure, and whatever near them is not the remembered scene
+  mat: HEAD + `uniform sampler2D uCam, uPlate, uPri; uniform mat3 uHi; uniform vec2 uT; uniform vec3 uSk; uniform float uGain;
+vec4 P(vec2 c, vec2 d){ vec3 q = uHi*vec3((c + d)*uT, 1.); vec2 w = q.xy/q.z/uT; vec2 u = (w + .35)/1.7; vec2 e = min(u, 1. - u); return min(e.x, e.y) < 0. ? vec4(0.) : texture(uPlate, u); }
+float D(vec3 a, vec3 b){ vec3 d = abs(a - b); return max(d.r, max(d.g, d.b)) + .4*abs((a.r - a.b) - (b.r - b.b)); }
+void main(){ vec2 pr = texture(uPri, vUv).rg; if (pr.g < .02) { o = vec4(0.); return; }
+  vec3 c = textureLod(uCam, vUv, .8).rgb*uGain; vec2 px = 1.4/uT;
+  vec4 p0 = P(vUv, vec2(0.)); float d = D(c, p0.rgb);
+  d = min(d, D(c, P(vUv, vec2(px.x, 0.)).rgb)); d = min(d, D(c, P(vUv, vec2(-px.x, 0.)).rgb)); d = min(d, D(c, P(vUv, vec2(0., px.y)).rgb)); d = min(d, D(c, P(vUv, vec2(0., -px.y)).rgb));
+  float e1 = smoothstep(.055, .15, d);
+  float lc = dot(c, vec3(.299, .587, .114)), ls = max(dot(uSk, vec3(.299, .587, .114)), .04);
+  float e2 = 1. - smoothstep(.12, .3, length((c.rb - c.gg)/max(lc, .04) - (uSk.rb - uSk.gg)/ls)); e2 *= smoothstep(.2, .45, lc/ls);
+  float f = mix(e2, e1, step(.5, p0.a))*smoothstep(.02, .4, pr.g);
+  o = vec4(max(f, smoothstep(.35, .75, pr.r)), 0., 0., 1.); }`,
+  bil: HEAD + `uniform sampler2D uM, uCam; uniform vec2 uPx; void main(){ vec3 c = textureLod(uCam, vUv, .8).rgb; float s = 0., w = 0.;
+  for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { vec2 q = vUv + vec2(x, y)*uPx; vec3 d = textureLod(uCam, q, .8).rgb - c; float k = exp(-dot(d, d)*140. - float(x*x + y*y)*.13); s += texture(uM, q).r*k; w += k; }
+  o = vec4(s/w, 0., 0., 1.); }`,
+  hand: HEAD + CAMUV + `uniform sampler2D uM; void main(){ vec2 c = camAt(gl_FragCoord.xy); float a = smoothstep(.34, .66, texture(uM, c).r); o = vec4(textureLod(uCam, c, 0.).rgb*a, a); }`,
+};
+function sh(t, s){ const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x);
+  if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) { const m = gl.getShaderInfoLog(x); $('err').textContent = 'shader: ' + m; throw new Error(m); } return x; }
+const vsQ = sh(gl.VERTEX_SHADER, QVS), vsS = sh(gl.VERTEX_SHADER, SVS);
+const P = {};
+for (const k in FS) { const full = ['cam', 'plate', 'mat', 'bil', 'hand'].includes(k), p = gl.createProgram(); gl.attachShader(p, full ? vsQ : vsS); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, FS[k]));
+  gl.bindAttribLocation(p, 0, 'p'); gl.bindAttribLocation(p, 1, 't'); gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const c = {}; P[k] = { p, u: n => (n in c) ? c[n] : (c[n] = gl.getUniformLocation(p, n)) }; }
+const quadVAO = gl.createVertexArray(); gl.bindVertexArray(quadVAO); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+const sprVAO = gl.createVertexArray(), sprBuf = gl.createBuffer(), sprData = new Float32Array(16); gl.bindVertexArray(sprVAO); gl.bindBuffer(gl.ARRAY_BUFFER, sprBuf);
+gl.bufferData(gl.ARRAY_BUFFER, sprData, gl.DYNAMIC_DRAW); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0); gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
+gl.bindVertexArray(null);
+const fullTri = () => { gl.bindVertexArray(quadVAO); gl.drawArrays(gl.TRIANGLES, 0, 3); };
+const bindT = (pr, name, t, unit) => { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(pr.u(name), unit); };
+function tex(mip, near){ const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mip ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); return t; }
+function target(w, h){ const t = tex(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); return { t, f, w, h }; }
+const drop = x => { if (x) { gl.deleteTexture(x.t); gl.deleteFramebuffer(x.f); } };
+const camTex = tex(true); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([32, 38, 42, 255])); gl.generateMipmap(gl.TEXTURE_2D);
+const priTex = tex(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+
+let W = 0, H = 0, D = 1;
+function resize(){ const dpr = Math.min(devicePixelRatio || 1, 2); let w = innerWidth*dpr, h = innerHeight*dpr; const k = Math.min(1, Math.sqrt(1.7e6/(w*h)));
+  w = Math.round(w*k); h = Math.round(h*k); D = dpr*k; if (w === W && h === H) return; W = cv.width = w; H = cv.height = h; }
+addEventListener('resize', resize); resize();
+
+/* ================================================================ camera */
+let facing = 'environment', stream = null, camOK = false, lastCamT = -1, frames = 0;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+let mir = false, csx = 1, csy = 1;
+function view(){ const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, sa = W/H, va = vw/vh; mir = facing === 'user'; if (sa < va) { csx = sa/va; csy = 1; } else { csx = 1; csy = va/sa; } }
+
+/* ================================================================ holding on to the world
+   T-space: the camera frame shrunk so its long side is 320. World: the T-space of the first keyframe.
+   Corners of a keyframe are found again in every new frame (Lucas–Kanade on a 3-level pyramid), and the
+   moves are gathered into one homography by RANSAC. Always against the keyframe, so nothing drifts. */
+let tw = 320, th = 180;
+const small = document.createElement('canvas'), sg = small.getContext('2d', { willReadFrequently: true });
+const LV = 3, PR = 3, PN = (2*PR + 1)**2;
+function pyramid(){
+  sg.drawImage(vid, 0, 0, tw, th); const d = world.pix = sg.getImageData(0, 0, tw, th).data, n = tw*th, g = new Float32Array(n);
+  for (let i = 0, j = 0; i < n; i++, j += 4) g[i] = d[j]*.299 + d[j + 1]*.587 + d[j + 2]*.114;
+  const b = new Float32Array(n);                                          // a light blur settles sensor noise
+  for (let y = 0; y < th; y++) for (let x = 0; x < tw; x++) { const i = y*tw + x, l = x ? i - 1 : i, r = x < tw - 1 ? i + 1 : i, u = y ? i - tw : i, dn = y < th - 1 ? i + tw : i; b[i] = g[i]*.4 + (g[l] + g[r] + g[u] + g[dn])*.15; }
+  const L = [{ w: tw, h: th, a: b }];
+  for (let k = 1; k <= LV; k++) { const p = L[k - 1], w = p.w >> 1, h = p.h >> 1, a = new Float32Array(w*h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = 2*y*p.w + 2*x; a[y*w + x] = (p.a[i] + p.a[i + 1] + p.a[i + p.w] + p.a[i + p.w + 1])*.25; }
+    L.push({ w, h, a }); }
+  return L;
+}
+const bil = (I, x, y) => { x = x < 0 ? 0 : x > I.w - 1.001 ? I.w - 1.001 : x; y = y < 0 ? 0 : y > I.h - 1.001 ? I.h - 1.001 : y;
+  const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, i = y0*I.w + x0, a = I.a; return (a[i]*(1 - fx) + a[i + 1]*fx)*(1 - fy) + (a[i + I.w]*(1 - fx) + a[i + I.w + 1]*fx)*fy; };
+function makeKey(pyr, Hw, gainW){
+  const I = pyr[0], w = I.w, h = I.h, a = I.a, gx = new Float32Array(w*h), gy = new Float32Array(w*h);
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) { const i = y*w + x; gx[i] = (a[i + 1] - a[i - 1])*.5; gy[i] = (a[i + w] - a[i - w])*.5; }
+  const cols = Math.round(w/20), rows = Math.round(h/20), cand = [];
+  for (let cy = 0; cy < rows; cy++) for (let cx = 0; cx < cols; cx++) {
+    let best = 0, bx = 0, by = 0;
+    for (let y = Math.max(8, (cy*h/rows) | 0); y < Math.min(h - 8, (cy + 1)*h/rows); y += 2) for (let x = Math.max(8, (cx*w/cols) | 0); x < Math.min(w - 8, (cx + 1)*w/cols); x += 2) {
+      let xx = 0, yy = 0, xy = 0; for (let v = -3; v <= 3; v++) { let i = (y + v)*w + x - 3; for (let u = 0; u < 7; u++, i++) { const p = gx[i], q = gy[i]; xx += p*p; yy += q*q; xy += p*q; } }
+      const e = (xx + yy)*.5 - Math.sqrt((xx - yy)**2*.25 + xy*xy); if (e > best) { best = e; bx = x; by = y; } }
+    if (best > 90 && !nearHand(bx, by, 1.25)) cand.push([best, bx, by]); }
+  cand.sort((p, q) => q[0] - p[0]);
+  const pts = cand.slice(0, 96).map(([, x, y]) => { const lv = [];
+    for (let k = 0; k < LV; k++) { const J = pyr[k], s = 1/(1 << k), cx = (x + .5)*s - .5, cy = (y + .5)*s - .5, T = new Float32Array(PN), X = new Float32Array(PN), Y = new Float32Array(PN); let m = 0, n = 0;
+      for (let v = -PR; v <= PR; v++) for (let u = -PR; u <= PR; u++, n++) { T[n] = bil(J, cx + u, cy + v); m += T[n]; X[n] = (bil(J, cx + u + 1, cy + v) - bil(J, cx + u - 1, cy + v))*.5; Y[n] = (bil(J, cx + u, cy + v + 1) - bil(J, cx + u, cy + v - 1))*.5; }
+      m /= PN; let e = 0; for (n = 0; n < PN; n++) { T[n] -= m; e += T[n]*T[n]; } lv.push({ T, X, Y, m, e: Math.sqrt(e) }); }
+    return { x, y, lv }; });
+  return { pts, Hw, gainW, tiny: pyr[LV], l2: pyr[2] };
+}
+const cur = new Float32Array(PN);
+function lk(pt, pyr, J, qx, qy){                                          // find pt (from the keyframe) near (qx, qy); J: local key→frame map
+  const det = J[0]*J[3] - J[1]*J[2]; if (Math.abs(det) < .04) return null;
+  const a = J[3]/det, b = -J[2]/det, c = -J[1]/det, d = J[0]/det; let ncc = 0, mean = 0;   // inverse transpose, for the gradients
+  for (let k = LV - 1; k >= 0; k--) { const I = pyr[k], s = 1/(1 << k), t = pt.lv[k]; let x = (qx + .5)*s - .5, y = (qy + .5)*s - .5;
+    let xx = 1e-3, yy = 1e-3, xy = 0; for (let n = 0; n < PN; n++) { const p = a*t.X[n] + b*t.Y[n], q = c*t.X[n] + d*t.Y[n]; xx += p*p; yy += q*q; xy += p*q; }
+    const dt = xx*yy - xy*xy; if (dt < 1) { continue; }
+    for (let it = 0; it < 7; it++) { let m = 0, n = 0;
+      for (let v = -PR; v <= PR; v++) for (let u = -PR; u <= PR; u++, n++) { cur[n] = bil(I, x + J[0]*u + J[1]*v, y + J[2]*u + J[3]*v); m += cur[n]; }
+      m /= PN; let e = 0, cr = 0; for (n = 0; n < PN; n++) { const z = cur[n] - m; e += z*z; cr += z*t.T[n]; } e = Math.sqrt(e); const g = e > 1 ? t.e/e : 1; ncc = cr/(e*t.e + 1e-6); mean = m;
+      let bx = 0, by = 0; for (n = 0; n < PN; n++) { const r = t.T[n] - (cur[n] - m)*clamp(g, .5, 2); bx += r*(a*t.X[n] + b*t.Y[n]); by += r*(c*t.X[n] + d*t.Y[n]); }
+      const ux = (yy*bx - xy*by)/dt, uy = (xx*by - xy*bx)/dt; x += clamp(ux, -2, 2); y += clamp(uy, -2, 2); if (ux*ux + uy*uy < 4e-4) break; }
+    qx = (x + .5)/s - .5; qy = (y + .5)/s - .5; }
+  if (!(qx > 2 && qy > 2 && qx < tw - 3 && qy < th - 3) || ncc < .72) return null;
+  return { qx, qy, ncc, g: mean/Math.max(4, pt.lv[0].m) };
+}
+function solve(A, b, n){ for (let i = 0; i < n; i++) { let p = i; for (let r = i + 1; r < n; r++) if (Math.abs(A[r][i]) > Math.abs(A[p][i])) p = r; if (Math.abs(A[p][i]) < 1e-10) return null; [A[i], A[p]] = [A[p], A[i]]; [b[i], b[p]] = [b[p], b[i]];
+    for (let r = i + 1; r < n; r++) { const f = A[r][i]/A[i][i]; if (f) { for (let c = i; c < n; c++) A[r][c] -= f*A[i][c]; b[r] -= f*b[i]; } } }
+  const x = new Array(n); for (let i = n - 1; i >= 0; i--) { let s = b[i]; for (let c = i + 1; c < n; c++) s -= A[i][c]*x[c]; x[i] = s/A[i][i]; } return x; }
+function fitSim(ms){ let n = 0, ax = 0, ay = 0, bx = 0, by = 0; for (const m of ms) { ax += m.x; ay += m.y; bx += m.qx; by += m.qy; n++; } ax /= n; ay /= n; bx /= n; by /= n;
+  let s = 0, c = 0, e = 1e-9; for (const m of ms) { const x = m.x - ax, y = m.y - ay, u = m.qx - bx, v = m.qy - by; c += x*u + y*v; s += x*v - y*u; e += x*x + y*y; } c /= e; s /= e;
+  return [c, -s, bx - c*ax + s*ay, s, c, by - s*ax - c*ay, 0, 0, 1]; }
+function fitHom(ms){ const N = tw/2, cx = tw/2, cy = th/2, A = Array.from({ length: 8 }, () => new Array(8).fill(0)), b = new Array(8).fill(0);
+  const add = (r, z) => { for (let i = 0; i < 8; i++) if (r[i]) { b[i] += r[i]*z; for (let j = 0; j < 8; j++) A[i][j] += r[i]*r[j]; } };
+  for (const m of ms) { const x = (m.x - cx)/N, y = (m.y - cy)/N, u = (m.qx - cx)/N, v = (m.qy - cy)/N; add([x, y, 1, 0, 0, 0, -x*u, -y*u], u); add([0, 0, 0, x, y, 1, -x*v, -y*v], v); }
+  A[6][6] += ms.length*.02; A[7][7] += ms.length*.02;                     // tilt only as far as the points really ask for it
+  const h = solve(A, b, 8); if (!h) return null; const S = [1/N, 0, -cx/N, 0, 1/N, -cy/N, 0, 0, 1], Si = [N, 0, cx, 0, N, cy, 0, 0, 1]; return mul(Si, mul([...h, 1], S)); }
+const sane = m => { if (!m || !m.every(Number.isFinite)) return false; for (const [x, y] of [[0, 0], [tw, 0], [0, th], [tw, th]]) { const w = m[6]*x + m[7]*y + m[8]; if (w < .35 || w > 3) return false; } const s = simOf(m, tw/2, th/2).s; return s > .25 && s < 4; };
+const world = { keys: [], k: 0, M: I3(), Mi: I3(), gain: 1, q: 0, lost: 0, vx: 0, vy: 0, ms: [], since: 0, n: 0, pix: null, pyr: null, see: 1 };
+function trackKey(key, pyr, guess){                                       // guess: key→frame
+  const ms = []; let vis = 0;
+  for (const p of key.pts) { const [x, y] = ap(guess, p.x, p.y); if (x < 6 || y < 6 || x > tw - 7 || y > th - 7) continue; if (nearHand(x, y, 1.15)) continue; vis++;
+    const r = lk(p, pyr, jac(guess, p.x, p.y), x, y); if (r) ms.push({ x: p.x, y: p.y, qx: r.qx, qy: r.qy, g: r.g }); }
+  if (ms.length < 6) return { ok: false, vis, n: 0, q: 0, ms };
+  const tol = 1.9, err = (m, h) => { const [x, y] = ap(h, m.x, m.y); return Math.hypot(x - m.qx, y - m.qy); };
+  const score = h => { let s = 0; for (const m of ms) { const e = err(m, h); if (e < tol) s += 1 - (e/tol)**2*.5; } return s; };
+  let best = guess, bs = score(guess)*(facing === 'user' ? 1.35 : 1);      // facing you, prefer the still room over the moving person
+  for (let i = 0; i < 70; i++) { const p = ms[Math.random()*ms.length | 0], q = ms[Math.random()*ms.length | 0]; if ((p.x - q.x)**2 + (p.y - q.y)**2 < 900) continue; const h = fitSim([p, q]); if (!sane(h)) continue; const s = score(h); if (s > bs) { bs = s; best = h; } }
+  let inl = ms.filter(m => err(m, best) < tol*1.5);
+  for (let r = 0; r < 3 && inl.length >= 6; r++) { const h = inl.length >= 16 ? (fitHom(inl) || fitSim(inl)) : fitSim(inl); if (!sane(h)) break; best = h; inl = ms.filter(m => err(m, best) < tol); }
+  const q = inl.length/Math.max(8, vis); let g = 1; if (inl.length > 5) { const gs = inl.map(m => m.g).sort((a, b) => a - b); g = gs[gs.length >> 1]; }
+  return { ok: inl.length >= 8 && q > .3, H: best, n: inl.length, vis, q, ms, g: clamp(g, .3, 3) };
+}
+function relocate(key, pyr){                                              // lost: slide the thumbnail over the keyframe's until it fits
+  const A = key.tiny, B = pyr[LV], w = A.w, h = A.h; let best = -1, bx = 0, by = 0;
+  for (let dy = -(h*.55 | 0); dy <= h*.55; dy++) for (let dx = -(w*.55 | 0); dx <= w*.55; dx++) { let sa = 0, sb = 0, aa = 0, bb = 0, ab = 0, n = 0;
+    for (let y = Math.max(0, -dy); y < Math.min(h, h - dy); y += 2) for (let x = Math.max(0, -dx); x < Math.min(w, w - dx); x += 2) { const p = A.a[y*w + x], q = B.a[(y + dy)*w + x + dx]; sa += p; sb += q; aa += p*p; bb += q*q; ab += p*q; n++; }
+    if (n < 30) continue; const c = (ab - sa*sb/n)/Math.sqrt((aa - sa*sa/n)*(bb - sb*sb/n) + 1e-3); if (c > best) { best = c; bx = dx; by = dy; } }
+  return best > .55 ? [1, 0, bx*(1 << LV), 0, 1, by*(1 << LV), 0, 0, 1] : null; }
+// a plain white desk has no corners: slide the whole soft picture until it fits
+function slide(key, pyr, g){
+  const A = key.l2, B = pyr[2], w = A.w, h = A.h, c = ap(g, tw/2, th/2); let dx = (c[0] - tw/2)/4, dy = (c[1] - th/2)/4, ncc = 0; const ok = new Uint8Array(w*h); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) ok[y*w + x] = nearHand((x + dx)*4, (y + dy)*4, 1.3) ? 0 : 1;
+  for (let it = 0; it < 14; it++) { let n = 0, ma = 0, mb = 0, aa = 0, bb = 0, ab = 0; const x0 = Math.max(1, Math.ceil(1 - dx)), x1 = Math.min(w - 1, Math.floor(w - 2 - dx)), y0 = Math.max(1, Math.ceil(1 - dy)), y1 = Math.min(h - 1, Math.floor(h - 2 - dy)); if ((x1 - x0)*(y1 - y0) < w*h*.3) return null;
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { if (!ok[y*w + x]) continue; const p = A.a[y*w + x], q = bil(B, x + dx, y + dy); ma += p; mb += q; aa += p*p; bb += q*q; ab += p*q; n++; } if (n < 300) return null; ma /= n; mb /= n; const va = Math.sqrt(aa/n - ma*ma), vb = Math.sqrt(bb/n - mb*mb); ncc = (ab/n - ma*mb)/(va*vb + 1e-3); const k = va/Math.max(vb, .5);
+    if (va < 1.2) return null; let xx = 1e-3, yy = 1e-3, xy = 0, bx = 0, by = 0; for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const i = y*w + x; if (!ok[i]) continue; const gx = (A.a[i + 1] - A.a[i - 1])*.5, gy = (A.a[i + w] - A.a[i - w])*.5, r = (A.a[i] - ma) - (bil(B, x + dx, y + dy) - mb)*k; if (Math.abs(r) > va*2.5) continue; xx += gx*gx; yy += gy*gy; xy += gx*gy; bx += r*gx; by += r*gy; }
+    const D2 = xx*yy - xy*xy; if (D2 < 1) return null; const ux = (yy*bx - xy*by)/D2, uy = (xx*by - xy*bx)/D2; dx += clamp(ux, -2, 2); dy += clamp(uy, -2, 2); if (ux*ux + uy*uy < 1e-5) break; }
+  return ncc > .8 ? [1, 0, dx*4, 0, 1, dy*4, 0, 0, 1] : null; }
+function resetWorld(pyr){ world.keys = [makeKey(pyr, I3(), 1)]; world.k = 0; world.M = I3(); world.Mi = I3(); world.gain = 1; world.lost = 0; world.vx = world.vy = 0; world.q = 1; world.ms = []; plateClear = true; }
+function reroot(pyr){ for (const c of clips) { const m = simOf(world.M, c.src.wx, c.src.wy), q = ap(world.M, c.src.wx, c.src.wy); c.srcGone = true; c.src.wx = q[0]; c.src.wy = q[1]; c.ws *= m.s; c.wr += m.r; c.gain /= world.gain; } resetWorld(pyr); }
+function track(){
+  const vw = vid.videoWidth, vh = vid.videoHeight, a = Math.max(vw, vh), nw = Math.round(vw/a*320/8)*8, nh = Math.round(vh/a*320/8)*8;
+  if (nw !== tw || nh !== th || !world.keys.length) { tw = small.width = nw; th = small.height = nh; dropScene(); resetWorld(pyramid()); return; }
+  if (small.width !== tw) { small.width = tw; small.height = th; }
+  const pyr = world.pyr = pyramid(); world.n++; const empty = !copies.length && !busy && G.mode !== 'marq';
+  if (!world.keys[0].pts.length && empty) { if (world.n % 15 === 0) resetWorld(pyr); return; }
+  const key = world.keys[world.k], g0 = mul([1, 0, world.vx*.7, 0, 1, world.vy*.7, 0, 0, 1], mul(world.M, inv(key.Hw)));
+  let r = trackKey(key, pyr, g0);
+  if (!r.ok) r = trackKey(key, pyr, mul(world.M, inv(key.Hw)));
+  if (!r.ok && world.lost % 4 === 0) for (const [i, k] of world.keys.entries()) { const g = relocate(k, pyr); if (!g) continue; const t = trackKey(k, pyr, g); if (t.ok) { r = t; world.k = i; break; } }
+  if (!r.ok) { const d = slide(key, pyr, mul(world.M, inv(key.Hw))); if (d) r = { ok: true, H: d, n: 0, vis: 0, q: .45, ms: [], g: 1 }; }
+  if (!r.ok) { world.lost++; world.vx = world.vy = 0; world.q = 0; world.ms = []; if (empty && world.lost > 8) { reroot(pyr); } return; }
+  const K = world.keys[world.k], M = mul(r.H, K.Hw), c0 = ap(world.M, ...ap(world.Mi, tw/2, th/2)), c1 = ap(M, ...ap(world.Mi, tw/2, th/2));
+  world.vx = lerp(world.vx, c1[0] - c0[0], .6); world.vy = lerp(world.vy, c1[1] - c0[1], .6);
+  world.M = M; world.Mi = inv(M); world.gain = lerp(world.gain, clamp(r.g*K.gainW, .3, 3), world.lost ? 1 : .35); world.q = r.q; world.lost = 0;
+  const wi = inv(K.Hw); world.ms = r.ms.map(m => { const w = ap(wi, m.x, m.y); return { x: w[0], y: w[1], qx: m.qx, qy: m.qy }; });
+  // where are we looking? take a new keyframe when the old one is leaving the view, go back to an old one when it returns
+  const off = k => { const p = ap(mul(M, inv(k.Hw)), tw/2, th/2), s = simOf(mul(M, inv(k.Hw)), tw/2, th/2).s; return Math.hypot(p[0] - tw/2, p[1] - th/2)/tw + Math.abs(Math.log(s))*.6; };
+  const here = off(K); world.since++;
+  if (empty && here > .16) { reroot(pyr); return; }
+  if (world.since > 12 && world.keys.length > 1) { let bi = world.k, bo = here*.75; world.keys.forEach((k, i) => { const o = off(k); if (i !== world.k && o < bo) { bo = o; bi = i; } });
+    if (bi !== world.k) { const t = trackKey(world.keys[bi], pyr, mul(M, inv(world.keys[bi].Hw))); if (t.ok && t.q > .4) { world.k = bi; world.since = 0; return; } } }
+  if (here > .22 && world.since > 12 && r.q > .4 && r.n >= 14) { const nk = makeKey(pyr, M, world.gain); if (nk.pts.length >= 14) { if (world.keys.length >= 9) world.keys.splice(1, 1); world.keys.push(nk); world.k = world.keys.length - 1; } world.since = 0; }
+}
+
+/* ================================================================ the hand */
+let V = null, FSR = null, hl = null, segm = null, handOn = true, modelFailed = false, segFailed = false, lastTs = 0, forced = null;
+const hand = { on: false, seen: -1e9, p: null, w: null, ratio: 1, x: 0, y: 0, palm: 40, skin: [.8, .6, .5] };
+const BONES = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12], [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [17, 18], [18, 19], [19, 20], [0, 17], [0, 9], [0, 13]];
+const segD = (x, y, a, b) => { const dx = b[0] - a[0], dy = b[1] - a[1], t = clamp(((x - a[0])*dx + (y - a[1])*dy)/(dx*dx + dy*dy + 1e-6), 0, 1); return Math.hypot(x - a[0] - dx*t, y - a[1] - dy*t); };
+const armOf = p => { const m = [(p[5][0] + p[9][0] + p[13][0] + p[17][0])/4, (p[5][1] + p[9][1] + p[13][1] + p[17][1])/4], l = Math.hypot(p[0][0] - m[0], p[0][1] - m[1]) || 1; return [(p[0][0] - m[0])/l, (p[0][1] - m[1])/l]; };
+function nearHand(x, y, k){ if (!hand.p || performance.now() - hand.seen > 450) return false; const p = hand.p, s = hand.palm; for (const [a, b] of BONES) if (segD(x, y, p[a], p[b]) < s*.24*k + 2) return true;
+  const d = armOf(p); return segD(x, y, p[0], [p[0][0] + d[0]*s*7, p[0][1] + d[1]*s*7]) < s*.72*k; }
+const pri = document.createElement('canvas'), pg = pri.getContext('2d');
+function drawPrior(){
+  const w = 288, h = Math.round(288*th/tw); if (pri.width !== w || pri.height !== h) { pri.width = w; pri.height = h; } const k = w/tw, p = hand.p.map(q => [q[0]*k, q[1]*k]), s = hand.palm*k, d = armOf(p);
+  pg.globalCompositeOperation = 'source-over'; pg.fillStyle = '#000'; pg.fillRect(0, 0, w, h); pg.globalCompositeOperation = 'lighter'; pg.lineCap = pg.lineJoin = 'round';
+  const palm = [0, 1, 5, 9, 13, 17], poly = () => { pg.beginPath(); palm.forEach((i, n) => n ? pg.lineTo(...p[i]) : pg.moveTo(...p[i])); pg.closePath(); };
+  // green: could be hand or arm. red: surely is
+  for (const [f, col] of [[1, 'rgb(0,60,0)'], [.78, 'rgb(0,90,0)'], [.58, 'rgb(0,105,0)']]) { pg.strokeStyle = pg.fillStyle = col; pg.lineWidth = s*.56*f; pg.beginPath(); for (const [a, b] of BONES) { pg.moveTo(...p[a]); pg.lineTo(...p[b]); } pg.stroke(); poly(); pg.fill();
+    const n = [-d[1], d[0]], w0 = s*.62*f, w1 = s*1.15*f, e = [p[0][0] + d[0]*s*7, p[0][1] + d[1]*s*7]; pg.beginPath(); pg.moveTo(p[0][0] + n[0]*w0, p[0][1] + n[1]*w0); pg.lineTo(e[0] + n[0]*w1, e[1] + n[1]*w1); pg.lineTo(e[0] - n[0]*w1, e[1] - n[1]*w1); pg.lineTo(p[0][0] - n[0]*w0, p[0][1] - n[1]*w0); pg.fill(); }
+  pg.strokeStyle = pg.fillStyle = 'rgb(255,0,0)'; pg.lineWidth = s*.15; pg.beginPath(); for (const [a, b] of BONES) { pg.moveTo(...p[a]); pg.lineTo(...p[b]); } pg.stroke(); poly(); pg.fill();
+  pg.lineWidth = s*.42; pg.beginPath(); pg.moveTo(...p[0]); pg.lineTo(p[0][0] + d[0]*s*.5, p[0][1] + d[1]*s*.5); pg.stroke();
+  gl.bindTexture(gl.TEXTURE_2D, priTex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, pri);
+  // the colour of this skin, from the palm
+  if (small.width === tw) { let r = 0, g = 0, b = 0, n = 0; if (world.pix && world.pix.length === tw*th*4) { for (const i of [5, 9, 13, 17, 0]) { const x = Math.round(lerp(hand.p[i][0], hand.p[9][0], .35)), y = Math.round(lerp(hand.p[i][1], hand.p[9][1], .35)); if (x < 1 || y < 1 || x > tw - 2 || y > th - 2) continue; const j = (y*tw + x)*4, q = world.pix; r += q[j]; g += q[j + 1]; b += q[j + 2]; n++; } } if (n) hand.skin = [r/n/255, g/n/255, b/n/255]; }
+}
+const okp = p => p && Number.isFinite(p.x) && Number.isFinite(p.y);
+function detectHand(now){
+  let l = null, wl = null;
+  if (forced) { if (forced.p) { l = forced.p; wl = forced.w; } }
+  else if (hl && handOn) { const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts; let r = null; try { r = hl.detectForVideo(vid, ts); } catch (e) { return; } l = r && r.landmarks && r.landmarks[0]; wl = r && r.worldLandmarks && r.worldLandmarks[0]; }
+  if (!Array.isArray(l) || l.length < 21 || !l.every(okp)) { hand.on = false; return; }
+  const p = l.map(q => [q.x*tw, q.y*th]), dist = (a, b) => Math.hypot(p[a][0] - p[b][0], p[a][1] - p[b][1]);
+  const palm = Math.max(dist(0, 9), dist(5, 17)*1.15), fresh = now - hand.seen > 300;
+  let ratio = dist(4, 8)/Math.max(palm, 1);
+  if (Array.isArray(wl) && wl.length >= 21 && [4, 8, 0, 9].every(i => okp(wl[i]) && Number.isFinite(wl[i].z))) { const d3 = (a, b) => Math.hypot(wl[a].x - wl[b].x, wl[a].y - wl[b].y, wl[a].z - wl[b].z); if (d3(4, 8)/Math.max(d3(0, 9), .02) > .62) ratio = Math.max(ratio, .4); }   // fingertips that only line up are not a pinch
+  hand.p = p; hand.palm = fresh ? palm : lerp(hand.palm, palm, .4); hand.ratio = ratio; hand.on = true; hand.seen = now;
+  const x = (p[4][0] + p[8][0])/2, y = (p[4][1] + p[8][1])/2, mv = Math.hypot(x - hand.x, y - hand.y), k = fresh ? 1 : clamp(.34 + mv*.11, 0, 1);
+  hand.x = lerp(hand.x, x, k); hand.y = lerp(hand.y, y, k); drawPrior();
+}
+async function initModels(){
+  const base = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+  try { V = await import(base + '/vision_bundle.mjs'); FSR = await V.FilesetResolver.forVisionTasks(base + '/wasm');
+    const o = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate: d }, runningMode: 'VIDEO', numHands: 1 });
+    try { hl = await V.HandLandmarker.createFromOptions(FSR, o('GPU')); } catch (e) { hl = await V.HandLandmarker.createFromOptions(FSR, o('CPU')); }
+  } catch (e) { console.warn(e); modelFailed = true; }
+  try { if (!FSR) throw new Error('no runtime');
+    const o = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/interactive_segmenter/magic_touch/float32/1/magic_touch.tflite', delegate: d }, outputConfidenceMasks: true, outputCategoryMask: false });
+    // the first run is slow, so get it over with; and check the answer, since on some phones the GPU quietly returns nothing
+    const works = () => { cg.fillStyle = '#d8c7ac'; cg.fillRect(0, 0, 512, 512); cg.fillStyle = '#1f6f8b'; cg.beginPath(); cg.arc(256, 270, 110, 0, 7); cg.fill(); const m = infer(.5, .53); if (!m) return false; const v = (x, y) => m.a[(y*m.h | 0)*m.w + (x*m.w | 0)]; return v(.5, .53) > .5 && v(.06, .06) < .5 && v(.94, .5) < .5; };
+    try { segm = await V.InteractiveSegmenter.createFromOptions(FSR, o('GPU')); } catch (e) { segm = null; }
+    if (!segm || !works()) { try { segm && segm.close(); } catch (e) {} segm = await V.InteractiveSegmenter.createFromOptions(FSR, o('CPU')); works(); }
+  } catch (e) { console.warn(e); segFailed = true; }
+  if (modelFailed) say('手の検出を読み込めませんでした（ネット接続を確認）。\n画面を指でなぞって囲むのは使えます。', 9000); else coach(true);
+}
+const coach = first => { if (!clip) say(first ? '指でつまんだまま斜めに引いて、\n物を囲んでください。' : 'つまんだまま引いて、物を囲んでください。', 9000); };
+
+/* ================================================================ cutting the thing out */
+const N = 512, SDR = 48;
+const cut512 = document.createElement('canvas'); cut512.width = cut512.height = 512; const cg = cut512.getContext('2d', { willReadFrequently: true });
+const snap = document.createElement('canvas'), sng = snap.getContext('2d');
+function infer(x, y){ let out = null; try { segm.segment(cut512, { keypoint: { x: clamp(x, .001, .999), y: clamp(y, .001, .999) } }, r => { const m = r && r.confidenceMasks && r.confidenceMasks[r.confidenceMasks.length - 1]; if (m) out = { a: Float32Array.from(m.getAsFloat32Array()), w: m.width, h: m.height }; }); } catch (e) { console.warn(e); } return out && out.a.length >= out.w*out.h ? out : null; }
+function byColour(bx){                                                    // without the model: what is inside the box but not like its rim
+  const d = cg.getImageData(0, 0, 512, 512).data, B = 12, hf = new Float32Array(B**3).fill(.4), hb = new Float32Array(B**3).fill(.4), id = i => (d[i]*B >> 8)*B*B + (d[i + 1]*B >> 8)*B + (d[i + 2]*B >> 8);
+  const [x0, y0, x1, y1] = bx.map(v => v*512), cx = (x0 + x1)/2, cy = (y0 + y1)/2, rx = (x1 - x0)/2, ry = (y1 - y0)/2;
+  for (let y = 0; y < 512; y += 2) for (let x = 0; x < 512; x += 2) { const i = (y*512 + x)*4, u = Math.max(Math.abs(x - cx)/rx, Math.abs(y - cy)/ry); if (u > .9 && u < 1.35) hb[id(i)]++; else if (Math.hypot((x - cx)/rx, (y - cy)/ry) < .55) hf[id(i)]++; }
+  let sf = 0, sb = 0; hf.forEach(v => sf += v); hb.forEach(v => sb += v); const a = new Float32Array(512*512);
+  for (let y = 0; y < 512; y++) for (let x = 0; x < 512; x++) { const u = Math.max(Math.abs(x - cx)/rx, Math.abs(y - cy)/ry); if (u > 1) continue; const h = id((y*512 + x)*4), f = hf[h]/sf, b = hb[h]/sb; a[y*512 + x] = f/(f + b); }
+  return { a: box(a, 512, 512, 4), w: 512, h: 512 }; }
+function box(a, w, h, r){ const t = new Float32Array(w*h), o = new Float32Array(w*h);
+  for (let y = 0; y < h; y++) { let s = 0, n = 0; for (let x = 0; x < Math.min(r, w); x++) { s += a[y*w + x]; n++; } for (let x = 0; x < w; x++) { if (x + r < w) { s += a[y*w + x + r]; n++; } if (x - r - 1 >= 0) { s -= a[y*w + x - r - 1]; n--; } t[y*w + x] = s/n; } }
+  for (let x = 0; x < w; x++) { let s = 0, n = 0; for (let y = 0; y < Math.min(r, h); y++) { s += t[y*w + x]; n++; } for (let y = 0; y < h; y++) { if (y + r < h) { s += t[(y + r)*w + x]; n++; } if (y - r - 1 >= 0) { s -= t[(y - r - 1)*w + x]; n--; } o[y*w + x] = s/n; } } return o; }
+function edt(inside, n){                                                  // distance to the nearest true cell
+  const f = new Float32Array(n*n), z = new Float32Array(n + 1), v = new Int32Array(n), g = new Float32Array(n), INF = 1e9; for (let i = 0; i < n*n; i++) f[i] = inside(i) ? 0 : INF;
+  const line = (get, set) => { for (let q = 0; q < n; q++) g[q] = get(q); let k = 0; v[0] = 0; z[0] = -INF; z[1] = INF;
+    for (let q = 1; q < n; q++) { let s; do { const r = v[k]; s = ((g[q] + q*q) - (g[r] + r*r))/(2*q - 2*r); } while (s <= z[k] && --k > -1); k++; v[k] = q; z[k] = s; z[k + 1] = INF; }
+    k = 0; for (let q = 0; q < n; q++) { while (z[k + 1] < q) k++; set(q, (q - v[k])**2 + g[v[k]]); } };
+  for (let x = 0; x < n; x++) line(q => f[q*n + x], (q, d) => { f[q*n + x] = d; }); for (let y = 0; y < n; y++) line(q => f[y*n + q], (q, d) => { f[y*n + q] = d; });
+  for (let i = 0; i < n*n; i++) f[i] = Math.sqrt(Math.min(f[i], 1e8)); return f; }
+// where the answers disagree, the colour decides: closer to the sure parts of the thing nearby, or to the sure background nearby?
+function byNeighbours(c, d){
+  const wF = new Float32Array(N*N), wB = new Float32Array(N*N), mean = (w, k) => { const t = new Float32Array(N*N); for (let i = 0; i < N*N; i++) t[i] = w[i] ? d[i*4 + k] : 0; return box(box(t, N, N, 9), N, N, 9); }, sum = w => box(box(w, N, N, 9), N, N, 9);
+  for (let i = 0; i < N*N; i++) { wF[i] = c[i] > .85 ? 1 : 0; wB[i] = c[i] < .08 ? 1 : 0; } const sF = sum(wF), sB = sum(wB), F = [0, 1, 2].map(k => mean(wF, k)), B = [0, 1, 2].map(k => mean(wB, k));
+  for (let i = 0; i < N*N; i++) { const q = c[i]; if (q < .15 || q > .92 || sF[i] < 2e-3 || sB[i] < 2e-3) continue; let f = 0, b = 0; for (let k = 0; k < 3; k++) { const v = d[i*4 + k]; f += (v - F[k][i]/sF[i])**2; b += (v - B[k][i]/sB[i])**2; } f = Math.sqrt(f); b = Math.sqrt(b); c[i] = clamp(q + (b/(f + b + 8) - .47)*1.7*(1 - Math.abs(2*q - 1)*.6), 0, 1); }
+}
+// the outline should be one calm line. The body is smoothed as a distance field; parts too thin for that keep the edge the picture gave them
+function smoothEdge(c, al, rs){
+  const cs = box(c, N, N, 1), on = i => cs[i] >= .52, dI = edt(i => !on(i), N), dO = edt(on, N), E = 9, deepIn = edt(i => dI[i] > E, N), sd = new Float32Array(N*N);
+  for (let i = 0; i < N*N; i++) sd[i] = clamp(on(i) ? dI[i] - .5 : .5 - dO[i], -16, 16);
+  const calm = box(box(sd, N, N, rs), N, N, rs);                             // calm outline for the body, the plain one near thin parts
+  for (let i = 0; i < N*N; i++) { const k = sst(E + 9, E + 3, deepIn[i]), d = lerp(sd[i], calm[i], k); al[i] = sst(-.4, 1.9, d); }
+}
+let clips = [], clip = null, copies = [], busy = null;
+async function capture(r){                                                // r: the frame, in T-space, on the current picture
+  const vw = vid.videoWidth, vh = vid.videoHeight, kx = vw/tw, M0 = world.M.slice(), Mi0 = world.Mi.slice(), g0 = world.gain;
+  snap.width = vw; snap.height = vh; sng.drawImage(vid, 0, 0, vw, vh);
+  const hp = hand.p && performance.now() - hand.seen < 250 ? hand.p.map(q => q.slice()) : null, hs = hand.palm;
+  const isHand = (x, y) => hp && BONES.some(([a, b]) => segD(x, y, hp[a], hp[b]) < hs*.2);
+  const bx = r.x*kx, by = r.y*kx, bw = r.w*kx, bh = r.h*kx;
+  const lay = (cx, cy, side) => { cg.fillStyle = '#6b6b6b'; cg.fillRect(0, 0, 512, 512); const k = 512/side; cg.imageSmoothingQuality = 'high'; cg.drawImage(snap, (side/2 - cx)*k, (side/2 - cy)*k, vw*k, vh*k); return { x0: cx - side/2, y0: cy - side/2, side }; };
+  // first look: the whole neighbourhood, asking about a few places inside the frame
+  let L = lay(bx + bw/2, by + bh/2, Math.max(bw, bh)*1.45), best = null;
+  const bf = [(bx - L.x0)/L.side, (by - L.y0)/L.side, (bx + bw - L.x0)/L.side, (by + bh - L.y0)/L.side];
+  const judge = m => { let ins = 0, all = 0, rim = 0, rn = 0, cn = 0; for (let y = 2; y < m.h; y += 4) for (let x = 2; x < m.w; x += 4) { const u = x/m.w, v = y/m.h, on = m.a[y*m.w + x] > .5, i = u > bf[0] && u < bf[2] && v > bf[1] && v < bf[3]; if (i) cn++; if (on) { all++; if (i) ins++; }
+      if (i && Math.min(u - bf[0], bf[2] - u, v - bf[1], bf[3] - v) < .02) { rn++; if (on) rim++; } }
+    const cov = ins/Math.max(1, cn), inn = ins/Math.max(1, all); return inn*inn*sst(.004, .05, cov)*(1 - .75*sst(.82, .98, cov))*(1 - .8*rim/Math.max(1, rn)); };
+  const spots = [[.5, .55], [.5, .72], [.5, .36], [.34, .55], [.66, .55]];
+  if (segm) for (const [sx, sy] of spots) { await nextFrame(); const px = lerp(bf[0], bf[2], sx), py = lerp(bf[1], bf[3], sy); if (isHand((L.x0 + px*L.side)/kx, (L.y0 + py*L.side)/kx)) continue; const m = infer(px, py); if (!m) continue; const s = judge(m); if (!best || s > best.s) best = { m, s, px, py }; if (s > .72) break; }
+  if (!best || best.s < .06) { const m = byColour(bf), s = judge(m); if (!best || s > best.s) best = { m, s, px: .5, py: .5, col: true }; }
+  if (!best || best.s < .03) return null;
+  // second look, closer: the thin parts (a straw, a handle) come out when the thing fills the picture
+  const region = (m, lim) => { let x0 = 1, y0 = 1, x1 = 0, y1 = 0; for (let y = 0; y < m.h; y += 2) for (let x = 0; x < m.w; x += 2) if (m.a[y*m.w + x] > .5) { const u = x/m.w, v = y/m.h; if (u < lim[0] || u > lim[2] || v < lim[1] || v > lim[3]) continue; x0 = Math.min(x0, u); x1 = Math.max(x1, u); y0 = Math.min(y0, v); y1 = Math.max(y1, v); } return x1 > x0 && y1 > y0 ? [x0, y0, x1, y1] : null; };
+  const slack = .02, lim = [bf[0] - slack, bf[1] - slack, bf[2] + slack, bf[3] + slack], b1 = region(best.m, lim); if (!b1) return null;
+  let m = best.m, B = [L.x0 + b1[0]*L.side, L.y0 + b1[1]*L.side, L.x0 + b1[2]*L.side, L.y0 + b1[3]*L.side];
+  const px0 = L.x0 + best.px*L.side, py0 = L.y0 + best.py*L.side;
+  const L2 = { cx: (B[0] + B[2])/2, cy: (B[1] + B[3])/2, side: Math.max(B[2] - B[0], B[3] - B[1])*1.5 }; await nextFrame();
+  const old = { m: best.m, L }; L = lay(L2.cx, L2.cy, L2.side);
+  const at = (mm, l, x, y) => { const u = (x - l.x0)/l.side*mm.w - .5, v = (y - l.y0)/l.side*mm.h - .5; if (u < 0 || v < 0 || u > mm.w - 1.01 || v > mm.h - 1.01) return 0; const i = (v | 0)*mm.w + (u | 0), fx = u % 1, fy = v % 1; return (mm.a[i]*(1 - fx) + mm.a[i + 1]*fx)*(1 - fy) + (mm.a[i + mm.w]*(1 - fx) + mm.a[i + mm.w + 1]*fx)*fy; };
+  // three questions (upper, middle, lower part of what was found), and a vote: each answer misses something, never the same thing
+  const c = new Float32Array(N*N), s = L.side/N, Q = 128, q0 = new Uint8Array(Q*Q); for (let y = 0; y < Q; y++) for (let x = 0; x < Q; x++) q0[y*Q + x] = at(old.m, old.L, L.x0 + (x + .5)/Q*L.side, L.y0 + (y + .5)/Q*L.side) > .5 ? 1 : 0;
+  const deep = edt(k => !q0[k], Q), t0 = (B[1] - L.y0)/L.side*Q, tb = (B[3] - B[1])/L.side*Q; let votes = 0;
+  if (segm && !best.col) for (const [a, b] of [[.38, .62], [.14, .4], [.62, .9]]) { let bd = 0, bi = -1; for (let y = Math.max(0, t0 + tb*a | 0); y < Math.min(Q, t0 + tb*b); y++) for (let x = 0; x < Q; x++) if (deep[y*Q + x] > bd) { bd = deep[y*Q + x]; bi = y*Q + x; } if (bi < 0 || bd < 1.5) continue;
+    await nextFrame(); const m2 = infer((bi % Q + .5)/Q, ((bi/Q | 0) + .5)/Q); if (!m2 || m2.w !== N || m2.h !== N) continue; let n = 0, u = 0; for (let y = 1; y < Q; y += 2) for (let x = 1; x < Q; x += 2) { const p = m2.a[(y*N/Q | 0)*N + (x*N/Q | 0)] > .5, r = q0[y*Q + x]; if (p && r) n++; if (p || r) u++; } if (n/Math.max(1, u) < .5) continue; votes++; for (let k = 0; k < N*N; k++) c[k] += m2.a[k]; }
+  if (votes) for (let k = 0; k < N*N; k++) c[k] = clamp(c[k]/votes, 0, 1); else for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) c[y*N + x] = at(old.m, old.L, L.x0 + (x + .5)*s, L.y0 + (y + .5)*s);
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) { const X = L.x0 + (x + .5)*s, Y = L.y0 + (y + .5)*s, k = y*N + x; if (c[k] && (X < bx - bw*.03 || X > bx + bw*1.03 || Y < by - bh*.03 || Y > by + bh*1.03 || (hp && c[k] > .1 && isHand(X/kx, Y/kx)))) c[k] = 0; }
+  await nextFrame(); byNeighbours(c, cg.getImageData(0, 0, 512, 512).data); await nextFrame();
+  const lab = new Int32Array(N*N), st = []; let nl = 0, bl = 0, bn = 0; for (let i0 = 0; i0 < N*N; i0++) { if (lab[i0] || c[i0] < .5) continue; nl++; let n = 0; st.push(i0); lab[i0] = nl; while (st.length) { const i = st.pop(); n += c[i] > .5 ? 1 : 0; const x = i % N; for (const j of [x ? i - 1 : -1, x < N - 1 ? i + 1 : -1, i - N, i + N]) if (j >= 0 && j < N*N && !lab[j] && c[j] > .3) { lab[j] = nl; st.push(j); } } if (n > bn) { bn = n; bl = nl; } }
+  if (bn < 60) return null;
+  for (let i = 0; i < N*N; i++) c[i] = lab[i] === bl ? (c[i] < .5 ? c[i]*.5 + .33 : c[i]) : 0;
+  const cc = document.createElement('canvas'); cc.width = cc.height = N; const cq = cc.getContext('2d', { willReadFrequently: true }); cq.imageSmoothingQuality = 'high'; cq.drawImage(cut512, 0, 0, N, N); const id = cq.getImageData(0, 0, N, N), d = id.data;
+  const al = new Float32Array(N*N);
+  await nextFrame();
+  const zoom = 512/L.side; smoothEdge(c, al, clamp(Math.round(1.5 + 1.8*zoom), 3, 7));   // a small thing was enlarged, steps and all
+  // colours of the edge pixels come from just inside, so none of the old background comes along
+  const wa = al.map(v => v > .93 ? 1 : v*v*v*.12), ch = [0, 1, 2].map(k => { const t = new Float32Array(N*N); for (let i = 0; i < N*N; i++) t[i] = d[i*4 + k]*wa[i]; return box(box(t, N, N, 3), N, N, 3); }), ww = box(box(wa, N, N, 3), N, N, 3); for (let i = 0; i < N*N; i++) { if (ww[i] > 1e-4) for (let k = 0; k < 3; k++) d[i*4 + k] = ch[k][i]/ww[i]; d[i*4 + 3] = 255; } cq.putImageData(id, 0, 0);
+  const dO = edt(i => al[i] > .5, N), dI = edt(i => al[i] <= .5, N), msk = new Uint8Array(N*N*4), sf = new Float32Array(N*N); for (let i = 0; i < N*N; i++) sf[i] = clamp(al[i] > .5 ? dI[i] - .5 : .5 - dO[i], -SDR, SDR); const rl = clamp(Math.round(zoom*2.2), 2, 5), sg2 = box(box(sf, N, N, rl), N, N, rl); let x0 = N, y0 = N, x1 = 0, y1 = 0;
+  for (let i = 0; i < N*N; i++) { const sd = sg2[i]; msk[i*4] = al[i]*255; msk[i*4 + 1] = clamp(.5 + sd/SDR*.5, 0, 1)*255; msk[i*4 + 3] = 255; if (al[i] > .5) { const x = i % N, y = i/N | 0; x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); } }
+  let fx = 0, fn = 0, f0 = N, f1 = 0; for (let y = Math.max(y0, y1 - Math.round((y1 - y0)*.12) - 1); y <= y1; y++) for (let x = x0; x <= x1; x++) if (al[y*N + x] > .5) { fx += x; fn++; f0 = Math.min(f0, x); f1 = Math.max(f1, x); }
+  const cs = Math.min(1024, Math.max(64, Math.round(L.side))), cl = document.createElement('canvas'); cl.width = cl.height = cs; const cz = cl.getContext('2d'); cz.drawImage(snap, -L.x0*cs/L.side, -L.y0*cs/L.side, vw*cs/L.side, vh*cs/L.side);
+  const up = (src, w) => { const t = tex(true); if (w) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, w, 0, gl.RGBA, gl.UNSIGNED_BYTE, src); else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src); gl.generateMipmap(gl.TEXTURE_2D); return t; };
+  const o = { col: up(cl), fg: up(cc), msk: up(msk, N), al, side: L.side/kx, bu: fx/fn/N + .5/N, bv: (y1 + 1)/N, bwid: (f1 - f0 + 1)/N, box: [x0/N, y0/N, (x1 - x0 + 1)/N, (y1 - y0 + 1)/N], gain: g0, srcGone: false, miss: 0, score: best.s, thumb: null };
+  const T0 = [(L.x0 + o.bu*L.side)/kx, (L.y0 + o.bv*L.side)/kx], w0 = ap(Mi0, ...T0), sm = simOf(Mi0, ...T0); o.ws = sm.s; o.wr = sm.r; o.src = place(o, w0[0], w0[1], 1, false);
+  // a few points on the real thing, to notice when it is taken away
+  o.probe = []; const sd2 = world.pix; for (let t = 0; t < 400 && o.probe.length < 60; t++) { const i = Math.random()*N*N | 0; if (al[i] < .95) continue; const X = (L.x0 + ((i % N) + .5)*s)/kx, Y = (L.y0 + ((i/N | 0) + .5)*s)/kx, xi = Math.round(X), yi = Math.round(Y); if (xi < 0 || yi < 0 || xi >= tw || yi >= th) continue; const j = (yi*tw + xi)*4, w = ap(Mi0, X, Y); o.probe.push([w[0], w[1], sd2[j], sd2[j + 1], sd2[j + 2]]); }
+  return o;
+}
+const place = (c, wx, wy, s, flip) => ({ clip: c, wx, wy, s, flip, ox: 0, oy: 0 });
+function freeClips(){ clips = clips.filter(c => { if (c === clip || copies.some(o => o.clip === c) || (busy && busy.clip === c)) return true; [c.col, c.fg, c.msk].forEach(t => gl.deleteTexture(t)); return false; }); }
+function dropScene(){ copies = []; clip = null; busy = null; badge.st = 'none'; freeClips(); ui(); }
+
+/* ================================================================ where a thing is on the screen right now */
+function pose(o){ const p = ap(world.M, o.wx, o.wy), m = simOf(world.M, o.wx, o.wy); return { x: p[0] + o.ox, y: p[1] + o.oy, k: o.clip.side*o.clip.ws*o.s*m.s, r: m.r + o.clip.wr }; }
+const settle = o => { let sx = 0, sy = 0, sw = 3; for (const m of world.ms) { const d2 = (m.x - o.wx)**2 + (m.y - o.wy)**2; if (d2 > 14400) continue; const p = ap(world.M, m.x, m.y), ex = m.qx - p[0], ey = m.qy - p[1]; if (ex*ex + ey*ey > 25) continue; const w = Math.exp(-d2/3200); sx += ex*w; sy += ey*w; sw += w; } o.ox = lerp(o.ox, sx/sw, .22); o.oy = lerp(o.oy, sy/sw, .22); };   // things nearer than the background slide a little more
+const local = (o, ps, u, v) => { const c = o.clip, X = (u - c.bu)*(o.flip ? -1 : 1)*ps.k, Y = (v - c.bv)*ps.k, a = Math.cos(ps.r), b = Math.sin(ps.r); return [ps.x + a*X - b*Y, ps.y + b*X + a*Y]; };
+const depthScale = (c, wy) => clamp(1 + persp*(wy - c.src.wy)/th, .45, 2.2);
+function hit(x, y){ for (let i = copies.length - 1, best = null; i >= 0; i--) { const o = copies[i]; if (o.t < .3) continue; const ps = pose(o), c = o.clip, dx = x - ps.x, dy = y - ps.y, a = Math.cos(-ps.r), b = Math.sin(-ps.r), u = c.bu + (a*dx - b*dy)/ps.k*(o.flip ? -1 : 1), v = c.bv + (b*dx + a*dy)/ps.k; if (u > 0 && v > 0 && u < 1 && v < 1 && c.al[(v*N | 0)*N + (u*N | 0)] > .4) { if (!best || o.wy > best.wy) best = o; } if (i === 0) return best; } return null; }
+
+/* ================================================================ the gesture */
+const G = { mode: 'idle', src: '', t: 0, wx: 0, wy: 0, x: 0, y: 0, o: null, rect: null, a: 0 };
+const badge = { st: 'none', t: 0, x: 0, y: 0, a: 0, s: 1, hx: 0, hy: 0 };
+const rings = [], fades = []; let persp = .7, shade = .5, mixFlip = false, spark = 0, pasted = 0, T = 0;
+const thr = () => .05*Math.min(tw, th);
+function down(src, x, y){ if (G.mode !== 'idle') return; const w = ap(world.Mi, x, y); Object.assign(G, { mode: 'down', src, t: T, wx: w[0], wy: w[1], x, y, o: hit(x, y) }); }
+function move(x, y){ if (G.mode === 'idle') return; G.x = x; G.y = y; const s = ap(world.M, G.wx, G.wy), d = Math.hypot(x - s[0], y - s[1]);
+  if (G.mode === 'down' && d > thr() && T - G.t > (G.src === 'hand' ? .1 : .03)) { if (G.o) { G.mode = 'move'; const p = pose(G.o); G.gx = p.x - s[0]; G.gy = p.y - s[1]; snd.lift(); } else if (!busy) { G.mode = 'marq'; G.a = 0; snd.frame(true); } } }
+const rectNow = () => { const s = ap(world.M, G.wx, G.wy); return { x: Math.min(s[0], G.x), y: Math.min(s[1], G.y), w: Math.abs(G.x - s[0]), h: Math.abs(G.y - s[1]) }; };
+function up(cancel){ const m = G.mode; G.mode = 'idle'; snd.frame(false);
+  if (m === 'marq') { const r = rectNow(), mn = .075*Math.min(tw, th); if (cancel) { fades.push({ r, t: 0 }); return; } if (r.w < mn || r.h < mn) { fades.push({ r, t: 0 }); if (clip && Math.max(r.w, r.h) < mn*2) paste(G.x, G.y); return; } copyIt(r); }
+  else if (m === 'down' && !cancel) { if (clip && !busy) paste(G.x, G.y); else if (!clip && !busy) coach(); }
+  else if (m === 'move') { const o = G.o; if (!copies.includes(o)) return; const p = pose(o), c = local(o, p, o.clip.box[0] + o.clip.box[2]/2, o.clip.box[1] + o.clip.box[3]/2), s = toScr(c[0], c[1]); if (s[0] < .02 || s[0] > .98 || s[1] < .02 || s[1] > .98) { copies = copies.filter(q => q !== o); freeClips(); snd.gone(); ui(); } else { o.t = Math.max(o.t, .37); o.lift = 0; o.glow = 1; rings.push({ o, t: 0 }); snd.land(o); } } }
+const wrect = r => ({ a: ap(world.Mi, r.x, r.y), b: ap(world.Mi, r.x + r.w, r.y + r.h) });
+const srect = q => { const a = ap(world.M, ...q.a), b = ap(world.M, ...q.b); return { x: Math.min(a[0], b[0]), y: Math.min(a[1], b[1]), w: Math.abs(b[0] - a[0]), h: Math.abs(b[1] - a[1]) }; };
+const boxOf = o => { const p = pose(o), [u, v, w, h] = o.clip.box, q = [[u, v], [u + w, v], [u, v + h], [u + w, v + h]].map(([a, b]) => local(o, p, a, b)), xs = q.map(a => a[0]), ys = q.map(a => a[1]), x = Math.min(...xs), y = Math.min(...ys); return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y }; };
+async function copyIt(r){
+  const job = busy = { ph: 'look', t: 0, w: wrect(r), clip: null, o: null, fit: 0 }; say('', 0);
+  // framing something that was pasted copies the paste
+  let ins = null, sc = .6; for (const o of copies) { const b = boxOf(o), ix = Math.max(0, Math.min(b.x + b.w, r.x + r.w) - Math.max(b.x, r.x)), iy = Math.max(0, Math.min(b.y + b.h, r.y + r.h) - Math.max(b.y, r.y)), f = ix*iy/(b.w*b.h), k = f*(.4 + .6*Math.min(1, b.w*b.h/(r.w*r.h)*3)); if (f > .7 && k > sc) { sc = k; ins = o; } }
+  const n0 = T; let c = null;
+  try { if (ins) c = ins.clip; else c = await capture(r); } catch (e) { console.warn(e); }
+  if (busy !== job) return;
+  while (T - n0 < .16) { await nextFrame(); if (busy !== job) return; }
+  if (!c) { busy = null; fades.push({ r: srect(job.w), t: 0 }); say('うまく切り抜けませんでした。\n物のまわりを少し広めに囲んでください。', 4500); return; }
+  if (!clips.includes(c)) clips.push(c);
+  job.clip = c; job.o = ins || c.src; job.ph = 'fit'; job.t = 0; badge.st = 'spin'; badge.t = 0; badge.a = 0; badge.s = 1; snd.lock();
+}
+function paste(x, y){
+  if (copies.length >= 80) { say('これ以上は貼れません。「全部消す」で片付けてください。', 3000); return; }
+  // it swells out of the fingertips, then drops the last stretch onto the table
+  if (world.lost > 5 && world.pyr) { if (!copies.length) reroot(world.pyr); else { const M = mul([1, 0, tw*2, 0, 1, 0, 0, 0, 1], world.M); world.keys.push(makeKey(world.pyr, M, world.gain)); world.k = world.keys.length - 1; world.M = M; world.Mi = inv(M); world.lost = 0; world.since = 0; plateClear = true; } world.see = 1; }
+  const c = clip, w = ap(world.Mi, x, y); let wy = w[1], s = 1; for (let i = 0; i < 4; i++) { s = depthScale(c, wy); wy = w[1] + c.side*c.ws*s*c.box[3]*(G.src === 'touch' ? .5 : .74); }
+  const o = place(c, w[0] + (c.bu - c.box[0] - c.box[2]/2)*c.side*c.ws*s, wy, s, mixFlip && Math.random() < .5); Object.assign(o, { t: 0, lift: 1, glow: 1, px: w[0], py: w[1], n: pasted++ }); copies.push(o); spark = 1; badge.kick = 1; snd.out(o); ui();
+  if (copies.length === 1) say('つまんではなすたびに貼れます。\n貼った物は、つまんで引くと動かせます。', 6000);
+}
+function ui(){ $('undo').disabled = $('clear').disabled = !copies.length; }
+
+/* ================================================================ sound: soft, no clicks */
+let AC = null, recDest = null, out = null, wet = null, air = null, airF = null, sndOn = true;
+function initAudio(){
+  AC = new (window.AudioContext || window.webkitAudioContext)(); out = AC.createGain(); out.gain.value = .8; const cp = AC.createDynamicsCompressor(); cp.threshold.value = -16; out.connect(cp); cp.connect(AC.destination);
+  recDest = AC.createMediaStreamDestination(); cp.connect(recDest);
+  const len = AC.sampleRate*1.6 | 0, ir = AC.createBuffer(2, len, AC.sampleRate); for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); let l = 0; for (let i = 0; i < len; i++) { l += ((Math.random()*2 - 1) - l)*.35; d[i] = l*Math.pow(1 - i/len, 3.2); } }
+  const cv2 = AC.createConvolver(); cv2.buffer = ir; wet = AC.createGain(); wet.gain.value = .5; wet.connect(cv2); cv2.connect(out);
+  const nb = AC.createBuffer(1, AC.sampleRate*2, AC.sampleRate), nd = nb.getChannelData(0); for (let i = 0; i < nd.length; i++) nd[i] = Math.random()*2 - 1; const ns = AC.createBufferSource(); ns.buffer = nb; ns.loop = true; airF = AC.createBiquadFilter(); airF.type = 'bandpass'; airF.Q.value = 1.6; airF.frequency.value = 500; air = AC.createGain(); air.gain.value = 0; ns.connect(airF); airF.connect(air); air.connect(out); air.connect(wet); ns.start();
+}
+function tone(f, dur, vol, o = {}){ if (!AC || !sndOn) return; const t = AC.currentTime + (o.at || 0), g = AC.createGain(), a = AC.createOscillator(), pn = AC.createStereoPanner ? AC.createStereoPanner() : null; a.type = o.type || 'sine'; a.frequency.setValueAtTime(o.from || f, t); if (o.from) a.frequency.exponentialRampToValueAtTime(f, t + (o.glide || .12));
+  g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol, t + (o.att || .012)); g.gain.exponentialRampToValueAtTime(.0004, t + dur); a.connect(g); if (pn) { pn.pan.value = clamp(o.pan || 0, -.8, .8); g.connect(pn); pn.connect(out); pn.connect(wet); } else { g.connect(out); g.connect(wet); } a.start(t); a.stop(t + dur + .05); }
+const PENTA = [0, 2, 4, 7, 9, 12, 14, 16, 19, 21], nf = n => 293.66*2**(PENTA[n % 10]/12), panOf = o => (toScr(...ap(world.M, o.wx, o.wy))[0] - .5)*1.4;
+const snd = {
+  frame: on => { if (air) air.gain.setTargetAtTime(on && sndOn ? .035 : 0, AC.currentTime, on ? .12 : .09); }, size: s => { if (air) airF.frequency.setTargetAtTime(420 + s*1500, AC.currentTime, .08); },
+  lock: () => { tone(587.33, .7, .07, { att: .03 }); tone(880, .9, .05, { at: .09, att: .03 }); }, done: () => { tone(880, .8, .07); tone(1174.66, 1.1, .055, { at: .1 }); tone(1760, .9, .018, { at: .1 }); },
+  out: o => tone(nf(o.n)*2, .4, .05, { from: nf(o.n)*.9, glide: .16, att: .03, pan: panOf(o) }), land: o => { const f = nf(o.n || 0), p = panOf(o); tone(f, .9, .15, { pan: p }); tone(f*3.01, .28, .03, { pan: p }); tone(74, .3, .2, { from: 130, glide: .08, pan: p }); }, lift: () => tone(440, .35, .05, { from: 330, att: .03 }), gone: () => tone(196, .5, .07, { from: 392, glide: .3, att: .03 }),
+};
+
+/* ================================================================ drawing */
+const toClip = (x, y) => { let u = x/tw, v = y/th; if (mir) u = 1 - u; return [((u - .5)/csx)*2, -((v - .5)/csy)*2]; };
+const toScr = (x, y) => { const c = toClip(x, y); return [c[0]*.5 + .5, .5 - c[1]*.5]; };
+const toT = (sx, sy) => { let u = (sx - .5)*csx + .5; if (mir) u = 1 - u; return [u*tw, ((sy - .5)*csy + .5)*th]; };
+const pxk = () => W/(csx*tw);                                               // screen pixels per T unit
+function quad(c){ for (let i = 0; i < 4; i++) { sprData[i*4] = c[i][0]; sprData[i*4 + 1] = c[i][1]; sprData[i*4 + 2] = i & 1; sprData[i*4 + 3] = i >> 1; } gl.bindVertexArray(sprVAO); gl.bindBuffer(gl.ARRAY_BUFFER, sprBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, sprData); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); }
+const pxQuad = (cx, cy, hw, hh, rot = 0) => { const a = Math.cos(rot), b = Math.sin(rot), f = (x, y) => [(cx + a*x - b*y)/W*2 - 1, 1 - (cy + b*x + a*y)/H*2]; quad([f(-hw, -hh), f(hw, -hh), f(-hw, hh), f(hw, hh)]); };
+const camU = pr => { bindT(pr, 'uCam', camTex, 0); gl.uniform2f(pr.u('uRes'), W, H); gl.uniform2f(pr.u('uCS'), csx, csy); gl.uniform1f(pr.u('uMir'), mir ? 1 : 0); };
+function sprite(o, ps, k){ const c = o.clip, pr = P.spr; gl.useProgram(pr.p); bindT(pr, 'uCol', c.col, 0); bindT(pr, 'uFg', c.fg, 1); bindT(pr, 'uMsk', c.msk, 2);
+  gl.uniform1f(pr.u('uA'), k.a ?? 1); gl.uniform1f(pr.u('uBase'), k.base ?? 1); gl.uniform1f(pr.u('uGlow'), k.glow || 0); gl.uniform1f(pr.u('uFill'), k.fill || 0); gl.uniform1f(pr.u('uFillA'), k.fillA || 0); gl.uniform1f(pr.u('uGhost'), k.ghost || 0);
+  gl.uniform1f(pr.u('uS'), ps.k*pxk()/N); gl.uniform1f(pr.u('uW'), 2.5*D); gl.uniform1f(pr.u('uGain'), clamp(world.gain/c.gain, .5, 1.8)); gl.uniform4fv(pr.u('uBox'), c.box);
+  quad([[0, 0], [1, 0], [0, 1], [1, 1]].map(([u, v]) => toClip(...local(o, ps, u, v)))); }
+function shadow(o, ps, a){ if (a < .01) return; const pr = P.shd, w = Math.max(o.clip.bwid, o.clip.box[2]*.55)*ps.k*.98, h = w*.36; gl.useProgram(pr.p); gl.uniform1f(pr.u('uA'), a); quad([[-w, -h], [w, -h], [-w, h], [w, h]].map(([x, y]) => toClip(ps.x + x + w*.05, ps.y - w*.1 + y))); }
+function ring(o, t){ const ps = pose(o), pr = P.ring, w = Math.max(o.clip.bwid, o.clip.box[2]*.6)*ps.k*.86*1.35, h = w*.36; gl.useProgram(pr.p); gl.uniform1f(pr.u('uT'), t); quad([[-w, -h], [w, -h], [-w, h], [w, h]].map(([x, y]) => toClip(ps.x + x, ps.y - w*.04 + y))); }
+function frameBox(r, a, ga){ const p = toScr(r.x, r.y), q = toScr(r.x + r.w, r.y + r.h), x0 = Math.min(p[0], q[0])*W, x1 = Math.max(p[0], q[0])*W, y0 = Math.min(p[1], q[1])*H, y1 = Math.max(p[1], q[1])*H, w = x1 - x0, h = y1 - y0, M = 14*D, pr = P.marq; if (w < 3 || h < 3) return; gl.useProgram(pr.p); camU(pr); gl.uniform2f(pr.u('uSize'), w, h); gl.uniform1f(pr.u('uA'), a); gl.uniform1f(pr.u('uGlassA'), ga); gl.uniform1f(pr.u('uD'), D); pxQuad((x0 + x1)/2, (y0 + y1)/2, w/2 + M, h/2 + M); }
+function icons(){ const S = 128, mk = f => { const c = document.createElement('canvas'); c.width = c.height = S; const g = c.getContext('2d'); g.lineCap = g.lineJoin = 'round'; f(g); const t = tex(true); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false); gl.generateMipmap(gl.TEXTURE_2D); return t; };
+  const disc = (g, rim) => { g.fillStyle = 'rgba(32,38,42,.86)'; g.beginPath(); g.arc(64, 64, 54, 0, 7); g.fill(); if (rim) { g.strokeStyle = 'rgba(255,255,255,.92)'; g.lineWidth = 5; g.stroke(); } };
+  return { disc: mk(g => disc(g)), arc: mk(g => { g.strokeStyle = '#fff'; g.lineWidth = 9; g.beginPath(); g.arc(64, 64, 26, -1.5, 2.6); g.stroke(); }), check: mk(g => { disc(g, true); g.strokeStyle = '#fff'; g.lineWidth = 10; g.beginPath(); g.moveTo(43, 66); g.lineTo(58, 81); g.lineTo(87, 49); g.stroke(); }),
+    copy: mk(g => { disc(g, true); g.strokeStyle = '#fff'; g.lineWidth = 7; g.beginPath(); g.roundRect ? g.roundRect(53, 40, 34, 42, 6) : g.rect(53, 40, 34, 42); g.stroke(); g.beginPath(); g.moveTo(44, 53); g.lineTo(41, 53); g.arcTo(39, 53, 39, 57, 6); g.lineTo(39, 88); g.arcTo(39, 94, 45, 94, 6); g.lineTo(69, 94); g.arcTo(73, 94, 73, 91, 6); g.stroke(); }) }; }
+const IC = icons();
+const icon = (t, x, y, r, a, rot) => { if (a < .01) return; const pr = P.icon; gl.useProgram(pr.p); bindT(pr, 'uT', t, 0); gl.uniform1f(pr.u('uA'), a); pxQuad(x, y, r, r, rot); };
+
+let plateA = null, plateB = null, plateClear = true, matA = null, matB = null;
+const m3 = m => [m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]];
+function buffers(){ const mw = tw > th ? 480 : 270, mh = Math.round(mw*th/tw), pw = tw > th ? 1024 : 576, ph = Math.round(pw*th/tw); if (matA && matA.w === mw && matA.h === mh) return; [plateA, plateB, matA, matB].forEach(drop); plateA = target(pw, ph); plateB = target(pw, ph); matA = target(mw, mh); matB = target(mw, mh); }
+let handA = 0;
+function offscreen(now){
+  buffers(); gl.disable(gl.BLEND); const recent = hand.p && now - hand.seen < 450;
+  if (plateClear) { plateClear = false; for (const t of [plateA, plateB]) { gl.bindFramebuffer(gl.FRAMEBUFFER, t.f); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); } }
+  if (!world.lost) { const pr = P.plate; gl.useProgram(pr.p); bindT(pr, 'uCam', camTex, 0); bindT(pr, 'uPrev', plateA.t, 1); bindT(pr, 'uPri', priTex, 2); gl.uniformMatrix3fv(pr.u('uH'), false, m3(world.M)); gl.uniform2f(pr.u('uT'), tw, th); gl.uniform1f(pr.u('uRate'), .07); gl.uniform1f(pr.u('uGain'), 1/world.gain); gl.uniform1f(pr.u('uHand'), recent ? 1 : 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, plateB.f); gl.viewport(0, 0, plateB.w, plateB.h); fullTri(); [plateA, plateB] = [plateB, plateA]; }
+  if (recent) { let pr = P.mat; gl.useProgram(pr.p); bindT(pr, 'uCam', camTex, 0); bindT(pr, 'uPlate', plateA.t, 1); bindT(pr, 'uPri', priTex, 2); gl.uniformMatrix3fv(pr.u('uHi'), false, m3(world.Mi)); gl.uniform2f(pr.u('uT'), tw, th); gl.uniform3fv(pr.u('uSk'), hand.skin.map(v => v/world.gain)); gl.uniform1f(pr.u('uGain'), 1/world.gain);
+    gl.viewport(0, 0, matA.w, matA.h); gl.bindFramebuffer(gl.FRAMEBUFFER, matA.f); fullTri();
+    pr = P.bil; gl.useProgram(pr.p); for (const s of [1, 2.2, 1]) { gl.bindFramebuffer(gl.FRAMEBUFFER, matB.f); bindT(pr, 'uM', matA.t, 1); bindT(pr, 'uCam', camTex, 0); gl.uniform2f(pr.u('uPx'), s/matA.w, s/matA.h); fullTri(); [matA, matB] = [matB, matA]; } }
+}
+function watchSources(){ if (world.n % 6 || world.lost || !clips.length) return; const d = world.pix, g = world.gain; for (const c of clips) { let e = 0, n = 0; for (const p of c.probe) { const q = ap(world.M, p[0], p[1]), x = Math.round(q[0]), y = Math.round(q[1]); if (x < 1 || y < 1 || x > tw - 2 || y > th - 2 || nearHand(x, y, 1.2)) continue; const i = (y*tw + x)*4, k = c.gain/g; e += Math.min(80, Math.abs(d[i]*k - p[2]) + Math.abs(d[i + 1]*k - p[3]) + Math.abs(d[i + 2]*k - p[4])); n++; } if (n > 14) c.miss = clamp(c.miss + (e/n > 62 ? .2 : -.2), 0, 1); } }
+
+function step(dt, now){
+  // the hand as a pointer: closed below .24, open again above .37; while it opens the point stays where it was
+  if (handOn && (hand.on || now - hand.seen < 380)) { if (hand.on) { if (G.mode === 'idle' && hand.ratio < .24 && hand.armed) { hand.armed = false; down('hand', hand.x, hand.y); } else if (G.src === 'hand' && G.mode !== 'idle') { if (hand.ratio < .3) move(hand.x, hand.y); if (hand.ratio > .37) up(false); } if (hand.ratio > .37) hand.armed = true; } }
+  else if (G.src === 'hand' && G.mode !== 'idle') up(G.mode === 'marq');
+  if (G.mode === 'marq') { G.a = Math.min(1, G.a + dt*9); const r = rectNow(); snd.size(clamp((r.w + r.h)/(tw + th), 0, 1)); }
+  if (G.mode === 'move' && copies.includes(G.o)) { const o = G.o, w = ap(world.Mi, G.x + G.gx, G.y + G.gy); o.wx = lerp(o.wx, w[0], Math.min(1, dt*18)); o.wy = lerp(o.wy, w[1], Math.min(1, dt*18)); o.s = depthScale(o.clip, o.wy); o.lift = lerp(o.lift, .35, Math.min(1, dt*10)); o.glow = lerp(o.glow, 1, Math.min(1, dt*10)); }
+  for (const o of copies) { const t0 = o.t; o.t += dt; if (!world.lost) settle(o); if (G.mode === 'move' && G.o === o) continue; if (o.t < .24) o.lift = 1; else if (o.t < .4) o.lift = 1 - ((o.t - .24)/.16)**2; else { o.lift = Math.max(0, o.lift - dt*6); if (t0 < .4) { rings.push({ o, t: 0 }); snd.land(o); } o.glow = Math.max(0, o.glow - dt*2.1); } }
+  for (let i = rings.length - 1; i >= 0; i--) { rings[i].t += dt/.62; if (rings[i].t > 1 || !copies.includes(rings[i].o)) rings.splice(i, 1); }
+  for (let i = fades.length - 1; i >= 0; i--) { fades[i].t += dt/.22; if (fades[i].t > 1) fades.splice(i, 1); }
+  const pinching = G.src === 'hand' && G.mode === 'down' && clip && !busy; spark = pinching ? Math.min(1, spark + dt*8) : Math.max(0, spark - dt*4);
+  // the badge: turning, done, copy, then off to the fingertips
+  if (busy && busy.ph !== 'look') { const b = busy; b.t += dt; settle(b.o); b.fit = sst(0, .34, b.t); if (b.ph === 'fit' && b.t > .95) { b.ph = 'done'; badge.st = 'check'; badge.t = 0; clip = b.clip; snd.done(); } if (b.ph === 'done' && b.t > 1.85) { busy = null; freeClips(); badge.st = 'go'; badge.t = 0; badge.hx = badge.x; badge.hy = badge.y; if (!copies.length) say('別の場所で、つまんではなすと貼れます。', 7000); } if (b.ph === 'done' && badge.t > .42 && badge.st === 'check') { badge.st = 'copy'; badge.t = 0; } }
+  else if (busy) busy.t += dt;
+  world.see = lerp(world.see, world.lost > 7 && copies.length ? 0 : 1, Math.min(1, dt*7));
+  badge.t += dt; badge.kick = Math.max(0, (badge.kick || 0) - dt*5);
+  if (badge.st !== 'none') badge.a = Math.min(1, badge.a + dt*7);
+}
+
+function render(now){
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H); gl.disable(gl.BLEND); gl.useProgram(P.cam.p); camU(P.cam); fullTri();
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  // far to near: what was pasted, and the real things it was copied from
+  const held = G.mode === 'move' ? G.o : null, list = copies.filter(o => o.t >= .4 && o !== held).map(o => ({ o, y: o.wy })); for (const c of clips) if (!c.srcGone && c.miss < .6 && list.length) list.push({ o: c.src, y: c.src.wy, live: true }); list.sort((a, b) => a.y - b.y);
+  const lum = o => .95*shade;
+  for (const { o } of rings) { const r = rings.find(q => q.o === o); ring(o, r.t); }
+  for (const { o, live } of list) { const ps = pose(o); if (live) { if (world.see < .5) continue; settle(o); gl.useProgram(P.occ.p); camU(P.occ); bindT(P.occ, 'uMsk', o.clip.msk, 1); quad([[0, 0], [1, 0], [0, 1], [1, 1]].map(([u, v]) => toClip(...local(o, ps, u, v)))); continue; } shadow(o, ps, lum(o)*(1 - o.lift*.6)*world.see); sprite(o, ps, { a: world.see, glow: o.glow*.9*world.see, ghost: o.glow*.35 }); }
+  if (busy) { const b = busy, r0 = srect(b.w); if (b.ph === 'look') frameBox(r0, 1, 1 - .12*Math.sin(b.t*9)); else { const bx = boxOf(b.o), pad = .035*Math.min(tw, th), f = { x: bx.x - pad, y: bx.y - pad, w: bx.w + 2*pad, h: bx.h + 2*pad }, k = b.fit, fr = { x: lerp(r0.x, f.x, k), y: lerp(r0.y, f.y, k), w: lerp(r0.w, f.w, k), h: lerp(r0.h, f.h, k) }, fa = 1 - sst(.75, .98, b.t);
+      if (fa > .01) frameBox(fr, fa, fa*(1 - .55*k)); sprite(b.o, pose(b.o), { base: 0, glow: sst(.2, .4, b.t)*(1 - sst(1.45, 1.85, b.t)), fill: sst(.36, .86, b.t), fillA: 1 - sst(.98, 1.35, b.t) });
+      const s = toScr(f.x, f.y); badge.bx = (mir ? toScr(f.x + f.w, f.y)[0] : s[0])*W; badge.by = s[1]*H; } }
+  for (const f of fades) frameBox(f.r, 1 - f.t, 1 - f.t);
+  if (G.mode === 'marq') frameBox(rectNow(), G.a, 1);
+  for (const o of copies) if (o.t < .4 || o === held) { const ps = pose(o); let p = ps; const lift = o.lift*o.clip.box[3]*ps.k*.24;
+    if (o !== held && o.t < .24) { const k = 1 - (1 - o.t/.24)**3, a = ap(world.M, o.px, o.py), top = { x: ps.x, y: ps.y - lift }, mid = o.clip.box[3]*ps.k*.5; p = { x: lerp(a[0], top.x, k), y: lerp(a[1], top.y - mid, k) + mid*k, k: ps.k*Math.max(.02, k), r: ps.r }; } else p = { ...ps, y: ps.y - lift };
+    shadow(o, ps, lum(o)*(1 - o.lift)*.9 + (o === held ? .12*shade : 0)); sprite(o, p, { glow: 1, ghost: o === held ? .4 : 1 - sst(.24, .42, o.t)*.5 }); }
+  const recent = hand.p && now - hand.seen < 420 && handOn; if (recent && (copies.length || busy || fades.length || G.mode === 'marq')) { gl.useProgram(P.hand.p); camU(P.hand); bindT(P.hand, 'uM', matA.t, 1); fullTri(); }
+  if (spark > .01) { const s = toScr(hand.x, hand.y); gl.useProgram(P.dot.p); gl.uniform1f(P.dot.u('uA'), spark); const r = hand.palm*pxk()*.5; pxQuad(s[0]*W, s[1]*H, r, r); }
+  drawBadge(recent);
+}
+function drawBadge(recent){
+  if (badge.st === 'none') return; const R = 15*D*1.18; let x = badge.bx, y = badge.by, s = 1;
+  if (badge.st === 'go') { let tx = .5*W, ty = H - 104*D; if (recent) { const p = hand.p, a = toScr((p[4][0] + p[8][0])/2 - (p[5][0] - p[8][0])*.12, (p[4][1] + p[8][1])/2); tx = a[0]*W; ty = a[1]*H; const d = Math.hypot(p[4][0] - p[8][0], p[4][1] - p[8][1])*pxk(); s = clamp(d/(R*2.6), .55, .86); }
+    const k = Math.min(1, badge.t < .5 ? .1 + badge.t*.3 : .34); badge.x = lerp(badge.x, tx, k); badge.y = lerp(badge.y, ty, k); x = badge.x; y = badge.y; if (!recent) s = .86; if ((recent && (G.mode !== 'idle' || hand.ratio < .3)) || (!recent && badge.t > 1.3)) badge.hide = Math.min(1, (badge.hide || 0) + .25); else badge.hide = Math.max(0, (badge.hide || 0) - .2); s = badge.s = lerp(badge.s, s, .25); }
+  else { badge.x = x; badge.y = y; badge.hide = 0; badge.s = 1; }
+  x = clamp(x, R + 4, W - R - 4); y = clamp(y, R + 4, H - R - 4); const pop = badge.st === 'spin' ? 1 : badge.st === 'go' ? 1 : 1 + .22*Math.exp(-badge.t*9)*Math.cos(badge.t*18), a = badge.a*(1 - (badge.hide || 0)), r = R*s*pop;
+  if (badge.st === 'spin') { icon(IC.disc, x, y, r, a*.8, 0); icon(IC.arc, x, y, r, a, T*7.5); } else icon(badge.st === 'check' ? IC.check : IC.copy, x, y, r, a, 0);
+}
+
+let last = performance.now(), shotReq = false;
+function frame(now){
+  requestAnimationFrame(frame); const dt = clamp((now - last)/1000, .001, .05); last = now; T += dt; resize(); view();
+  if (camOK && vid.readyState >= 2 && vid.videoWidth && vid.currentTime !== lastCamT) { lastCamT = vid.currentTime; gl.bindTexture(gl.TEXTURE_2D, camTex); try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, vid); gl.generateMipmap(gl.TEXTURE_2D); } catch (e) {}
+    detectHand(now); track(); watchSources(); offscreen(now); frames++; }
+  step(dt, now); render(now); if (shotReq) { shotReq = false; saveShot(); }
+}
+
+/* ================================================================ controls */
+const pick = f => { facing = f; $('cOut').setAttribute('aria-pressed', f === 'environment'); $('cIn').setAttribute('aria-pressed', f === 'user'); };
+$('cOut').onclick = () => pick('environment'); $('cIn').onclick = () => pick('user');
+$('go').onclick = async () => { $('go').disabled = true; $('err').textContent = '';
+  try { initAudio(); if (AC.state === 'suspended') AC.resume().catch(() => {}); } catch (e) { console.warn(e); }
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  $('start').style.display = 'none'; document.body.classList.add('live'); if (!V && !modelFailed) { say('手と物を見わける準備をしています…'); initModels(); } };
+$('flip').onclick = async () => { const prev = facing; facing = facing === 'user' ? 'environment' : 'user'; try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); } lastCamT = -1; hand.p = null; G.mode = 'idle'; world.keys = []; dropScene(); };
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+$('undo').onclick = () => { copies.pop(); freeClips(); snd.gone(); ui(); };
+$('clear').onclick = () => { copies = []; freeClips(); snd.gone(); ui(); };
+$('bHand').onclick = e => { handOn = !handOn; if (!handOn) { hand.on = false; hand.p = null; } e.currentTarget.textContent = '手でつまむ：' + (handOn ? '入' : '切'); };
+$('bSnd').onclick = e => { sndOn = !sndOn; e.currentTarget.textContent = '音：' + (sndOn ? '入' : '切'); };
+$('bFlip').onclick = e => { mixFlip = !mixFlip; e.currentTarget.textContent = '向きをまぜる：' + (mixFlip ? '入' : '切'); };
+$('persp').oninput = e => { persp = +e.target.value; for (const o of copies) o.s = depthScale(o.clip, o.wy); }; $('shade').oninput = e => { shade = +e.target.value; };
+let pid = null; const ptT = e => { const r = cv.getBoundingClientRect(); return toT((e.clientX - r.left)/r.width, (e.clientY - r.top)/r.height); };
+cv.addEventListener('pointerdown', e => { if (!$('panel').classList.contains('hide')) { $('panel').classList.add('hide'); return; } if (pid !== null || !camOK) return; if (G.mode !== 'idle' && G.src === 'hand') up(true); pid = e.pointerId; try { cv.setPointerCapture(pid); } catch (x) {} down('touch', ...ptT(e)); });
+cv.addEventListener('pointermove', e => { if (e.pointerId === pid && G.src === 'touch') move(...ptT(e)); });
+const pend = c => e => { if (e.pointerId !== pid) return; pid = null; if (G.src === 'touch' && G.mode !== 'idle') { if (!c) move(...ptT(e)); up(c); } }; cv.addEventListener('pointerup', pend(false)); cv.addEventListener('pointercancel', pend(true));
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){ try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'kopipe_' + Date.now() + '.png'; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); } catch (e) { say('保存できませんでした', 2000); } }
+let mr = null, chunks = [];
+$('rec').onclick = e => { const b = e.currentTarget; if (mr && mr.state === 'recording') { mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder) { say('このブラウザでは録画できません', 3000); return; }
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks()); const types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'], mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(new MediaStream(tracks), mt ? { mimeType: mt } : {}); } catch (err) { say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = []; r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC'; const type = r.mimeType || mt || 'video/mp4', a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'kopipe_' + Date.now() + '.' + (type.includes('mp4') ? 'mp4' : 'webm'); document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ 停止'; };
+window.__kopipe = { force: f => { forced = f; }, state: () => ({ frames, hl: !!hl, segm: !!segm, modelFailed, segFailed, facing, hand: hand.on, ratio: +hand.ratio.toFixed(2), mode: G.mode, busy: busy && busy.ph, clip: clip ? { box: clip.box.map(v => +v.toFixed(2)), side: +clip.side.toFixed(1), score: +clip.score.toFixed(2), miss: clip.miss } : null, copies: copies.length, q: +world.q.toFixed(2), lost: world.lost, keys: world.keys.length, pts: world.keys[0] ? world.keys[0].pts.length : 0, badge: badge.st, gain: +world.gain.toFixed(2) }),
+  world, map: (x, y) => ap(world.M, x, y), copies: () => copies.map(o => { const p = pose(o); return [p.x/tw, p.y/th, p.k]; }), T: () => [tw, th] };
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
