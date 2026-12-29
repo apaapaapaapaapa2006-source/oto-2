@@ -1,0 +1,1187 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#e9e7e2">
+<title>SHIZUKU ─ 黒い涙</title>
+<meta name="description" content="白いスタジオで、あなたの目から黒い涙が流れる。顔の形に沿って頬をつたい、首を振れば白い壁に飛び散り、指でぬぐえば頬に伸びる。">
+<!--
+  SHIZUKU 雫 ─ 黒い涙（エフェクト）
+
+  REFERENCE  ビリー・アイリッシュ「when the party's over」の MV（2018、監督カルロス・ロペス・エストラーダ）。
+             白いホリゾントの前の、色の抜けた青白い顔。目から黒い液体があふれ、頬をつたって顎から落ち、最後には顔じゅうを
+             覆う。追いかけた細部：涙は下まぶたの中ほどから出て、鼻の横・頬のふくらみ・ほうれい線のくぼみと、顔の形に沿って
+             曲がりながら流れる／先に濡れた筋を後の涙がたどって太くなる／流れの先端はぷっくりふくらみ、通った跡は艶のある
+             細い筋になり、乾くとつやの消えた汚れになる／顎の下や鼻先の「下を向いた面」で溜まって滴になって落ちる／
+             黒い液体には大きなソフトボックスの白い映り込みがくっきり乗る／背景は影の薄い白一色で、人だけが浮く。
+  ONE LINE   「白いホリゾントに青白いあなたが立ち、両目から黒い涙が頬の形に沿って流れ落ちる。首を振ると黒い飛沫が白い壁に
+              散って垂れ、指でぬぐうと頬に黒い筋が伸びる」
+  LAYERS     1 黒い涙（主役）。下まぶたから出た滴が、MediaPipe の正準顔メッシュの上を、頭の傾きから求めた重力の「顔の面に沿った
+               成分」で流れる。濡れた筋をたどり、肌の細かな凹凸で蛇行し、先端がふくらみ、筋は乾いてつやの消えた汚れになる
+             2 まばたき。まばたきするとその目から涙があふれ、ウインクなら片目だけ。目を閉じつづけるとまぶたの際に溜まり、
+               開けた瞬間にどっと流れる
+             3 首を振る。頬の滴が慣性で顔を離れ、白い壁に飛沫として散り、壁を伝って垂れる。壁の飛沫は残りつづける（痕跡）
+             4 顎と鼻先の下を向いた面で滴になって落ち、胸に当たって服を伝う。服の染みは体についてくる
+             5 指でぬぐう。人差し指と中指で頬をなでると黒が伸びて汚れになり、指先が黒く濡れて滴る
+             6 四つの液体とスタジオ：INK（白いホリゾントに墨）・GOLD（黒いスタジオに溶けた金）・MERCURY（灰色の部屋に水銀、
+               映り込みにカメラの像が流れる）・MILK（炭色の部屋に白い乳）。肌の色の抜き方・コントラスト・影もそれぞれ
+  SWITCH     素のカメラ → 涙：上からホリゾントの紙が降りてきて、紙の縁が通ったところから色が抜けて背景が白く消える。
+             紙が目を越えると、まぶたの際に最初の涙がふくらむ。涙 → カメラ：紙が上へ巻き上がって元の部屋に戻る
+  PALETTE    INK 紙 #eeede9 ／ 墨 #030304     GOLD 紙 #0d0c0b ／ 金 F0 (1.00, .71, .29)
+             MERCURY 紙 #b4b8bd ／ 水銀 F0 (.86, .88, .90)     MILK 紙 #19191b ／ 乳 #f2f0ea
+  TYPE       Instrument Serif（題字、イタリック）・IBM Plex Mono（小さな英字）・Shippori Mincho（日本語）
+  MOTION     涙はゆっくり（秒に数センチ）。紙の降りる切り替えだけが速い。UI は細く小さく、映像に譲る
+  TECH       WebGL2。FaceLandmarker の 468 点をそのまま三角形メッシュとして描き、涙は正準メッシュの xy 平面上の格子（144×160）で
+             計算してテクスチャとして貼る（だから涙は肌に貼りついて、顔が動いても回ってもずれない）。重力は顔の三軸から顔の
+             座標へ写し、格子ごとの正準法線で面に沿う成分を取る。飛沫と滴は画面の空間、壁と服の染みはそれぞれの格子。
+             ImageSegmenter で人を切り抜き、HandLandmarker の指先を顔のメッシュへ逆写像してぬぐう。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=IBM+Plex+Mono:wght@300;400&family=Shippori+Mincho:wght@400;500&display=swap">
+<style>
+  :root{--bg:#e9e7e2;--ink:#111112;--dim:rgba(17,17,18,.52);--line:rgba(17,17,18,.18);--pill:rgba(250,249,246,.62);--acc:#111112;--accTxt:#f4f2ee}
+  body.dk{--ink:#efece6;--dim:rgba(239,236,230,.52);--line:rgba(239,236,230,.18);--pill:rgba(10,10,11,.55);--acc:#efece6;--accTxt:#0d0d0e}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:#0b0b0c;color:var(--ink);overflow:hidden;font-family:"Shippori Mincho","Hiragino Mincho ProN",serif;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #cv{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  #brand{position:fixed;left:calc(env(safe-area-inset-left) + 20px);top:calc(env(safe-area-inset-top) + 12px);pointer-events:none;z-index:2;line-height:1;
+    font-family:"Instrument Serif",serif;font-style:italic;font-size:30px;letter-spacing:.04em;color:var(--ink);transition:color .6s}
+  #brand small{display:block;margin-top:6px;font-family:"IBM Plex Mono",monospace;font-style:normal;font-weight:300;font-size:9px;letter-spacing:.32em;color:var(--dim)}
+  #status{position:fixed;left:calc(env(safe-area-inset-left) + 20px);top:calc(env(safe-area-inset-top) + 66px);font-size:11.5px;letter-spacing:.06em;
+    pointer-events:none;white-space:pre-line;line-height:1.9;max-width:calc(100vw - 130px);z-index:2;color:var(--ink)}
+  #status:not(:empty){background:var(--pill);padding:4px 10px;border-radius:2px;-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px)}
+  .btn{appearance:none;font:inherit;font-size:11.5px;letter-spacing:.1em;color:var(--ink);background:var(--pill);border:1px solid var(--line);
+    border-radius:999px;height:38px;min-width:38px;padding:0 16px;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);white-space:nowrap}
+  .btn:active{border-color:var(--acc)}
+  .mono{font-family:"IBM Plex Mono",monospace;font-weight:300;font-size:10.5px;letter-spacing:.22em}
+  #rec.on{border-color:#c4321e;color:#fff;background:#b02d1a}
+  #fx{border-color:var(--acc)}
+  #fx.on{background:var(--acc);color:var(--accTxt)}
+  .tb{position:fixed;right:calc(env(safe-area-inset-right) + 14px);z-index:3;display:none}
+  .live .tb{display:block}
+  #gear{top:calc(env(safe-area-inset-top) + 12px);padding:0;font-size:15px}
+  #flip{top:calc(env(safe-area-inset-top) + 58px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:7px;align-items:center;z-index:3;
+    padding:14px 10px calc(env(safe-area-inset-bottom) + 18px);pointer-events:none;flex-wrap:wrap}
+  .live #bar{display:flex}
+  #bar .btn{pointer-events:auto}
+  #shot{width:44px;height:44px;padding:0;position:relative}
+  #shot::after{content:"";position:absolute;inset:12px;border-radius:50%;border:1px solid var(--ink)}
+  #look{min-width:96px}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 14px);top:calc(env(safe-area-inset-top) + 106px);z-index:3;width:min(292px,calc(100vw - 28px));
+    padding:14px 16px;border:1px solid var(--line);border-radius:8px;background:var(--pill);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);
+    display:flex;flex-direction:column;gap:10px;transition:opacity .25s}
+  #panel.hide{opacity:0;pointer-events:none}
+  .sl{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px;color:var(--ink)}
+  .sl input{width:146px;accent-color:var(--acc)}
+  .row{display:flex;flex-wrap:wrap;gap:7px}
+  .row .btn{height:31px;font-size:10.5px;padding:0 12px;letter-spacing:.06em}
+  #panel .note{font-size:10.5px;line-height:1.9;color:var(--dim)}
+  #start{position:fixed;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;text-align:center;
+    background:radial-gradient(ellipse 70% 60% at 50% 40%,#f4f3ef,#dcdad4 80%);color:#111112}
+  #start canvas{width:clamp(110px,30vw,150px);height:auto;aspect-ratio:3/4}
+  #start h1{margin:0;font-family:"Instrument Serif",serif;font-style:italic;font-weight:400;font-size:clamp(46px,13vw,76px);letter-spacing:.03em;line-height:1}
+  #start .jp{font-size:12px;letter-spacing:.7em;padding-left:.7em;color:rgba(17,17,18,.55)}
+  #start p{margin:8px 0 0;max-width:330px;font-size:13px;line-height:2.2;color:rgba(17,17,18,.8)}
+  #go{appearance:none;font:inherit;font-family:"IBM Plex Mono",monospace;font-weight:400;font-size:11.5px;letter-spacing:.55em;padding:14px 36px 14px 43px;border-radius:999px;
+    border:1px solid #111112;background:transparent;color:#111112;margin-top:10px}
+  #go:active{background:#111112;color:#f4f2ee}
+  #err{color:#a8281a;font-size:12px;line-height:1.8;max-width:340px;white-space:pre-line;min-height:1em}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<div id="brand">Shizuku<small id="sub">INK ／ 墨</small></div>
+<div id="status"></div>
+
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<div id="bar">
+  <button class="btn mono" id="look">INK</button>
+  <button class="btn" id="fx">黒い涙を流す</button>
+  <button class="btn mono" id="rec">● REC</button>
+  <button class="btn" id="shot" aria-label="いまの画面を保存"></button>
+</div>
+<div id="panel" class="hide">
+  <label class="sl">涙の量<input id="flow" type="range" min="0.2" max="3" step="0.05" value="1"></label>
+  <label class="sl">流れる速さ<input id="mob" type="range" min="0.4" max="2" step="0.05" value="1"></label>
+  <label class="sl">乾くまで<input id="dry" type="range" min="5" max="60" step="1" value="22"></label>
+  <label class="sl">飛び散りやすさ<input id="fling" type="range" min="0" max="2" step="0.05" value="1"></label>
+  <div class="row">
+    <button class="btn" id="wipeAll">ぜんぶ拭き取る</button>
+    <button class="btn" id="snd">音：あり</button>
+  </div>
+  <div class="note">まばたきで涙があふれ、目を閉じつづけると開けたときにどっと流れる。首を振ると壁へ飛び散り、指でぬぐうと頬に伸びる。画面をタップしても涙が出る。</div>
+</div>
+
+<div id="start">
+  <canvas id="logo" width="180" height="240"></canvas>
+  <h1>Shizuku</h1>
+  <div class="jp">黒い涙</div>
+  <p>白いスタジオで、あなたの目から<br>黒い涙が流れる。まばたきであふれ、<br>首を振ると壁へ飛び散り、指でぬぐうと頬に伸びる。</p>
+  <button id="go">START</button>
+  <div id="err"></div>
+</div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+const fin = Number.isFinite;
+function srand(seed){ let s = seed >>> 0; return () => ((s = (s*1664525 + 1013904223) >>> 0)/4294967296); }
+let rnd = Math.random;
+const cv = $('cv'), vid = $('vid');
+let W = 2, H2 = 2, A = 1, DPR = 1;
+let stream = null, camOK = false, facing = 'user';
+let statusT = 0;
+function say(t, ms = 4000){ const s = $('status'); s.textContent = t || ''; clearTimeout(statusT); if (t && ms) statusT = setTimeout(() => { s.textContent = ''; }, ms); }
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+
+/* ================= the canonical face (MediaPipe canonical_face_model.obj) ================= */
+const CV = new Float32Array([0,-3.41,5.98,0,-1.13,7.48,0,-2.09,6.06,-.46,.96,6.63,0,-.46,7.59,0,.37,7.24,0,2.47,5.79,-4.25,2.58,3.28,0,4.02,5.28,0,4.89,5.39,0,8.26,4.48,0,-3.71,5.86,0,-3.92,5.57,0,-3.99,5.22,0,-4.54,5.4,0,-4.75,5.53,0,-5.02,5.6,0,-5.37,5.54,0,-6.15,5.07,0,-1.5,7.11,-.42,-1.47,6.45,-7.09,5.43,.1,-2.63,2.04,3.85,-3.2,1.99,3.8,-3.78,2.04,3.65,-4.47,2.42,3.16,-2.16,2.19,3.85,-3.21,3.22,4.12,-2.67,3.21,4.09,-3.75,3.17,3.97,-4.16,3.06,3.72,-5.06,1.93,2.78,-2.27,-7.43,4.39,-4.45,2.66,3.17,-7.21,2.26,.07,-5.8,2.35,2.2,-2.84,-.72,4.43,-.71,-3.33,5.88,-.61,-3.92,5.44,-1.43,-3.5,5.5,-1.91,-3.8,5.03,-1.13,-3.97,5.19,-1.56,-4.08,4.84,-2.65,-5,4.19,-.43,-1.09,7.36,-.5,-.48,7.44,-5.25,3.88,3.36,-1.72,.97,4.56,-1.61,-.94,5.81,-1.65,-.61,5.58,-4.77,-.7,3.53,-.48,.3,7.1,-3.73,4.51,4.55,-4.59,4.3,4.05,-6.28,6.62,1.43,-1.22,4.14,5.11,-2.19,3.1,4,-3.1,-4.35,4.1,-6.72,-4.79,-1.75,-1.19,-1.31,5.74,-.73,-1.59,5.83,-2.46,-4.34,4.28,-2.2,-4.3,4.16,-4.99,4.8,3.75,-1.59,-1.26,5.46,-2.64,4.52,4.92,-2.76,5.1,5.02,-3.52,8.01,3.73,-5.6,5.72,2.72,-3.06,6.57,4.53,-5.72,4.25,2.83,-6.37,4.79,1.59,-.67,-3.69,5.74,-1.26,-3.79,5.42,-1.73,-3.95,5,-1.04,-1.46,5.66,-2.32,-4.33,4.26,-2.06,-4.48,4.52,-2.15,-4.28,4.04,-.95,-1.04,6.51,-1.47,-4.04,4.6,-1.02,-3.99,4.93,-.53,-3.99,5.14,-.77,-6.1,4.99,-.7,-5.29,5.45,-.67,-4.95,5.51,-.63,-4.7,5.45,-.58,-4.52,5.34,-1.54,-4.42,4.75,-1.62,-4.48,4.81,-1.73,-4.62,4.85,-1.84,-4.83,4.82,-2.37,-3.11,4.87,-7.54,-1.05,-2.43,0,-1.72,6.6,-1.83,-4.4,4.4,-1.93,-4.41,4.5,-.6,-2.01,5.87,-1.41,-1.71,5.24,-.66,-1.82,5.86,-2.34,.57,4.29,-3.33,.1,4.11,-1.73,-.92,5.27,-5.13,7.49,2.66,-4.54,6.32,3.68,-3.99,5.11,4.47,-2.17,-5.44,4.46,-1.4,5.01,5.32,-1.62,6.6,4.92,-1.89,8.24,4.27,-4.2,2.24,3.38,-5.73,1.41,2.43,-1.86,2.36,3.84,-4.99,3.07,3.08,-1.3,1.42,4.83,-1.31,-.67,6.42,-6.47,.94,1.69,-5.26,.95,2.97,-4.43,.72,3.52,-3.3,.86,3.87,-2.43,1.13,4.04,-1.82,1.47,4.22,-.56,2.31,5.57,-6.34,-.53,1.88,-5.59,3.21,2.69,-.24,-1.46,7.07,-1.61,.34,4.9,-7.74,2.36,-2.01,-1.39,1.85,4.45,-1.79,-.98,4.85,-4.67,2.66,3.08,-1.33,-.28,6.1,-7.27,-2.89,-2.25,-1.86,2.59,3.76,-.92,.07,6.67,-5,-6.14,1.89,-5.09,-7.18,.71,-7.16,-.81,-.07,-5.84,-5.25,.92,-6.85,3.66,.72,-2.41,-8.26,4.12,-.18,-1.69,6.57,-2.1,-.16,4.57,-6.41,2.24,1.56,-3.67,2.36,3.64,-3.18,2.29,3.78,-2.2,-4.6,4.48,-6.23,-1.94,1.66,-1.29,-9.3,4.09,-3.21,-8.53,2.8,-4.07,-7.99,1.93,0,6.55,5.03,0,-9.4,4.26,-2.72,2.32,3.78,-2.29,2.4,3.7,-2,2.5,3.69,-6.13,3.4,2.04,-2.29,2.89,3.78,-2.72,2.96,3.87,-3.18,2.96,3.88,-3.67,2.93,3.72,-4.02,2.86,3.48,-7.56,4.11,-.99,-4.02,2.48,3.44,0,-2.52,5.93,-1.78,-2.68,5.21,-1.22,-1.18,5.95,-.73,-2.54,5.82,0,3.27,5.24,-4.14,-7,2.67,-3.31,-7.66,3.38,-1.31,-8.64,4.7,-5.94,-6.22,-.63,-2,2.74,3.74,-.9,1.24,5.75,0,-8.77,4.89,-2.31,-8.97,3.61,-6.95,-2.44,-.13,-1.1,-4.46,5.12,-1.18,-4.58,5.19,-1.26,-4.79,5.24,-1.33,-5.11,5.21,-1.55,-5.82,4.76,-1.95,-4.18,4.43,-2.12,-4.14,4.56,-2.29,-4.05,4.58,-2.85,-3.67,4.48,-5.28,-2.24,2.86,-.95,1.91,5.2,-1.31,3.1,4.23,-1.78,2.86,3.88,-1.85,-4.1,4.25,-5.44,-4.03,2.11,-.77,3.18,4.86,-1.94,-6.61,4.52,0,1.06,6.77,-.52,1.58,6.15,0,1.73,6.32,-1.25,.23,5.68,0,-7.94,5.18,0,-6.99,5.15,-1,-6.93,4.98,-3.29,-5.38,3.8,-2.31,-1.57,4.59,-2.68,-6.11,4.1,-3.83,-1.54,4.14,-2.96,-2.27,4.44,-4.39,-2.68,3.64,-1.22,-7.83,4.97,-1.54,-.14,5.2,-3.88,-6.04,3.31,-3.08,-6.81,3.81,-3.75,-4.5,3.73,-6.09,-3.21,1.47,-4.59,-4.73,2.98,-6.58,-3.94,.07,-3.49,-3.2,4.13,-1.26,.8,5.31,-1.13,-.93,6.54,-1.44,-1.14,5.91,-.92,-.53,7,-1.76,3.53,4.33,-2.63,3.71,4.36,-3.39,3.72,4.31,-4.08,3.68,4.08,-4.62,3.47,3.65,-5.17,2.54,2.67,-7.3,.76,-.05,-4.71,1.65,3.11,-4.07,1.48,3.48,-3.27,1.47,3.73,-2.53,1.62,3.87,-1.97,1.86,3.96,-1.58,2.1,4.08,-7.66,.67,-2.44,-1.4,-1.34,5.63,-.88,.66,6.23,-.77,-.97,7.08,-.46,-1.33,6.79,-.75,-1.07,6.8,-1.24,-1.59,5.48,-.39,-1.41,6.96,-.32,-1.61,6.51,-1.64,2.56,3.86,-1.26,2.47,4.2,-1.03,2.38,4.62,-4.25,2.77,3.32,-4.53,2.91,3.34,.46,.96,6.63,4.25,2.58,3.28,.42,-1.47,6.45,7.09,5.43,.1,2.63,2.04,3.85,3.2,1.99,3.8,3.78,2.04,3.65,4.47,2.42,3.16,2.16,2.19,3.85,3.21,3.22,4.12,2.67,3.21,4.09,3.75,3.17,3.97,4.16,3.06,3.72,5.06,1.93,2.78,2.27,-7.43,4.39,4.45,2.66,3.17,7.21,2.26,.07,5.8,2.35,2.2,2.84,-.72,4.43,.71,-3.33,5.88,.61,-3.92,5.44,1.43,-3.5,5.5,1.91,-3.8,5.03,1.13,-3.97,5.19,1.56,-4.08,4.84,2.65,-5,4.19,.43,-1.09,7.36,.5,-.48,7.44,5.25,3.88,3.36,1.72,.97,4.56,1.61,-.94,5.81,1.65,-.61,5.58,4.77,-.7,3.53,.48,.3,7.1,3.73,4.51,4.55,4.59,4.3,4.05,6.28,6.62,1.43,1.22,4.14,5.11,2.19,3.1,4,3.1,-4.35,4.1,6.72,-4.79,-1.75,1.19,-1.31,5.74,.73,-1.59,5.83,2.46,-4.34,4.28,2.2,-4.3,4.16,4.99,4.8,3.75,1.59,-1.26,5.46,2.64,4.52,4.92,2.76,5.1,5.02,3.52,8.01,3.73,5.6,5.72,2.72,3.06,6.57,4.53,5.72,4.25,2.83,6.37,4.79,1.59,.67,-3.69,5.74,1.26,-3.79,5.42,1.73,-3.95,5,1.04,-1.46,5.66,2.32,-4.33,4.26,2.06,-4.48,4.52,2.15,-4.28,4.04,.95,-1.04,6.51,1.47,-4.04,4.6,1.02,-3.99,4.93,.53,-3.99,5.14,.77,-6.1,4.99,.7,-5.29,5.45,.67,-4.95,5.51,.63,-4.7,5.45,.58,-4.52,5.34,1.54,-4.42,4.75,1.62,-4.48,4.81,1.73,-4.62,4.85,1.84,-4.83,4.82,2.37,-3.11,4.87,7.54,-1.05,-2.43,1.83,-4.4,4.4,1.93,-4.41,4.5,.6,-2.01,5.87,1.41,-1.71,5.24,.66,-1.82,5.86,2.34,.57,4.29,3.33,.1,4.11,1.73,-.92,5.27,5.13,7.49,2.66,4.54,6.32,3.68,3.99,5.11,4.47,2.17,-5.44,4.46,1.4,5.01,5.32,1.62,6.6,4.92,1.89,8.24,4.27,4.2,2.24,3.38,5.73,1.41,2.43,1.86,2.36,3.84,4.99,3.07,3.08,1.3,1.42,4.83,1.31,-.67,6.42,6.47,.94,1.69,5.26,.95,2.97,4.43,.72,3.52,3.3,.86,3.87,2.43,1.13,4.04,1.82,1.47,4.22,.56,2.31,5.57,6.34,-.53,1.88,5.59,3.21,2.69,.24,-1.46,7.07,1.61,.34,4.9,7.74,2.36,-2.01,1.39,1.85,4.45,1.79,-.98,4.85,4.67,2.66,3.08,1.33,-.28,6.1,7.27,-2.89,-2.25,1.86,2.59,3.76,.92,.07,6.67,5,-6.14,1.89,5.09,-7.18,.71,7.16,-.81,-.07,5.84,-5.25,.92,6.85,3.66,.72,2.41,-8.26,4.12,.18,-1.69,6.57,2.1,-.16,4.57,6.41,2.24,1.56,3.67,2.36,3.64,3.18,2.29,3.78,2.2,-4.6,4.48,6.23,-1.94,1.66,1.29,-9.3,4.09,3.21,-8.53,2.8,4.07,-7.99,1.93,2.72,2.32,3.78,2.29,2.4,3.7,2,2.5,3.69,6.13,3.4,2.04,2.29,2.89,3.78,2.72,2.96,3.87,3.18,2.96,3.88,3.67,2.93,3.72,4.02,2.86,3.48,7.56,4.11,-.99,4.02,2.48,3.44,1.78,-2.68,5.21,1.22,-1.18,5.95,.73,-2.54,5.82,4.14,-7,2.67,3.31,-7.66,3.38,1.31,-8.64,4.7,5.94,-6.22,-.63,2,2.74,3.74,.9,1.24,5.75,2.31,-8.97,3.61,6.95,-2.44,-.13,1.1,-4.46,5.12,1.18,-4.58,5.19,1.26,-4.79,5.24,1.33,-5.11,5.21,1.55,-5.82,4.76,1.95,-4.18,4.43,2.12,-4.14,4.56,2.29,-4.05,4.58,2.85,-3.67,4.48,5.28,-2.24,2.86,.95,1.91,5.2,1.31,3.1,4.23,1.78,2.86,3.88,1.85,-4.1,4.25,5.44,-4.03,2.11,.77,3.18,4.86,1.94,-6.61,4.52,.52,1.58,6.15,1.25,.23,5.68,1,-6.93,4.98,3.29,-5.38,3.8,2.31,-1.57,4.59,2.68,-6.11,4.1,3.83,-1.54,4.14,2.96,-2.27,4.44,4.39,-2.68,3.64,1.22,-7.83,4.97,1.54,-.14,5.2,3.88,-6.04,3.31,3.08,-6.81,3.81,3.75,-4.5,3.73,6.09,-3.21,1.47,4.59,-4.73,2.98,6.58,-3.94,.07,3.49,-3.2,4.13,1.26,.8,5.31,1.13,-.93,6.54,1.44,-1.14,5.91,.92,-.53,7,1.76,3.53,4.33,2.63,3.71,4.36,3.39,3.72,4.31,4.08,3.68,4.08,4.62,3.47,3.65,5.17,2.54,2.67,7.3,.76,-.05,4.71,1.65,3.11,4.07,1.48,3.48,3.27,1.47,3.73,2.53,1.62,3.87,1.97,1.86,3.96,1.58,2.1,4.08,7.66,.67,-2.44,1.4,-1.34,5.63,.88,.66,6.23,.77,-.97,7.08,.46,-1.33,6.79,.75,-1.07,6.8,1.24,-1.59,5.48,.39,-1.41,6.96,.32,-1.61,6.51,1.64,2.56,3.86,1.26,2.47,4.2,1.03,2.38,4.62,4.25,2.77,3.32,4.53,2.91,3.34]);
+const TRI = new Uint16Array([173,155,133,246,33,7,382,398,362,263,466,249,308,415,324,78,95,191,356,389,264,127,34,162,368,264,389,139,162,34,267,0,302,37,72,0,11,302,0,11,0,72,349,451,350,120,121,231,452,350,451,232,231,121,267,302,269,37,39,72,303,269,302,73,72,39,357,343,350,128,121,114,277,350,343,47,114,121,350,452,357,121,128,232,453,357,452,233,232,128,299,333,297,69,67,104,332,297,333,103,104,67,175,152,396,175,171,152,377,396,152,148,152,171,381,384,382,154,155,157,398,382,384,173,157,155,280,347,330,50,101,118,348,330,347,119,118,101,269,303,270,39,40,73,304,270,303,74,73,40,9,336,151,9,151,107,337,151,336,108,107,151,344,278,360,115,131,48,279,360,278,49,48,131,262,431,418,32,194,211,424,418,431,204,211,194,304,408,270,74,40,184,409,270,408,185,184,40,272,310,407,42,183,80,415,407,310,191,80,183,322,270,410,92,186,40,409,410,270,185,40,186,347,449,348,118,119,229,450,348,449,230,229,119,434,432,430,214,210,212,422,430,432,202,212,210,313,314,18,83,18,84,17,18,314,17,84,18,307,375,306,77,76,146,291,306,375,61,146,76,259,387,260,29,30,160,388,260,387,161,160,30,286,414,384,56,157,190,398,384,414,173,190,157,418,424,406,194,182,204,335,406,424,106,204,182,367,416,364,138,135,192,434,364,416,214,192,135,391,423,327,165,98,203,358,327,423,129,203,98,298,301,284,68,54,71,251,284,301,21,71,54,4,275,5,4,5,45,281,5,275,51,45,5,254,373,253,24,23,144,374,253,373,145,144,23,320,321,307,90,77,91,375,307,321,146,91,77,280,425,411,50,187,205,427,411,425,207,205,187,421,313,200,201,200,83,18,200,313,18,83,200,335,321,406,106,182,91,405,406,321,181,91,182,405,321,404,181,180,91,320,404,321,90,91,180,17,314,16,17,16,84,315,16,314,85,84,16,425,266,426,205,206,36,423,426,266,203,36,206,369,396,400,140,176,171,377,400,396,148,171,176,391,269,322,165,92,39,270,322,269,40,39,92,417,465,413,193,189,245,464,413,465,244,245,189,257,258,386,27,159,28,385,386,258,158,28,159,260,388,467,30,247,161,466,467,388,246,161,247,248,456,419,3,196,236,399,419,456,174,236,196,333,298,332,104,103,68,284,332,298,54,68,103,285,8,417,55,193,8,168,417,8,168,8,193,340,261,346,111,117,31,448,346,261,228,31,117,285,417,441,55,221,193,413,441,417,189,193,221,327,460,326,98,97,240,328,326,460,99,240,97,277,355,329,47,100,126,371,329,355,142,126,100,309,392,438,79,218,166,439,438,392,219,166,218,381,382,256,154,26,155,341,256,382,112,155,26,360,279,420,131,198,49,429,420,279,209,49,198,365,364,379,136,150,135,394,379,364,169,135,150,355,277,437,126,217,47,343,437,277,114,47,217,443,444,282,223,52,224,283,282,444,53,224,52,281,275,363,51,134,45,440,363,275,220,45,134,431,262,395,211,170,32,369,395,262,140,32,170,337,299,338,108,109,69,297,338,299,67,69,109,335,273,321,106,91,43,375,321,273,146,43,91,348,450,349,119,120,230,451,349,450,231,230,120,467,359,342,247,113,130,446,342,359,226,130,113,282,283,334,52,105,53,293,334,283,63,53,105,250,458,462,20,242,238,461,462,458,241,238,242,276,353,300,46,70,124,383,300,353,156,124,70,325,292,324,96,95,62,308,324,292,78,62,95,283,276,293,53,63,46,300,293,276,70,46,63,447,264,345,227,116,34,372,345,264,143,34,116,352,345,346,123,117,116,340,346,345,111,116,117,1,19,274,1,44,19,354,274,19,125,19,44,248,281,456,3,236,51,363,456,281,134,51,236,425,426,427,205,207,206,436,427,426,216,206,207,380,381,252,153,22,154,256,252,381,26,154,22,391,393,269,165,39,167,267,269,393,37,167,39,199,428,200,199,200,208,421,200,428,201,208,200,330,329,266,101,36,100,371,266,329,142,100,36,422,432,273,202,43,212,287,273,432,57,212,43,290,250,328,60,99,20,462,328,250,242,20,99,258,286,385,28,158,56,384,385,286,157,56,158,342,446,353,113,124,226,265,353,446,35,226,124,257,386,259,27,29,159,387,259,386,160,159,29,430,422,431,210,211,202,424,431,422,204,202,211,445,342,276,225,46,113,353,276,342,124,113,46,424,422,335,204,106,202,273,335,422,43,202,106,306,292,307,76,77,62,325,307,292,96,62,77,366,447,352,137,123,227,345,352,447,116,227,123,302,268,303,72,73,38,271,303,268,41,38,73,371,358,266,142,36,129,423,266,358,203,129,36,327,294,460,98,240,64,455,460,294,235,64,240,294,331,278,64,48,102,279,278,331,49,102,48,303,271,304,73,74,41,272,304,271,42,41,74,427,436,434,207,214,216,432,434,436,212,216,214,304,272,408,74,184,42,407,408,272,183,42,184,394,430,395,169,170,210,431,395,430,211,210,170,395,369,378,170,149,140,400,378,369,176,140,149,296,334,299,66,69,105,333,299,334,104,105,69,417,168,351,193,122,168,6,351,168,6,168,122,280,411,352,50,123,187,376,352,411,147,187,123,319,320,325,89,96,90,307,325,320,77,90,96,285,295,336,55,107,65,296,336,295,66,65,107,404,320,403,180,179,90,319,403,320,89,90,179,330,348,329,101,100,119,349,329,348,120,119,100,334,293,333,105,104,63,298,333,293,68,63,104,323,454,366,93,137,234,447,366,454,227,234,137,16,315,15,16,15,85,316,15,315,86,85,15,429,279,358,209,129,49,331,358,279,102,49,129,15,316,14,15,14,86,317,14,316,87,86,14,8,285,9,8,9,55,336,9,285,107,55,9,329,349,277,100,47,120,350,277,349,121,120,47,252,253,380,22,153,23,374,380,253,145,23,153,402,403,318,178,88,179,319,318,403,89,179,88,351,6,419,122,196,6,197,419,6,197,6,196,324,318,325,95,96,88,319,325,318,89,88,96,397,367,365,172,136,138,364,365,367,135,138,136,288,435,397,58,172,215,367,397,435,138,215,172,438,439,344,218,115,219,278,344,439,48,219,115,271,311,272,41,42,81,310,272,311,80,81,42,5,281,195,5,195,51,248,195,281,3,51,195,273,287,375,43,146,57,291,375,287,61,57,146,396,428,175,171,175,208,199,175,428,199,208,175,268,312,271,38,41,82,311,271,312,81,82,41,444,445,283,224,53,225,276,283,445,46,225,53,254,339,373,24,144,110,390,373,339,163,110,144,295,282,296,65,66,52,334,296,282,105,52,66,346,448,347,117,118,228,449,347,448,229,228,118,454,356,447,234,227,127,264,447,356,34,127,227,336,296,337,107,108,66,299,337,296,69,66,108,151,337,10,151,10,108,338,10,337,109,108,10,278,439,294,48,64,219,455,294,439,235,219,64,407,415,292,183,62,191,308,292,415,78,191,62,358,371,429,129,209,142,355,429,371,126,142,209,345,372,340,116,111,143,265,340,372,35,143,111,388,390,466,161,246,163,249,466,390,7,163,246,352,346,280,123,50,117,347,280,346,118,117,50,295,442,282,65,52,222,443,282,442,223,222,52,19,94,354,19,125,94,370,354,94,141,94,125,295,285,442,65,222,55,441,442,285,221,55,222,419,197,248,196,3,197,195,248,197,195,197,3,359,263,255,130,25,33,249,255,263,7,33,25,275,274,440,45,220,44,457,440,274,237,44,220,300,383,301,70,71,156,368,301,383,139,156,71,417,351,465,193,245,122,412,465,351,188,122,245,466,263,467,246,247,33,359,467,263,130,33,247,389,251,368,162,139,21,301,368,251,71,21,139,374,386,380,145,153,159,385,380,386,158,159,153,379,394,378,150,149,169,395,378,394,170,169,149,351,419,412,122,188,196,399,412,419,174,196,188,426,322,436,206,216,92,410,436,322,186,92,216,387,373,388,160,161,144,390,388,373,163,144,161,393,326,164,167,164,97,2,164,326,2,97,164,354,370,461,125,241,141,462,461,370,242,141,241,0,267,164,0,164,37,393,164,267,167,37,164,11,12,302,11,72,12,268,302,12,38,12,72,386,374,387,159,160,145,373,387,374,144,145,160,12,13,268,12,38,13,312,268,13,82,13,38,293,300,298,63,68,70,301,298,300,71,70,68,340,265,261,111,31,35,446,261,265,226,35,31,380,385,381,153,154,158,384,381,385,157,158,154,280,330,425,50,205,101,266,425,330,36,101,205,423,391,426,203,206,165,322,426,391,92,165,206,429,355,420,209,198,126,437,420,355,217,126,198,391,327,393,165,167,98,326,393,327,97,98,167,457,438,440,237,220,218,344,440,438,115,218,220,382,362,341,155,112,133,463,341,362,243,133,112,457,461,459,237,239,241,458,459,461,238,241,239,434,430,364,214,135,210,394,364,430,169,210,135,414,463,398,190,173,243,362,398,463,133,243,173,262,428,369,32,140,208,396,369,428,171,208,140,457,274,461,237,241,44,354,461,274,125,44,241,316,403,317,86,87,179,402,317,403,178,179,87,315,404,316,85,86,180,403,316,404,179,180,86,314,405,315,84,85,181,404,315,405,180,181,85,313,406,314,83,84,182,405,314,406,181,182,84,418,406,421,194,201,182,313,421,406,83,182,201,366,401,323,137,93,177,361,323,401,132,177,93,408,407,306,184,76,183,292,306,407,62,183,76,408,306,409,184,185,76,291,409,306,61,76,185,410,409,287,186,57,185,291,287,409,61,185,57,436,410,432,216,212,186,287,432,410,57,186,212,434,416,427,214,207,192,411,427,416,187,192,207,264,368,372,34,143,139,383,372,368,156,139,143,457,459,438,237,218,239,309,438,459,79,239,218,352,376,366,123,137,147,401,366,376,177,147,137,4,1,275,4,45,1,274,275,1,44,1,45,428,262,421,208,201,32,418,421,262,194,32,201,327,358,294,98,64,129,331,294,358,102,129,64,367,435,416,138,192,215,433,416,435,213,215,192,455,439,289,235,59,219,392,289,439,166,219,59,328,462,326,99,97,242,370,326,462,141,242,97,326,370,2,97,2,141,94,2,370,94,141,2,460,455,305,240,75,235,289,305,455,59,235,75,448,339,449,228,229,110,254,449,339,24,110,229,261,446,255,31,25,226,359,255,446,130,226,25,449,254,450,229,230,24,253,450,254,23,24,230,450,253,451,230,231,23,252,451,253,22,23,231,451,252,452,231,232,22,256,452,252,26,22,232,256,341,452,26,232,112,453,452,341,233,112,232,413,464,414,189,190,244,463,414,464,243,244,190,441,413,286,221,56,189,414,286,413,190,189,56,441,286,442,221,222,56,258,442,286,28,56,222,442,258,443,222,223,28,257,443,258,27,28,223,444,443,259,224,29,223,257,259,443,27,223,29,259,260,444,29,224,30,445,444,260,225,30,224,260,467,445,30,225,247,342,445,467,113,247,225,250,309,458,20,238,79,459,458,309,239,79,238,290,305,392,60,166,75,289,392,305,59,75,166,460,305,328,240,99,75,290,328,305,60,75,99,376,433,401,147,177,213,435,401,433,215,213,177,250,290,309,20,79,60,392,309,290,166,60,79,411,416,376,187,147,192,433,376,416,213,192,147,341,463,453,112,233,243,464,453,463,244,243,233,453,464,357,233,128,244,465,357,464,245,244,128,412,343,465,188,245,114,357,465,343,128,114,245,437,343,399,217,174,114,412,399,343,188,114,174,363,440,360,134,131,220,344,360,440,115,220,131,456,420,399,236,174,198,437,399,420,217,198,174,456,363,420,236,198,134,360,420,363,131,134,198,361,401,288,132,58,177,435,288,401,215,177,58,353,265,383,124,156,35,372,383,265,143,35,156,255,249,339,25,110,7,390,339,249,163,7,110,261,255,448,31,228,25,339,448,255,110,25,228,14,317,13,14,13,87,312,13,317,82,87,13,317,402,312,87,82,178,311,312,402,81,178,82,402,318,311,178,81,88,310,311,318,80,88,81,318,324,310,88,80,95,415,310,324,191,95,80]);
+const NV = 468, NT = TRI.length/3;
+// smooth canonical normals (+z towards the viewer)
+const CVN = new Float32Array(NV*3);
+(function(){
+  for (let t = 0; t < NT; t++) { const a = TRI[t*3]*3, b = TRI[t*3 + 1]*3, c = TRI[t*3 + 2]*3;
+    const ux = CV[b] - CV[a], uy = CV[b + 1] - CV[a + 1], uz = CV[b + 2] - CV[a + 2], vx = CV[c] - CV[a], vy = CV[c + 1] - CV[a + 1], vz = CV[c + 2] - CV[a + 2];
+    const nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx;
+    for (const k of [a, b, c]) { CVN[k] += nx; CVN[k + 1] += ny; CVN[k + 2] += nz; } }
+  const s = CVN[4*3 + 2] < 0 ? -1 : 1;
+  for (let i = 0; i < NV; i++) { const l = Math.hypot(CVN[i*3], CVN[i*3 + 1], CVN[i*3 + 2]) || 1; for (let k = 0; k < 3; k++) CVN[i*3 + k] *= s/l; }
+})();
+
+/* ================= the tear field: a grid on the canonical face's xy plane ================= */
+const FX0 = -9, FX1 = 9, FY0 = -11, FY1 = 9, FW = 144, FH = 160, CELL = (FX1 - FX0)/FW, FN = FW*FH;
+const fTri = new Int16Array(FN).fill(-1), fB0 = new Float32Array(FN), fB1 = new Float32Array(FN);
+const fNx = new Float32Array(FN), fNy = new Float32Array(FN), fNz = new Float32Array(FN), fRough = new Float32Array(FN), fVal = new Float32Array(FN);
+const HW = new Float32Array(FN), ST = new Float32Array(FN), HD = new Float32Array(FN);   // wet film, dried stain, drop heads (per frame)
+const fU8 = new Uint8Array(FN*4);
+// triangles over the open eyes and inside the lips are holes: no tears on the eyeballs or the teeth
+const HOLES = [[33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246], [263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466],
+  [78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308, 415, 310, 311, 312, 13, 82, 81, 80, 191]].map(a => new Set(a));
+const isHole = t => HOLES.some(h => h.has(TRI[t*3]) && h.has(TRI[t*3 + 1]) && h.has(TRI[t*3 + 2]));
+(function raster(){
+  const zb = new Float32Array(FN).fill(-1e9);
+  for (let t = 0; t < NT; t++) {
+    const a = TRI[t*3], b = TRI[t*3 + 1], c = TRI[t*3 + 2];
+    if (isHole(t)) continue;
+    const ax = CV[a*3], ay = CV[a*3 + 1], az = CV[a*3 + 2], bx = CV[b*3], by = CV[b*3 + 1], bz = CV[b*3 + 2], cx = CV[c*3], cy = CV[c*3 + 1], cz = CV[c*3 + 2];
+    const den = (by - cy)*(ax - cx) + (cx - bx)*(ay - cy); if (Math.abs(den) < 1e-9) continue;
+    const i0 = Math.max(0, Math.floor((Math.min(ax, bx, cx) - FX0)/CELL - .5)), i1 = Math.min(FW - 1, Math.ceil((Math.max(ax, bx, cx) - FX0)/CELL));
+    const j0 = Math.max(0, Math.floor((Math.min(ay, by, cy) - FY0)/CELL - .5)), j1 = Math.min(FH - 1, Math.ceil((Math.max(ay, by, cy) - FY0)/CELL));
+    for (let j = j0; j <= j1; j++) { const py = FY0 + (j + .5)*CELL;
+      for (let i = i0; i <= i1; i++) { const px = FX0 + (i + .5)*CELL;
+        const w0 = ((by - cy)*(px - cx) + (cx - bx)*(py - cy))/den, w1 = ((cy - ay)*(px - cx) + (ax - cx)*(py - cy))/den, w2 = 1 - w0 - w1;
+        if (w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4) continue;
+        const k = j*FW + i, z = w0*az + w1*bz + w2*cz; if (z <= zb[k]) continue; zb[k] = z;
+        fTri[k] = t; fB0[k] = w0; fB1[k] = w1;
+        let nx = w0*CVN[a*3] + w1*CVN[b*3] + w2*CVN[c*3], ny = w0*CVN[a*3 + 1] + w1*CVN[b*3 + 1] + w2*CVN[c*3 + 1], nz = w0*CVN[a*3 + 2] + w1*CVN[b*3 + 2] + w2*CVN[c*3 + 2];
+        const l = Math.hypot(nx, ny, nz) || 1; fNx[k] = nx/l; fNy[k] = ny/l; fNz[k] = nz/l; } }
+  }
+  // creases: how far a cell sits below its blurred neighbourhood (the fold beside the nose, under the cheek)
+  { const Z = new Float32Array(FN), T = new Float32Array(FN), C = new Float32Array(FN), T2 = new Float32Array(FN), r = 7;
+    for (let k = 0; k < FN; k++) if (fTri[k] >= 0) { Z[k] = zb[k]; C[k] = 1; }
+    const box = (src, dst, horiz) => { for (let j = 0; j < FH; j++) for (let i = 0; i < FW; i++) { let a = 0;
+      for (let d = -r; d <= r; d++) { const x = horiz ? i + d : i, y = horiz ? j : j + d; if (x >= 0 && y >= 0 && x < FW && y < FH) a += src[y*FW + x]; } dst[j*FW + i] = a; } };
+    box(Z, T, true); const ZB = new Float32Array(FN); box(T, ZB, false); box(C, T2, true); const CB = new Float32Array(FN); box(T2, CB, false);
+    for (let k = 0; k < FN; k++) if (fTri[k] >= 0 && CB[k] > 0) fVal[k] = clamp(ZB[k]/CB[k] - zb[k], -1, 1); }
+  // skin roughness: a few octaves of smooth value noise (it makes a drop hesitate and wander)
+  const r = srand(7), lat = (n) => { const g = new Float32Array((n + 1)*(n + 1)); for (let i = 0; i < g.length; i++) g[i] = r(); return g; };
+  for (const [n, amp] of [[9, .55], [23, .3], [51, .15]]) { const g = lat(n);
+    for (let j = 0; j < FH; j++) for (let i = 0; i < FW; i++) { const x = i/FW*n, y = j/FH*n, xi = Math.min(n - 1, x | 0), yi = Math.min(n - 1, y | 0), tx = x - xi, ty = y - yi;
+      const sx = tx*tx*(3 - 2*tx), sy = ty*ty*(3 - 2*ty);
+      const v = (g[yi*(n + 1) + xi]*(1 - sx) + g[yi*(n + 1) + xi + 1]*sx)*(1 - sy) + (g[(yi + 1)*(n + 1) + xi]*(1 - sx) + g[(yi + 1)*(n + 1) + xi + 1]*sx)*sy;
+      fRough[j*FW + i] += v*amp; } }
+})();
+const cellAt = (x, y) => { const i = Math.floor((x - FX0)/CELL), j = Math.floor((y - FY0)/CELL); return (i < 0 || j < 0 || i >= FW || j >= FH) ? -1 : j*FW + i; };
+const onFace = k => k >= 0 && fTri[k] >= 0;
+// the lower lid, just under the lashes (image-left eye, image-right eye), canonical
+const LIDS = [[33, 7, 163, 144, 145, 153, 154, 155, 133], [263, 249, 390, 373, 374, 380, 381, 382, 362]];
+const LIDP = LIDS.map(ix => ix.map(i => { let x = CV[i*3], y = CV[i*3 + 1] - .28; for (let s = 0; s < 8 && !onFace(cellAt(x, y)); s++) y -= .12; return [x, y]; }));
+
+/* ================= live landmarks (S units: the video's short side = 1) ================= */
+const PX = new Float32Array(NV), PY = new Float32Array(NV), PZ = new Float32Array(NV);
+const LM = new Float32Array(NV*3); let lmInit = false, faceOK = false, faceSeen = -1e9, obsT = 0, obsPrevT = 0, obsN = 0;
+let VW = 16, VH = 9, SS = 9, ASX = 16/9, ASY = 1;
+const gC = new Float32Array([0, -1, 0]);              // gravity in canonical face axes
+const EXS = new Float32Array(3), EYS = new Float32Array(3); // canonical x / y axes, on screen (x right, y up, z to viewer)
+const LN = new Float32Array(NV*3);                      // live normals, screen convention
+let faceScale = .3;                                      // S units per canonical unit
+function vidDims(){ VW = vid.videoWidth || 16; VH = vid.videoHeight || 9; SS = Math.min(VW, VH); ASX = VW/SS; ASY = VH/SS; }
+function ingestFace(lm, now){
+  if (!Array.isArray(lm) && !(lm && typeof lm.length === 'number')) return lost();
+  if (lm.length < NV) return lost();
+  for (let i = 0; i < NV; i++) { const p = lm[i]; if (!p || !fin(p.x) || !fin(p.y) || Math.abs(p.x) > 4 || Math.abs(p.y) > 4) return lost(); }
+  let mv = 0; if (lmInit) for (const i of [1, 10, 152, 234, 454]) mv = Math.max(mv, Math.hypot(lm[i].x - LM[i*3], lm[i].y - LM[i*3 + 1]));
+  const k = !lmInit ? 1 : Math.min(1, .55 + mv*80);
+  for (let i = 0; i < NV; i++) { const p = lm[i], z = fin(p.z) ? clamp(p.z, -1, 1) : 0;
+    LM[i*3] += (p.x - LM[i*3])*k; LM[i*3 + 1] += (p.y - LM[i*3 + 1])*k; LM[i*3 + 2] += (z - LM[i*3 + 2])*k; }
+  lmInit = true;
+  for (let i = 0; i < NV; i++) { PX[i] = LM[i*3]*ASX; PY[i] = LM[i*3 + 1]*ASY; PZ[i] = LM[i*3 + 2]*ASX; }
+  // head axes
+  let ex = [PX[263] - PX[33], PY[263] - PY[33], PZ[263] - PZ[33]], ey = [PX[10] - PX[152], PY[10] - PY[152], PZ[10] - PZ[152]];
+  const lx = Math.hypot(...ex), ly = Math.hypot(...ey); if (!(lx > 1e-4) || !(ly > 1e-4)) return lost();
+  ex = ex.map(v => v/lx); let d = ex[0]*ey[0] + ex[1]*ey[1] + ex[2]*ey[2]; ey = ey.map((v, i) => v - d*ex[i]); const l2 = Math.hypot(...ey); if (!(l2 > 1e-5)) return lost(); ey = ey.map(v => v/l2);
+  let ez = [ex[1]*ey[2] - ex[2]*ey[1], ex[2]*ey[0] - ex[0]*ey[2], ex[0]*ey[1] - ex[1]*ey[0]]; if (ez[2] > 0) ez = ez.map(v => -v);
+  gC[0] = ex[1]; gC[1] = ey[1]; gC[2] = ez[1];
+  const mir = mirrored() ? -1 : 1;
+  EXS[0] = ex[0]*mir; EXS[1] = -ex[1]; EXS[2] = -ex[2]; EYS[0] = ey[0]*mir; EYS[1] = -ey[1]; EYS[2] = -ey[2];
+  faceScale = lx/(CV[263*3] - CV[33*3]);
+  // live normals
+  LN.fill(0);
+  for (let t = 0; t < NT; t++) { const a = TRI[t*3], b = TRI[t*3 + 1], c = TRI[t*3 + 2];
+    const ux = PX[b] - PX[a], uy = PY[b] - PY[a], uz = PZ[b] - PZ[a], vx = PX[c] - PX[a], vy = PY[c] - PY[a], vz = PZ[c] - PZ[a];
+    const nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx;
+    LN[a*3] += nx; LN[a*3 + 1] += ny; LN[a*3 + 2] += nz; LN[b*3] += nx; LN[b*3 + 1] += ny; LN[b*3 + 2] += nz; LN[c*3] += nx; LN[c*3 + 1] += ny; LN[c*3 + 2] += nz; }
+  const sg = LN[4*3 + 2] > 0 ? -1 : 1;   // the nose tip must face the camera (mediapipe z: negative = nearer)
+  for (let i = 0; i < NV; i++) { const x = LN[i*3], y = LN[i*3 + 1], z = LN[i*3 + 2], l = Math.hypot(x, y, z) || 1;
+    LN[i*3] = sg*x/l*mir; LN[i*3 + 1] = -sg*y/l; LN[i*3 + 2] = -sg*z/l; }
+  if (!faceOK) resetMotion();
+  faceOK = true; faceSeen = now; obsPrevT = obsT; obsT = now; obsN++;
+  return true;
+}
+function lost(){ if (faceOK) resetMotion(); faceOK = false; lmInit = false; return false; }
+const faceLive = now => faceOK && now - faceSeen < 600;
+
+/* ================= drops on the face ================= */
+const NFD = 220;
+const dSt = new Uint8Array(NFD), dX = new Float32Array(NFD), dY = new Float32Array(NFD), dVx = new Float32Array(NFD), dVy = new Float32Array(NFD),
+  dM = new Float32Array(NFD), dGoal = new Float32Array(NFD), dAge = new Float32Array(NFD), dStill = new Float32Array(NFD),
+  dWob = new Float32Array(NFD), dSX = new Float32Array(NFD).fill(NaN), dSY = new Float32Array(NFD), dSVx = new Float32Array(NFD).fill(NaN), dSVy = new Float32Array(NFD);
+// 0 free slot, 1 welling at the lid, 2 running
+function resetMotion(){ dSX.fill(NaN); dSVx.fill(NaN); for (const t of TIPS) { t.has = false; t.cin = false; } eyeSt.forEach(e => { e.closed = false; e.t0 = 0; e.base = 0; }); bothT0 = 0; headPrev = null; }
+function emit(eye, mass, at = -1){
+  let s = -1; for (let i = 0; i < NFD; i++) if (!dSt[i]) { s = i; break; } if (s < 0) return -1;
+  const L = LIDP[eye], q = at >= 0 ? at : (2 + rnd()*5);
+  const i0 = Math.min(L.length - 2, q | 0), f = q - i0;
+  dX[s] = L[i0][0] + (L[i0 + 1][0] - L[i0][0])*f; dY[s] = L[i0][1] + (L[i0 + 1][1] - L[i0][1])*f - rnd()*.15;
+  dSt[s] = 1; dWob[s] = (rnd() - .5)*.6; dM[s] = .05; dGoal[s] = mass; dVx[s] = 0; dVy[s] = 0; dAge[s] = 0; dStill[s] = 0; dSX[s] = NaN; dSVx[s] = NaN;
+  return s;
+}
+function splatF(x, y, r, amt, F = HW){
+  const ci = (x - FX0)/CELL - .5, cj = (y - FY0)/CELL - .5, rc = Math.max(.6, r/CELL), r2 = rc*rc;
+  const i0 = Math.max(0, Math.floor(ci - rc)), i1 = Math.min(FW - 1, Math.ceil(ci + rc)), j0 = Math.max(0, Math.floor(cj - rc)), j1 = Math.min(FH - 1, Math.ceil(cj + rc));
+  for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) { const d2 = ((i - ci)*(i - ci) + (j - cj)*(j - cj))/r2; if (d2 >= 1) continue;
+    const k = j*FW + i; if (fTri[k] < 0) continue; const w = (1 - d2); F[k] = Math.min(1.25, F[k] + amt*w*w); }
+}
+function pickF(x, y, r, frac){ // lift liquid off the skin; returns how much
+  const ci = (x - FX0)/CELL - .5, cj = (y - FY0)/CELL - .5, rc = r/CELL, r2 = rc*rc; let got = 0;
+  const i0 = Math.max(0, Math.floor(ci - rc)), i1 = Math.min(FW - 1, Math.ceil(ci + rc)), j0 = Math.max(0, Math.floor(cj - rc)), j1 = Math.min(FH - 1, Math.ceil(cj + rc));
+  for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) { const d2 = ((i - ci)*(i - ci) + (j - cj)*(j - cj))/r2; if (d2 >= 1) continue;
+    const k = j*FW + i, w = frac*(1 - d2), a = HW[k]*w, b = ST[k]*w*.35; HW[k] -= a; ST[k] -= b; got += a + b*.5; }
+  return got*CELL*CELL*4;
+}
+const cellScreen = (k, o) => { const t = fTri[k]; if (t < 0) return false; const a = TRI[t*3], b = TRI[t*3 + 1], c = TRI[t*3 + 2], w0 = fB0[k], w1 = fB1[k], w2 = 1 - w0 - w1;
+  o[0] = w0*PX[a] + w1*PX[b] + w2*PX[c]; o[1] = w0*PY[a] + w1*PY[b] + w2*PY[c]; return true; };
+const TMP = [0, 0];
+function offEdge(s){ // past the jaw line: on skin it keeps running down the neck, in the air it falls
+  let x = dX[s], y = dY[s], kk = cellAt(x, y);
+  for (let i = 0; i < 8 && !onFace(kk); i++) { x -= dVx[s]*.04 + gC[0]*.04; y -= dVy[s]*.04 + gC[1]*.04; kk = cellAt(x, y); }
+  if (onFace(kk) && ancOK && gC[1] < -.5) { cellScreen(kk, TMP); const sx = TMP[0], sy = TMP[1] + .004;
+    if (maskAt(sx/ASX, sy/ASY) > .6 && bodyLand(sx, sy, dM[s], true)) { dSt[s] = 0; return; } }
+  detach(s, 1, 1, 0, .05);
+}
+function detach(s, frac, kind, vx, vy){
+  const k = cellAt(dX[s], dY[s]); let sx, sy;
+  if (onFace(k)) { cellScreen(k, TMP); sx = TMP[0]; sy = TMP[1]; }
+  else { // just past the edge: step back to the last cell on the face
+    let x = dX[s] - dVx[s]*.05, y = dY[s] - dVy[s]*.05, kk = cellAt(x, y);
+    for (let i = 0; i < 6 && !onFace(kk); i++) { x -= dVx[s]*.05 + gC[0]*.05; y -= dVy[s]*.05 + gC[1]*.05; kk = cellAt(x, y); }
+    if (!onFace(kk)) { dSt[s] = 0; return; } cellScreen(kk, TMP); sx = TMP[0]; sy = TMP[1]; }
+  const m = dM[s]*frac; dM[s] -= m; if (dM[s] < .06) dSt[s] = 0;
+  free(sx, sy, fin(vx) ? vx : 0, fin(vy) ? vy : 0, m, kind);
+}
+
+/* ================= free drops (screen, S units) and runners (wall / clothes) ================= */
+const NFR = 420;
+const rK = new Uint8Array(NFR), rX = new Float32Array(NFR), rY = new Float32Array(NFR), rVx = new Float32Array(NFR), rVy = new Float32Array(NFR),
+  rM = new Float32Array(NFR), rT = new Float32Array(NFR), rTF = new Float32Array(NFR), rY0 = new Float32Array(NFR);
+// 1 falling, 2 flung towards the wall
+function free(x, y, vx, vy, m, kind){
+  let s = -1; for (let i = 0; i < NFR; i++) if (!rK[i]) { s = i; break; } if (s < 0) return;
+  rK[s] = kind; rX[s] = x; rY[s] = y; rVx[s] = vx; rVy[s] = vy; rM[s] = m; rT[s] = 0; rTF[s] = .1 + rnd()*.22; rY0[s] = y;
+}
+const NRN = 260;
+const nK = new Uint8Array(NRN), nX = new Float32Array(NRN), nY = new Float32Array(NRN), nV = new Float32Array(NRN), nM = new Float32Array(NRN), nL = new Float32Array(NRN), nW = new Float32Array(NRN);
+function runner(kind, x, y, m, len){
+  let s = -1; for (let i = 0; i < NRN; i++) if (!nK[i]) { s = i; break; } if (s < 0) return;
+  nK[s] = kind; nX[s] = x; nY[s] = y; nV[s] = .06 + .07*rnd()*Math.min(1, m*1.5); nM[s] = m; nL[s] = len; nW[s] = (rnd() - .5)*.004;
+}
+// wall grid: covers the video frame; clothes grid: follows the chin
+const WGC = .0065, BGC = .0045;           // wall / clothes grid cells, S units
+let WGW = 4, WGH = 4, WWet = new Float32Array(16), WSt = new Float32Array(16), wU8 = new Uint8Array(64);
+const BGW = 300, BGH = 300, BWet = new Float32Array(BGW*BGH), BSt = new Float32Array(BGW*BGH), bU8 = new Uint8Array(BGW*BGH*4);
+const BOX = BGW*BGC/2, BOY = .08;              // where the chin sits on the clothes grid (S units from its corner)
+let ancX = .5, ancY = .7, ancOK = false;
+let wallKey = '';
+function wallSetup(){ const key = VW + 'x' + VH; if (key === wallKey) return; wallKey = key;
+  WGW = Math.max(8, Math.round(ASX/WGC)); WGH = Math.max(8, Math.round(ASY/WGC)); WWet = new Float32Array(WGW*WGH); WSt = new Float32Array(WGW*WGH); wU8 = new Uint8Array(WGW*WGH*4); wallDirty = true; }
+let wallDirty = true, bodyDirty = true;
+function splatG(F, gw, gh, cx, cy, r, amt){ // cx, cy, r in cells
+  const r2 = r*r, i0 = Math.max(0, Math.floor(cx - r)), i1 = Math.min(gw - 1, Math.ceil(cx + r)), j0 = Math.max(0, Math.floor(cy - r)), j1 = Math.min(gh - 1, Math.ceil(cy + r));
+  for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) { const d2 = ((i - cx)*(i - cx) + (j - cy)*(j - cy))/r2; if (d2 >= 1) continue; const k = j*gw + i, w = 1 - d2; F[k] = Math.min(1.25, F[k] + amt*w*w); }
+}
+function wallSplat(x, y, vx, vy, m){
+  const cx = x/WGC - .5, cy = y/WGC - .5, sp = Math.hypot(vx, vy) || 1, ux = vx/sp, uy = vy/sp, rb = (.007 + .015*Math.sqrt(m))/WGC;
+  splatG(WWet, WGW, WGH, cx, cy, rb, 1);
+  splatG(WWet, WGW, WGH, cx + ux*rb*.9, cy + uy*rb*.9, rb*.7, .9);
+  splatG(WWet, WGW, WGH, cx + ux*rb*1.8, cy + uy*rb*1.8, rb*.42, .9);
+  const nsat = 3 + (rnd()*9*Math.min(1.5, m + .3) | 0);
+  for (let i = 0; i < nsat; i++) { const a = (rnd() - .5)*1.6, dd = rb*(1.3 + rnd()*3.2), c = Math.cos(a), s = Math.sin(a);
+    const dx = ux*c - uy*s, dy = ux*s + uy*c; splatG(WWet, WGW, WGH, cx + dx*dd, cy + dy*dd, Math.max(.7, rb*(.12 + rnd()*.3)), 1); }
+  if (rnd() < .35 + .6*m) runner(1, cx, cy + rb*.5, m, (.02 + rnd()*.22*Math.min(1.4, m + .2))/WGC);
+  wallDirty = true; plip(.35 + m*.5, 1);
+}
+function bodyLand(x, y, m, quiet){
+  const cx = (x - ancX + BOX)/BGC - .5, cy = (y - ancY + BOY)/BGC - .5; if (cx < 1 || cy < 1 || cx > BGW - 2 || cy > BGH - 2) return false;
+  if (!quiet) splatG(BWet, BGW, BGH, cx, cy, (.003 + .0045*Math.sqrt(m))/BGC, .7);
+  runner(2, cx, cy, m, (quiet ? .12 + rnd()*.3 : .04 + rnd()*.25*Math.min(1.3, m + .3))/BGC); bodyDirty = true; if (!quiet) plip(.18 + m*.3, 0); return true;
+}
+
+/* ================= fingertips ================= */
+const TIPS = []; for (let h = 0; h < 2; h++) for (const f of [8, 12]) TIPS.push({ h, f, has: false, x: 0, y: 0, cin: false, cx: 0, cy: 0, load: 0, carry: 0, seen: -1e9, dripT: 0 });
+let handsOK = false, handsSeen = -1e9;
+const HL = [null, null];
+function ingestHands(hs, now){
+  let any = false;
+  for (let h = 0; h < 2; h++) {
+    const l = Array.isArray(hs) ? hs[h] : null; let ok = !!(l && l.length >= 21);
+    if (ok) for (const i of [0, 5, 8, 9, 12]) { const p = l[i]; if (!p || !fin(p.x) || !fin(p.y) || Math.abs(p.x) > 4 || Math.abs(p.y) > 4) { ok = false; break; } }
+    if (ok) { const o = HL[h] || (HL[h] = { x: new Float32Array(21), y: new Float32Array(21), t: 0 }); let good = true;
+      for (let i = 0; i < 21; i++) { const p = l[i]; if (!p || !fin(p.x) || !fin(p.y)) { good = false; break; } o.x[i] = p.x*ASX; o.y[i] = p.y*ASY; } o.t = good ? now : 0; }
+    else if (HL[h]) HL[h].t = 0;
+    for (const t of TIPS) if (t.h === h) {
+      if (!ok) { t.has = false; t.cin = false; continue; }
+      const p = l[t.f]; t.x = p.x*ASX; t.y = p.y*ASY; t.has = true; t.seen = now; any = true;
+    }
+  }
+  handsOK = any; if (any) handsSeen = now;
+}
+// screen point (S units) -> canonical face point, via the live mesh (front-most triangle)
+function toCanon(x, y, o){
+  let best = 1e9, hit = false;
+  for (let t = 0; t < NT; t++) { const a = TRI[t*3], b = TRI[t*3 + 1], c = TRI[t*3 + 2];
+    const ax = PX[a], ay = PY[a], bx = PX[b], by = PY[b], cx = PX[c], cy = PY[c];
+    if (x < Math.min(ax, bx, cx) || x > Math.max(ax, bx, cx) || y < Math.min(ay, by, cy) || y > Math.max(ay, by, cy)) continue;
+    const den = (by - cy)*(ax - cx) + (cx - bx)*(ay - cy); if (Math.abs(den) < 1e-12) continue;
+    const w0 = ((by - cy)*(x - cx) + (cx - bx)*(y - cy))/den, w1 = ((cy - ay)*(x - cx) + (ax - cx)*(y - cy))/den, w2 = 1 - w0 - w1;
+    if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+    const z = w0*PZ[a] + w1*PZ[b] + w2*PZ[c]; if (z >= best) continue; best = z; hit = true;
+    o[0] = w0*CV[a*3] + w1*CV[b*3] + w2*CV[c*3]; o[1] = w0*CV[a*3 + 1] + w1*CV[b*3 + 1] + w2*CV[c*3 + 1]; }
+  return hit;
+}
+function tipsStep(dt, now, faceOn){
+  for (const t of TIPS) {
+    if (!t.has || now - t.seen > 400) { t.has = false; t.cin = false; }
+    t.load *= Math.exp(-dt/30);
+    if (!t.has) continue;
+    // over the face: wipe
+    if (faceOn && fxOn() && toCanon(t.x, t.y, TMP)) {
+      const cx = TMP[0], cy = TMP[1];
+      if (t.cin) wipe(t, t.cx, t.cy, cx, cy);
+      t.cin = true; t.cx = cx; t.cy = cy;
+    } else t.cin = false;
+    // over the clothes with ink on the finger: leave a smear
+    if (t.load > .04 && !t.cin && maskAt(t.x/ASX, t.y/ASY) > .6 && ancOK && t.y > ancY + .04) {
+      const cx = (t.x - ancX + BOX)/BGC - .5, cy = (t.y - ancY + BOY)/BGC - .5;
+      if (cx > 1 && cy > 1 && cx < BGW - 2 && cy < BGH - 2) { splatG(BWet, BGW, BGH, cx, cy, 2.6, .25*Math.min(1, t.load)); t.load *= Math.exp(-dt*1.5); bodyDirty = true; }
+    }
+    // a heavy fingertip drips
+    t.dripT -= dt;
+    if (t.load > .3 && t.dripT <= 0 && fxOn()) { t.dripT = .35 + rnd()*.9; const m = Math.min(.6, t.load*.35); t.load -= m; free(t.x, t.y + .008, 0, .1, m, 1); }
+  }
+}
+function wipe(t, x0, y0, x1, y1){
+  const dx = x1 - x0, dy = y1 - y0, L = Math.hypot(dx, dy); if (L < .04 || L > 6) return;
+  const n = Math.ceil(L/.12), ux = dx/L, uy = dy/L;
+  for (let s = 1; s <= n; s++) { const px = x0 + dx*s/n, py = y0 + dy*s/n;
+    t.carry += pickF(px, py, .55, .5);
+    const dep = Math.min(t.carry, .9)*.28 + Math.min(t.load, 1)*.025;
+    if (dep > .004) { splatF(px - ux*.08, py - uy*.08, .38, dep*1.4); t.carry -= dep*.8; t.load = Math.max(0, t.load - Math.min(t.load, 1)*.02); } }
+  t.load = Math.min(2, t.load + t.carry*.12); t.carry = Math.min(3, t.carry*.88);
+  // drops under the finger are swept along and partly soaked up
+  for (let i = 0; i < NFD; i++) if (dSt[i]) { const d = Math.hypot(dX[i] - x1, dY[i] - y1); if (d < .75) { dX[i] += ux*.4; dY[i] += uy*.4; const g = dM[i]*.45; dM[i] -= g; t.carry += g*.6; t.load += g*.3; if (dM[i] < .06) dSt[i] = 0; } }
+}
+
+/* ================= the eyes ================= */
+const eyeSt = [{ closed: false, t0: 0, base: 0 }, { closed: false, t0: 0, base: 0 }];
+let bothT0 = 0, seepT = 0, lastBlink = -1e9, floodN = 0, blinkN = 0;
+const EYE_IDX = [[159, 145, 33, 133], [386, 374, 263, 362]];
+function eyesStep(now){ // once per face observation; time is the observation time
+  const ears = EYE_IDX.map(([u, d, o, i]) => Math.hypot(PX[u] - PX[d], PY[u] - PY[d])/(Math.hypot(PX[o] - PX[i], PY[o] - PY[i]) || 1));
+  let both = true;
+  for (let e = 0; e < 2; e++) { const s = eyeSt[e], r = ears[e];
+    if (!s.base) s.base = Math.max(r, .2);
+    if (!s.closed) s.base += (r - s.base)*(r > s.base ? .25 : .015);
+    const shut = r < s.base*.5;
+    if (shut && !s.closed) { s.closed = true; s.t0 = now; }
+    else if (!shut && s.closed) { s.closed = false; const dur = (now - s.t0)/1000;
+      if (fxOn() && sweepDone()) {
+        if (dur < .7) { const n = 1 + (rnd() < .5*FLOW ? 1 : 0); for (let i = 0; i < n; i++) emit(e, (.55 + rnd()*.5)*Math.sqrt(FLOW)); lastBlink = now; blinkN++; }
+        else { const n = Math.round(clamp(2 + dur*2.5, 3, 8)*Math.sqrt(FLOW)); for (let i = 0; i < n; i++) emit(e, .8 + rnd()*.7, .8 + i*6/n + rnd()*.5); floodN++; tone(.16); }
+      } }
+    if (!s.closed) both = false; }
+  if (both) { if (!bothT0) bothT0 = now; } else bothT0 = 0;
+}
+
+/* ================= the head ================= */
+let headPrev = null, shake = 0, lastHdt = 0;
+const HPTS = [1, 50, 280, 152, 10];
+function headStep(now){ // once per face observation: flick drops off with the head's acceleration
+  const dt = (obsT - obsPrevT)/1000; lastHdt = dt; if (!(dt > .005) || dt > .45) { headPrev = null; return; }
+  const cur = HPTS.map(i => [PX[i], PY[i]]);
+  if (headPrev && headPrev.v) {
+    let am = 0; const v = cur.map((p, i) => [(p[0] - headPrev.p[i][0])/dt, (p[1] - headPrev.p[i][1])/dt]);
+    v.forEach((vv, i) => { am = Math.max(am, Math.hypot(vv[0] - headPrev.v[i][0], vv[1] - headPrev.v[i][1])/dt); });
+    shake = Math.max(shake*.6, am);
+    headPrev = { p: cur, v };
+  } else headPrev = { p: cur, v: headPrev ? cur.map((p, i) => [(p[0] - headPrev.p[i][0])/dt, (p[1] - headPrev.p[i][1])/dt]) : null };
+  // per drop: its own screen velocity and acceleration
+  for (let s = 0; s < NFD; s++) { if (!dSt[s]) continue; const k = cellAt(dX[s], dY[s]); if (!onFace(k)) continue; cellScreen(k, TMP);
+    const x = TMP[0], y = TMP[1];
+    if (fin(dSX[s])) { const vx = (x - dSX[s])/dt, vy = (y - dSY[s])/dt;
+      if (fin(dSVx[s]) && FLING > 0 && fxOn()) { const ax = (vx - dSVx[s])/dt, ay = (vy - dSVy[s])/dt, a = Math.hypot(ax, ay);
+        const need = 6/FLING*(.5 + .5/(.35 + dM[s]));
+        if (a > need && dM[s] > .12 && dSt[s] === 2) { const pv = Math.hypot(dSVx[s], dSVy[s]);
+          if (pv > .25) { const nd = 1 + (a > need*1.8 ? 1 : 0);
+            for (let q = 0; q < nd && dSt[s]; q++) detach(s, q === 0 ? .7 : .6, 2, dSVx[s]*(1 + rnd()*.4) + (rnd() - .5)*.4, dSVy[s]*(1 + rnd()*.4) + (rnd() - .5)*.4 - .2); } } }
+      dSVx[s] = vx; dSVy[s] = vy; }
+    dSX[s] = x; dSY[s] = y; }
+  // a hard shake also throws spray off the wet streaks
+  if (FLING > 0 && fxOn() && headPrev && headPrev.v && shake > 10/FLING) {
+    const hv = headPrev.v[0], hs = Math.hypot(hv[0], hv[1]);
+    if (hs > .4) for (let tries = 0, made = 0; tries < 160 && made < 14; tries++) {
+      const k = (rnd()*FN) | 0; if (fTri[k] < 0 || HW[k] < .35) continue; cellScreen(k, TMP);
+      const x = FX0 + (k % FW + .5)*CELL, y = FY0 + ((k/FW | 0) + .5)*CELL, m = HW[k]*(.2 + rnd()*.45);
+      pickF(x, y, .45, .55); free(TMP[0], TMP[1], hv[0]*(1 + rnd()*.6) + (rnd() - .5)*.5, hv[1]*(1 + rnd()*.6) + (rnd() - .5)*.5 - .3, m, 2); made++; }
+  }
+}
+
+/* ================= stepping the liquid ================= */
+let FLOW = 1, MOB = 1, DRY = 22, FLING = 1;
+let spontT = [1.2, 2.1];
+function faceStep(dt, now){
+  // spontaneous tears, more while both eyes stay shut (they seep at the lashes)
+  if (sweepDone()) for (let e = 0; e < 2; e++) {
+    spontT[e] -= dt*FLOW*(bothT0 ? 2.6 : 1);
+    if (spontT[e] <= 0) { spontT[e] = 1 + rnd()*2.4; emit(e, bothT0 ? .55 + rnd()*.4 : .6 + rnd()*.7); }
+    // ink gathers along the lash line
+    const L = LIDP[e], q = 1.5 + rnd()*5.5, i0 = q | 0, f = q - i0;
+    splatF(L[i0][0] + (L[i0 + 1][0] - L[i0][0])*f, L[i0][1] + (L[i0 + 1][1] - L[i0][1])*f + .08, .24, dt*.9*FLOW);
+  }
+  if (bothT0 && now - bothT0 > 700) { seepT -= dt; if (seepT <= 0) { seepT = .06; for (let e = 0; e < 2; e++) { const L = LIDP[e], q = 1 + rnd()*6.5, i0 = q | 0, f = q - i0;
+    splatF(L[i0][0] + (L[i0 + 1][0] - L[i0][0])*f, L[i0][1] + (L[i0 + 1][1] - L[i0][1])*f + .05, .3, .22); } } }
+  HD.fill(0);
+  const mob = 2.4*MOB;
+  for (let s = 0; s < NFD; s++) { if (!dSt[s]) continue;
+    dAge[s] += dt;
+    let k = cellAt(dX[s], dY[s]);
+    if (!onFace(k)) { if (dSt[s] === 2) offEdge(s); else dSt[s] = 0; continue; }
+    if (dSt[s] === 1) { // welling at the lashes
+      dM[s] += (dGoal[s] - dM[s])*Math.min(1, dt*2.6);
+      splatF(dX[s] + (rnd() - .5)*.2, dY[s] + .05, .28, dt*1.2);
+      if (dAge[s] > .55 + rnd()*.3) dSt[s] = 2;
+      const r = .16 + .2*Math.sqrt(dM[s]); splatF(dX[s], dY[s], r, .55 + .35*dM[s], HD); continue;
+    }
+    const nx = fNx[k], ny = fNy[k], nz = fNz[k], gd = gC[0]*nx + gC[1]*ny + gC[2]*nz;
+    const tx = gC[0] - gd*nx, ty = gC[1] - gd*ny;
+    const wet = Math.min(1, HW[k]), rough = fRough[k];
+    const f = clamp((dM[s] - .1 - .2*rough*(1 - wet))/.4, 0, 1.7);
+    let gx = tx*mob*f*(1 + 1.3*wet), gy = ty*mob*f*(1 + 1.3*wet);
+    // follow wet streaks, shy away from rough skin: steer sideways only
+    const i = k % FW, j = (k/FW) | 0;
+    if (i > 1 && j > 1 && i < FW - 2 && j < FH - 2) {
+      const hx = (HW[k + 2] - HW[k - 2]) - .9*(fRough[k + 2] - fRough[k - 2]) + 7*(fVal[k + 2] - fVal[k - 2]),
+            hy = (HW[k + 2*FW] - HW[k - 2*FW]) - .9*(fRough[k + 2*FW] - fRough[k - 2*FW]) + 7*(fVal[k + 2*FW] - fVal[k - 2*FW]);
+      const sp = Math.hypot(gx, gy);
+      if (sp > 1e-4) { const px = -gy/sp, py = gx/sp, side = clamp((hx*px + hy*py)*2.2 + dWob[s]*Math.sin(dAge[s]*1.3 + s), -1.2, 1.2)*sp; gx += px*side; gy += py*side; }
+    }
+    const kk = 1 - Math.exp(-dt*(f > 0 ? 4 : 8));
+    dVx[s] += (gx - dVx[s])*kk; dVy[s] += (gy - dVy[s])*kk;
+    const sp = Math.hypot(dVx[s], dVy[s]), ds = sp*dt;
+    if (ds > 1e-5) { const n = Math.ceil(ds/(CELL*.7)), stx = dVx[s]*dt/n, sty = dVy[s]*dt/n, r = .2 + .2*Math.sqrt(dM[s]);
+      for (let q = 0; q < n; q++) { dX[s] += stx; dY[s] += sty; k = cellAt(dX[s], dY[s]); if (!onFace(k)) break;
+        const w = HW[k]; splatF(dX[s], dY[s], r, .34*(.55 + .45*Math.min(1, dM[s]))*(1 - .45*Math.min(1, w)));
+        dM[s] -= ds/n*(.055 - .04*Math.min(1, w)); }
+      if (!onFace(k)) { offEdge(s); continue; }
+      dStill[s] = 0;
+    } else dStill[s] += dt;
+    if (dM[s] < .05) { dSt[s] = 0; continue; }
+    // under the chin, the nose, the jaw: the surface faces down and a bead hangs, then lets go
+    if (gd > .18 && dM[s] > .28 && rnd() < dt*3*gd) { detach(s, .75, 1, 0, .05); if (!dSt[s]) continue; }
+    if (dStill[s] > 8) { splatF(dX[s], dY[s], .18 + .16*Math.sqrt(dM[s]), .45); dSt[s] = 0; continue; }
+    const r = .22 + .26*Math.sqrt(dM[s]); splatF(dX[s], dY[s], r, .55 + .5*Math.min(1.2, dM[s]), HD);
+    splatF(dX[s] - dVx[s]*.08, dY[s] - dVy[s]*.08, r*.8, .3, HD);
+  }
+  // merging: a drop that runs into another one takes it along
+  for (let a = 0; a < NFD; a++) { if (dSt[a] !== 2) continue;
+    for (let b = a + 1; b < NFD; b++) { if (dSt[b] !== 2) continue; const dx = dX[a] - dX[b], dy = dY[a] - dY[b]; if (dx*dx + dy*dy > .09) continue;
+      const big = dM[a] >= dM[b] ? a : b, sm = big === a ? b : a; dM[big] += dM[sm]; dSt[sm] = 0; } }
+  // the film sags slowly where it is thick, then dries to a stain
+  const kd = dt/DRY, ks = dt/(DRY*6);
+  for (let k = 0; k < FN; k++) { const h = HW[k]; if (h > .001) { const l = h*kd; HW[k] = h - l; ST[k] = Math.min(1, ST[k] + l*.85); } if (ST[k] > .001) ST[k] *= 1 - ks; }
+  sagT += dt; if (sagT > .05) { sag(sagT); sagT = 0; }
+}
+let sagT = 0;
+function sag(dt){
+  // one upwind pass along the face-plane gravity; only thick film moves (thin film flow goes like h^3)
+  const gx = gC[0], gy = gC[1], gl = Math.hypot(gx, gy); if (gl < .05) return;
+  const di = Math.abs(gx) > Math.abs(gy)*.5 ? Math.sign(gx) : 0, dj = Math.abs(gy) > Math.abs(gx)*.5 ? Math.sign(gy) : 0;
+  const off = dj*FW + di;
+  const order = off > 0 ? -1 : 1;
+  for (let c = 0; c < FN; c++) { const k = order > 0 ? c : FN - 1 - c; const h = HW[k]; if (h < .5 || fTri[k] < 0) continue;
+    const t = k + off; if (t < 0 || t >= FN || fTri[t] < 0) continue;
+    const m = Math.min(h - .45, (h - .45)*(h - .45)*6*gl*dt*MOB); if (m <= 0) continue; HW[k] -= m; HW[t] = Math.min(1.25, HW[t] + m); }
+}
+function freeStep(dt, now){
+  const G = 5.2;
+  for (let s = 0; s < NFR; s++) { if (!rK[s]) continue;
+    rT[s] += dt; rVy[s] += G*dt; rVx[s] *= Math.exp(-dt*.6);
+    const ox = rX[s], oy = rY[s]; rX[s] += rVx[s]*dt; rY[s] += rVy[s]*dt;
+    if (rK[s] === 2) { // flung: hits the wall a moment later
+      if (rT[s] >= rTF[s]) { if (rX[s] > -.05 && rY[s] > -.05 && rX[s] < ASX + .05 && rY[s] < ASY + .05) wallSplat(rX[s], rY[s], rVx[s], rVy[s], rM[s]); rK[s] = 0; }
+      continue; }
+    // falling: lands on the chest if it is there
+    if (ancOK && rY[s] > ancY + .05 && rT[s] > .03) { const m = maskAt(rX[s]/ASX, rY[s]/ASY); if (m > .6 && rnd() < 1 - Math.exp(-Math.hypot(rX[s] - ox, rY[s] - oy)*40)) { bodyLand(rX[s], rY[s], rM[s]); rK[s] = 0; continue; } }
+    if (rY[s] > ASY + .1 || rT[s] > 3) rK[s] = 0;
+  }
+  // runners on the wall and the clothes
+  for (let s = 0; s < NRN; s++) { if (!nK[s]) continue;
+    const wall = nK[s] === 1, F = wall ? WWet : BWet, gw = wall ? WGW : BGW, gh = wall ? WGH : BGH, gc = wall ? WGC : BGC;
+    const step = nV[s]*dt/gc, rr = (.0036 + .0036*Math.sqrt(nM[s]))/gc, ns = Math.max(1, Math.ceil(step/(rr*.35)));
+    for (let q = 0; q < ns; q++) { nY[s] += step/ns; nX[s] += nW[s]*step*40/ns; splatG(F, gw, gh, nX[s], nY[s], rr, Math.min(.5, .5*step/ns/rr + .02)); }
+    nL[s] -= step; nV[s] *= Math.exp(-dt*.3);
+    if (nK[s] === 1) wallDirty = true; else bodyDirty = true;
+    if (nL[s] <= 0 || nY[s] > gh - 2 || nV[s] < .004) { splatG(F, gw, gh, nX[s], nY[s] - .5, (.0048 + .0046*Math.sqrt(nM[s]))/gc, .8); nK[s] = 0; }
+  }
+  // the wall's gloss fades fast; its stains stay a long time. Clothes soak in.
+  const kw = dt/5, kws = dt/400, kb = dt/(DRY*.6), kbs = dt/(DRY*8);
+  for (let k = 0; k < WWet.length; k++) { const h = WWet[k]; if (h > .002) { const l = h*kw; WWet[k] = h - l; WSt[k] = Math.min(1, WSt[k] + l); } if (WSt[k] > .002) WSt[k] *= 1 - kws; }
+  for (let k = 0; k < BWet.length; k++) { const h = BWet[k]; if (h > .002) { const l = h*kb; BWet[k] = h - l; BSt[k] = Math.min(1, BSt[k] + l*.9); } if (BSt[k] > .002) BSt[k] *= 1 - kbs; }
+  if (now - lastDirtyAt > 300) { wallDirty = true; bodyDirty = true; lastDirtyAt = now; }
+}
+let lastDirtyAt = 0;
+function wipeAll(){ HW.fill(0); ST.fill(0); HD.fill(0); WWet.fill(0); WSt.fill(0); BWet.fill(0); BSt.fill(0); dSt.fill(0); rK.fill(0); nK.fill(0); TIPS.forEach(t => { t.load = 0; t.carry = 0; }); wallDirty = bodyDirty = true; }
+
+/* ================= segmentation ================= */
+let segU8 = null, segW = 0, segH = 0, hasSeg = false, segSeen = -1e9;
+function ingestSeg(data, w, h, now){
+  if (!data || !(w > 0) || !(h > 0) || !Number.isInteger(w) || !Number.isInteger(h) || w*h > 4e6 || !(data.length >= w*h)) return false;
+  if (!segU8 || segU8.length !== w*h) segU8 = new Uint8Array(w*h);
+  for (let i = 0, n = w*h; i < n; i++) { const m = data[i]; segU8[i] = m > 0 ? (m >= 1 ? 255 : m*255) : 0; }
+  segW = w; segH = h; hasSeg = true; segSeen = now; segDirty = true; return true;
+}
+let segDirty = false;
+function maskAt(u, v){ if (!hasSeg) return modelFailed ? 1 : 0; const x = clamp(u*segW | 0, 0, segW - 1), y = clamp(v*segH | 0, 0, segH - 1); return segU8[y*segW + x]/255; }
+
+/* ================= WebGL ================= */
+const gl = cv.getContext('webgl2', { alpha: false, antialias: false, depth: true, premultipliedAlpha: false });
+const glReady = () => !!gl && !gl.isContextLost();
+const COMMON = `#version 300 es
+precision highp float;
+uniform sampler2D tV;
+uniform vec4 uCrop; uniform float uMir; uniform vec2 uRes;
+uniform int uKind; uniform vec3 uLiq, uF0, uEnvLo, uEnvHi, uStainC, uTint;
+uniform float uSat, uCon, uLift, uGam, uSB, uCamRefl, uSweep, uTime, uStainA;
+uniform vec3 uHand[84]; uniform int uHandN;
+float handCover(){ // 1 where a hand is in front (circles along the bones, canvas px)
+  float c = 0.;
+  for (int i = 0; i < 84; i++) { if (i >= uHandN) break; vec3 h = uHand[i]; float d = length(gl_FragCoord.xy - h.xy); c = max(c, 1. - smoothstep(h.z*.82, h.z, d)); }
+  return c;
+}
+vec2 toUV(vec2 su){ float x = uMir > .5 ? 1. - su.x : su.x; return vec2(uCrop.x + x*uCrop.z, uCrop.y + su.y*uCrop.w); }
+vec3 grade(vec3 c){ float l = dot(c, vec3(.299, .587, .114)); vec3 g = mix(vec3(l), c, uSat)*uTint; g = pow(clamp(g, 0., 1.), vec3(uGam)); g = (g - .5)*uCon + .5 + uLift; return clamp(g, 0., 1.); }
+float fxAt(vec2 su){ return 1. - smoothstep(uSweep - .03, uSweep + .03, su.y); }
+const vec3 KEY = vec3(-.32, .42, .85);
+const vec3 STRIP = vec3(.7792, .1199, .6152);
+vec3 env(vec3 r, vec2 su){
+  float sb = smoothstep(.9, .955, dot(r, KEY));
+  float st = smoothstep(.972, .99, dot(r, STRIP));
+  vec3 room = mix(uEnvLo, uEnvHi, smoothstep(-.15, .45, r.y));
+  vec3 cr = grade(texture(tV, toUV(clamp(su + r.xy*vec2(.24, -.24), .01, .99))).rgb);
+  return room + cr*uCamRefl + vec3(sb*uSB + st*uSB*.5);
+}
+vec3 liquid(vec3 n, vec2 su){
+  vec3 r = reflect(vec3(0., 0., -1.), n);
+  float fr = pow(1. - clamp(n.z, 0., 1.), 5.);
+  float dif = max(dot(n, KEY), 0.);
+  float sp = max(dot(n, normalize(KEY + vec3(0., 0., 1.))), 0.);
+  float hl = pow(sp, 90.)*1.1 + pow(sp, 14.)*.07;
+  if (uKind == 0) return uLiq*(.35 + .65*dif) + env(r, su)*(.04 + .9*fr) + vec3(hl);
+  if (uKind == 3) return uLiq*(.22 + .8*dif) + env(r, su)*(.035 + .8*fr) + vec3(hl*.8);
+  vec3 F = uF0 + (1. - uF0)*fr;
+  return env(r, su)*F + F*hl*.6;
+}
+`;
+const VS_Q = `#version 300 es
+in vec2 aP; out vec2 vUV; void main(){ vUV = vec2(aP.x*.5 + .5, .5 - aP.y*.5); gl_Position = vec4(aP, 0., 1.); }`;
+const FS_BG = COMMON + `
+uniform sampler2D tM, tW, tB;
+uniform float uHasM, uShadow, uGrain, uBodyOn;
+uniform vec3 uPA, uPB;
+uniform vec2 uAsp, uAnc, uWT, uBT, uBO, uMT;
+float maskS(vec2 uv){ // the segmenter's mask is coarse: a rotated-grid blur hides its stair steps
+  vec2 a = uMT*vec2(1.1, .45), b = vec2(-a.y, a.x);
+  return (2.*texture(tM, uv).r + texture(tM, uv + a).r + texture(tM, uv - a).r + texture(tM, uv + b).r + texture(tM, uv - b).r
+    + texture(tM, uv + 1.8*a + b).r + texture(tM, uv - 1.8*a - b).r + texture(tM, uv + 1.8*b - a).r + texture(tM, uv - 1.8*b + a).r)/10.;
+}
+in vec2 vUV; out vec4 o;
+float hash(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233)))*43758.5453); }
+vec2 bodyF(vec2 uv){ return (uv*uAsp - uAnc + uBO)/vec2(${(BGW*BGC).toFixed(4)}, ${(BGH*BGC).toFixed(4)}); }
+vec4 shadeField(sampler2D T, vec2 c0, vec2 cx, vec2 cy, vec2 su, float k){
+  vec4 t = texture(T, c0); float h0 = sqrt(clamp(t.r, 0., 1.)) + t.g*.3;
+  float hx = sqrt(clamp(texture(T, cx).r, 0., 1.)) + texture(T, cx).g*.3, hy = sqrt(clamp(texture(T, cy).r, 0., 1.)) + texture(T, cy).g*.3;
+  float wet = smoothstep(.12, .26, t.r), st = smoothstep(.05, .45, t.g);
+  vec3 n = normalize(vec3(-(hx - h0)*k, (hy - h0)*k, 1.));
+  vec3 c = mix(uStainC, liquid(n, su), wet);
+  return vec4(c, max(wet, st*uStainA));
+}
+void main(){
+  vec2 su = vUV, uv = toUV(su);
+  vec3 cam = texture(tV, uv).rgb;
+  float e = fxAt(su);
+  vec3 col = cam;
+  if (e > .001) {
+    float m = uHasM > .5 ? maskS(uv) : 1.;
+    float mm = smoothstep(.38, .8, m);
+    vec2 q = (su - vec2(.5, .36))*vec2(uRes.x/uRes.y, 1.);
+    float vg = smoothstep(.1, 1.3, length(q*vec2(.75, 1.)));
+    vec3 paper = mix(uPA, uPB, vg);
+    paper *= 1. - .05*smoothstep(.62, 1., su.y);
+    if (uHasM > .5) { float sh = textureLod(tM, toUV(su - vec2(.03*uRes.y/uRes.x, .022)), 3.5).r; paper *= 1. - uShadow*sh; }
+    // splatter on the wall
+    vec2 dW = uWT/uCrop.zw*.9;
+    vec4 w = shadeField(tW, uv, toUV(su + vec2(dW.x, 0.)), toUV(su + vec2(0., dW.y)), su, 3.2);
+    vec3 bg = mix(paper, w.rgb, w.a);
+    // the person, and what soaked into the clothes
+    vec3 per = grade(cam);
+    if (uBodyOn > .5) {
+      vec2 f0 = bodyF(uv); vec2 dB = uBT*${(BGW*BGC).toFixed(4)}/uAsp/uCrop.zw*.9;
+      if (f0.x > 0. && f0.y > 0. && f0.x < 1. && f0.y < 1.) {
+        vec4 b = shadeField(tB, f0, bodyF(toUV(su + vec2(dB.x, 0.))), bodyF(toUV(su + vec2(0., dB.y))), su, 3.);
+        per = mix(per, b.rgb, b.a*smoothstep(.5, .8, m)*(1. - handCover())); }
+    }
+    vec3 fx = mix(bg, per, mm);
+    col = mix(cam, fx, e);
+    // the edge of the paper as it unrolls
+    float d = su.y - uSweep;
+    if (abs(d) < .2) { col += vec3(.35)*exp(-d*d/.00004)*(1. - smoothstep(.95, 1.1, uSweep)); col *= 1. - .3*smoothstep(0., .012, d)*exp(-max(d, 0.)/.04)*(1. - smoothstep(.95, 1.1, uSweep)); }
+  }
+  col += (hash(su*uRes + fract(uTime*7.)*91.) - .5)*uGrain;
+  o = vec4(col, 1.);
+}`;
+const VS_FACE = `#version 300 es
+in vec3 aP; in vec2 aT; in vec3 aN;
+uniform vec4 uCrop; uniform float uMir;
+out vec2 vT; out vec3 vN; out vec2 vSU;
+void main(){
+  vec2 su = vec2((aP.x - uCrop.x)/uCrop.z, (aP.y - uCrop.y)/uCrop.w); if (uMir > .5) su.x = 1. - su.x;
+  vSU = su; vT = aT; vN = aN;
+  gl_Position = vec4(su.x*2. - 1., 1. - su.y*2., clamp(aP.z*2.5, -.98, .98), 1.);
+}`;
+const FS_FACE = COMMON + `
+uniform sampler2D tF; uniform vec2 uFT; uniform vec3 uEx, uEy; uniform float uFxA;
+in vec2 vT; in vec3 vN; in vec2 vSU; out vec4 o;
+float hgt(vec2 t){ vec4 c = texture(tF, t); return sqrt(clamp(c.r, 0., 1.)) + c.g*.25; }
+void main(){
+  vec4 c = texture(tF, vT);
+  float h0 = c.r + c.g*.35;
+  float gx = (hgt(vT + vec2(uFT.x*1.5, 0.)) - hgt(vT - vec2(uFT.x*1.5, 0.)))/3., gy = (hgt(vT + vec2(0., uFT.y*1.5)) - hgt(vT - vec2(0., uFT.y*1.5)))/3.;
+  vec3 n = normalize(normalize(vN) - (gx*uEx + gy*uEy)*5.5);
+  float wet = smoothstep(.13, .27, c.r), st = smoothstep(.06, .5, c.g);
+  vec3 col = mix(uStainC, liquid(n, vSU), wet);
+  float a = max(wet, st*uStainA)*fxAt(vSU)*uFxA*(1. - handCover());
+  if (a < .003) discard;
+  o = vec4(col, a);
+}`;
+const VS_DROP = `#version 300 es
+in vec2 aP; in vec2 aQ; in vec2 aR;
+out vec2 vQ; out vec2 vR; out vec2 vSU;
+void main(){ vQ = aQ; vR = aR; vSU = vec2(aP.x*.5 + .5, .5 - aP.y*.5); gl_Position = vec4(aP, 0., 1.); }`;
+const FS_DROP = COMMON + `
+uniform float uFxA;
+in vec2 vQ; in vec2 vR; in vec2 vSU; out vec4 o;
+void main(){
+  float d = length(vQ); if (d > 1.) discard;
+  vec2 q = vec2(vQ.x*vR.x - vQ.y*vR.y, vQ.x*vR.y + vQ.y*vR.x);
+  vec3 n = normalize(vec3(q*1.1, sqrt(max(0., 1. - d*d))));
+  vec3 col = liquid(n, vSU);
+  o = vec4(col, (1. - smoothstep(.82, 1., d))*fxAt(vSU)*uFxA);
+}`;
+let P = {};
+function sh(type, src){ const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+function prog(vs, fs){ const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p)); p.u = {}; return p; }
+const U = (p, n) => (n in p.u) ? p.u[n] : (p.u[n] = gl.getUniformLocation(p, n));
+function mkTex(filter, mip){ const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mip ? gl.LINEAR_MIPMAP_LINEAR : filter); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); return t; }
+let tV, tM, tF, tW, tB, qVAO, fVAO, dVAO, fPosB, fNorB, dBuf, glOK = false;
+const fPos = new Float32Array(NV*3), dData = new Float32Array((NFR + 8)*6*6);
+function glInit(){
+  if (!gl) return false;
+  try {
+    P.bg = prog(VS_Q, FS_BG); P.face = prog(VS_FACE, FS_FACE); P.drop = prog(VS_DROP, FS_DROP);
+    tV = mkTex(gl.LINEAR); tM = mkTex(gl.LINEAR, true); tF = mkTex(gl.LINEAR); tW = mkTex(gl.LINEAR); tB = mkTex(gl.LINEAR);
+    gl.bindTexture(gl.TEXTURE_2D, tM); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([0])); gl.generateMipmap(gl.TEXTURE_2D);
+    for (const t of [tF, tW, tB]) { gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4)); }
+    gl.bindTexture(gl.TEXTURE_2D, tV); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+    // quad
+    qVAO = gl.createVertexArray(); gl.bindVertexArray(qVAO);
+    const qb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, qb); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]), gl.STATIC_DRAW);
+    let l = gl.getAttribLocation(P.bg, 'aP'); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 2, gl.FLOAT, false, 0, 0);
+    // face mesh
+    fVAO = gl.createVertexArray(); gl.bindVertexArray(fVAO);
+    fPosB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, fPosB); gl.bufferData(gl.ARRAY_BUFFER, fPos, gl.DYNAMIC_DRAW);
+    l = gl.getAttribLocation(P.face, 'aP'); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 3, gl.FLOAT, false, 0, 0);
+    const tc = new Float32Array(NV*2); for (let i = 0; i < NV; i++) { tc[i*2] = (CV[i*3] - FX0)/(FX1 - FX0); tc[i*2 + 1] = (CV[i*3 + 1] - FY0)/(FY1 - FY0); }
+    const tb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, tb); gl.bufferData(gl.ARRAY_BUFFER, tc, gl.STATIC_DRAW);
+    l = gl.getAttribLocation(P.face, 'aT'); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 2, gl.FLOAT, false, 0, 0);
+    fNorB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, fNorB); gl.bufferData(gl.ARRAY_BUFFER, LN, gl.DYNAMIC_DRAW);
+    l = gl.getAttribLocation(P.face, 'aN'); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 3, gl.FLOAT, false, 0, 0);
+    const ib = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, TRI, gl.STATIC_DRAW);
+    // drops
+    dVAO = gl.createVertexArray(); gl.bindVertexArray(dVAO);
+    dBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, dBuf); gl.bufferData(gl.ARRAY_BUFFER, dData.byteLength, gl.DYNAMIC_DRAW);
+    for (const [n, o] of [['aP', 0], ['aQ', 2], ['aR', 4]]) { l = gl.getAttribLocation(P.drop, n); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 2, gl.FLOAT, false, 24, o*4); }
+    gl.bindVertexArray(null);
+    glOK = true;
+  } catch (e) { console.warn(e); glOK = false; }
+  return glOK;
+}
+const HAND_U = new Float32Array(84*3); let handN = 0;
+const BONES = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12], [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [0, 17], [17, 18], [18, 19], [19, 20]];
+function handCircles(now){
+  handN = 0; if (!HL[0] && !HL[1]) return;
+  const c = crop(), pxS = cv.width/(ASX*c[2]);
+  const toPx = (x, y) => { let su = (x/ASX - c[0])/c[2]; const sv = (y/ASY - c[1])/c[3]; if (mirrored()) su = 1 - su; return [su*cv.width, (1 - sv)*cv.height]; };
+  for (const l of HL) { if (!l || now - l.t > 400) continue;
+    const d = Math.hypot(l.x[9] - l.x[0], l.y[9] - l.y[0])*pxS; if (!(d > 1)) continue;
+    const put = (x, y, r) => { if (handN >= 84) return; const q = toPx(x, y); HAND_U[handN*3] = q[0]; HAND_U[handN*3 + 1] = q[1]; HAND_U[handN*3 + 2] = r; handN++; };
+    for (let i = 0; i < 21; i++) put(l.x[i], l.y[i], d*([0, 1, 5, 9, 13, 17].includes(i) ? .32 : .17));
+    for (const [a, b] of BONES) put((l.x[a] + l.x[b])/2, (l.y[a] + l.y[b])/2, d*(b <= 4 || b > 17 ? .17 : a === 0 || [5, 9, 13].includes(a) && [9, 13, 17].includes(b) ? .34 : .17));
+    put((l.x[0] + l.x[9])/2, (l.y[0] + l.y[9])/2, d*.5); put((l.x[5] + l.x[17] + l.x[0])/3, (l.y[5] + l.y[17] + l.y[0])/3, d*.45); }
+}
+function look(p){ // shared look uniforms
+  const L = LK;
+  gl.uniform1i(U(p, 'uKind'), L.kind); gl.uniform3fv(U(p, 'uLiq'), L.liq); gl.uniform3fv(U(p, 'uF0'), L.f0); gl.uniform3fv(U(p, 'uEnvLo'), L.envLo); gl.uniform3fv(U(p, 'uEnvHi'), L.envHi);
+  gl.uniform3fv(U(p, 'uStainC'), L.stain); gl.uniform3fv(U(p, 'uTint'), L.tint); gl.uniform1f(U(p, 'uStainA'), L.stainA);
+  gl.uniform1f(U(p, 'uSat'), L.sat); gl.uniform1f(U(p, 'uCon'), L.con); gl.uniform1f(U(p, 'uLift'), L.lift); gl.uniform1f(U(p, 'uGam'), L.gam);
+  gl.uniform1f(U(p, 'uSB'), L.sb); gl.uniform1f(U(p, 'uCamRefl'), L.camRefl);
+  const c = crop(); gl.uniform4f(U(p, 'uCrop'), c[0], c[1], c[2], c[3]); gl.uniform1f(U(p, 'uMir'), mirrored() ? 1 : 0);
+  gl.uniform2f(U(p, 'uRes'), cv.width, cv.height); gl.uniform1f(U(p, 'uSweep'), sweepY); gl.uniform1f(U(p, 'uTime'), performance.now()/1000);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tV); gl.uniform1i(U(p, 'tV'), 0);
+  gl.uniform1i(U(p, 'uHandN'), handN); if (handN) gl.uniform3fv(U(p, 'uHand'), HAND_U, 0, handN*3);
+}
+function upField(tex, F, S2, u8, w, h){
+  for (let k = 0, n = w*h; k < n; k++) { const a = F[k], b = S2[k]; u8[k*4] = a >= 1 ? 255 : a*255; u8[k*4 + 1] = b >= 1 ? 255 : b*255; u8[k*4 + 2] = 0; u8[k*4 + 3] = 255; }
+  gl.bindTexture(gl.TEXTURE_2D, tex); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, u8);
+}
+const fSum = new Float32Array(FN);
+function render(now){
+  gl.viewport(0, 0, cv.width, cv.height); handCircles(now);
+  if (camOK && vid.readyState >= 2 && vid.videoWidth) { gl.bindTexture(gl.TEXTURE_2D, tV); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, vid); } catch (e) {} }
+  if (segDirty && segU8) { segDirty = false; gl.bindTexture(gl.TEXTURE_2D, tM); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, segW, segH, 0, gl.RED, gl.UNSIGNED_BYTE, segU8); gl.generateMipmap(gl.TEXTURE_2D); }
+  const active = sweepY > -.1;
+  if (active && wallDirty) { wallDirty = false; upField(tW, WWet, WSt, wU8, WGW, WGH); }
+  if (active && bodyDirty) { bodyDirty = false; upField(tB, BWet, BSt, bU8, BGW, BGH); }
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+  const p = P.bg; gl.useProgram(p); look(p);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, tM); gl.uniform1i(U(p, 'tM'), 1);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, tW); gl.uniform1i(U(p, 'tW'), 2);
+  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, tB); gl.uniform1i(U(p, 'tB'), 3);
+  gl.uniform1f(U(p, 'uHasM'), hasSeg && !modelFailed ? 1 : 0); gl.uniform1f(U(p, 'uShadow'), LK.shadow); gl.uniform1f(U(p, 'uGrain'), LK.grain);
+  gl.uniform3fv(U(p, 'uPA'), LK.pa); gl.uniform3fv(U(p, 'uPB'), LK.pb);
+  gl.uniform2f(U(p, 'uAsp'), ASX, ASY); gl.uniform2f(U(p, 'uAnc'), ancX, ancY); gl.uniform2f(U(p, 'uBO'), BOX, BOY);
+  gl.uniform2f(U(p, 'uWT'), 1/WGW, 1/WGH); gl.uniform2f(U(p, 'uBT'), 1/BGW, 1/BGH); gl.uniform2f(U(p, 'uMT'), 1/Math.max(1, segW), 1/Math.max(1, segH)); gl.uniform1f(U(p, 'uBodyOn'), ancOK ? 1 : 0);
+  gl.bindVertexArray(qVAO); gl.drawArrays(gl.TRIANGLES, 0, 6);
+  if (!active) { gl.bindVertexArray(null); return; }
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  // the face: the live mesh, wearing the tear field
+  if (faceLive(now)) {
+    for (let k = 0; k < FN; k++) fSum[k] = HW[k] + HD[k];
+    upField(tF, fSum, ST, fU8, FW, FH);
+    for (let i = 0; i < NV; i++) { fPos[i*3] = LM[i*3]; fPos[i*3 + 1] = LM[i*3 + 1]; fPos[i*3 + 2] = LM[i*3 + 2]; }
+    gl.bindBuffer(gl.ARRAY_BUFFER, fPosB); gl.bufferSubData(gl.ARRAY_BUFFER, 0, fPos);
+    gl.bindBuffer(gl.ARRAY_BUFFER, fNorB); gl.bufferSubData(gl.ARRAY_BUFFER, 0, LN);
+    const f = P.face; gl.useProgram(f); look(f);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, tF); gl.uniform1i(U(f, 'tF'), 1);
+    gl.uniform2f(U(f, 'uFT'), 1/FW, 1/FH); gl.uniform3fv(U(f, 'uEx'), EXS); gl.uniform3fv(U(f, 'uEy'), EYS); gl.uniform1f(U(f, 'uFxA'), 1);
+    gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.bindVertexArray(fVAO); gl.drawElements(gl.TRIANGLES, TRI.length, gl.UNSIGNED_SHORT, 0);
+    gl.disable(gl.DEPTH_TEST);
+  }
+  // falling and flying drops, ink on the fingertips
+  const n = buildDrops(now);
+  if (n) { const d = P.drop; gl.useProgram(d); look(d); gl.uniform1f(U(d, 'uFxA'), 1);
+    gl.bindBuffer(gl.ARRAY_BUFFER, dBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, dData, 0, n*36);
+    gl.bindVertexArray(dVAO); gl.drawArrays(gl.TRIANGLES, 0, n*6); }
+  gl.bindVertexArray(null); gl.disable(gl.BLEND);
+}
+// S units (video image) -> clip space
+function toClip(x, y, o){ const c = crop(); let su = (x/ASX - c[0])/c[2]; const sv = (y/ASY - c[1])/c[3]; if (mirrored()) su = 1 - su; o[0] = su*2 - 1; o[1] = 1 - sv*2; }
+const CL = [0, 0];
+function quad(n, x, y, rx, ry, ang){ // an ellipse: rx along ang, ry across (S units)
+  const c = crop(), k = 1/(ASX*c[2]), sx = 2*k, sy = 2/(ASY*c[3]);   // S units -> clip units
+  toClip(x, y, CL); const mir = mirrored() ? -1 : 1, dx = Math.cos(ang)*mir, dy = -Math.sin(ang);   // the long axis, on screen (y up)
+  const ax = dx*rx*sx, ay = dy*rx*sy, bx = -dy*ry*sx, by = dx*ry*sy;
+  const cr = dx, sr = dy;
+  const V = [[-1, -1], [1, -1], [-1, 1], [-1, 1], [1, -1], [1, 1]];
+  let o = n*36;
+  for (const [u, v] of V) { dData[o++] = CL[0] + ax*u + bx*v; dData[o++] = CL[1] + ay*u + by*v; dData[o++] = u; dData[o++] = v; dData[o++] = cr; dData[o++] = sr; }
+}
+function buildDrops(now){
+  let n = 0;
+  for (let s = 0; s < NFR && n < NFR; s++) { if (!rK[s]) continue;
+    const sp = Math.hypot(rVx[s], rVy[s]), r = .0045 + .0085*Math.sqrt(rM[s]), st = 1 + Math.min(2.2, sp*.35);
+    quad(n++, rX[s], rY[s], r*st, r/Math.sqrt(st), Math.atan2(rVy[s], rVx[s])); }
+  for (const t of TIPS) if (t.has && t.load > .03 && n < NFR + 6) { const r = .004 + .006*Math.sqrt(Math.min(1.5, t.load)); quad(n++, t.x, t.y + r*.5, r*.9, r*1.15, 0); }
+  return n;
+}
+
+/* ================= the looks ================= */
+const LOOKS = [
+  { id: 'INK', jp: '墨', kind: 0, dark: false, theme: '#e9e7e2', liq: [.012, .012, .015], f0: [.04, .04, .04], envLo: [.55, .55, .56], envHi: [.98, .98, .97], sb: 15, camRefl: .25,
+    stain: [.07, .07, .08], stainA: .78, pa: [.945, .941, .925], pb: [.80, .795, .78], sat: .16, tint: [.97, .99, 1.04], gam: .86, con: 1.12, lift: .03, shadow: .16, grain: .035 },
+  { id: 'GOLD', jp: '金', kind: 1, dark: true, theme: '#0d0c0b', liq: [1, .78, .4], f0: [1, .71, .29], envLo: [.02, .018, .015], envHi: [.32, .27, .2], sb: 3.2, camRefl: .55,
+    stain: [.42, .3, .1], stainA: .55, pa: [.06, .055, .05], pb: [.012, .011, .01], sat: .08, tint: [1.04, 1, .94], gam: 1.15, con: 1.3, lift: -.04, shadow: .0, grain: .045 },
+  { id: 'MERCURY', jp: '水銀', kind: 2, dark: false, theme: '#b4b8bd', liq: [.8, .8, .8], f0: [.86, .88, .9], envLo: [.0, .0, .01], envHi: [.5, .52, .55], sb: 4, camRefl: .55,
+    stain: [.38, .39, .41], stainA: .5, pa: [.74, .75, .77], pb: [.46, .47, .49], sat: 0, tint: [1, 1, 1], gam: 1, con: 1.22, lift: -.02, shadow: .22, grain: .04 },
+  { id: 'MILK', jp: '乳', kind: 3, dark: true, theme: '#19191b', liq: [.95, .94, .91], f0: [.04, .04, .04], envLo: [.08, .08, .09], envHi: [.4, .4, .42], sb: 9, camRefl: .1,
+    stain: [.86, .85, .82], stainA: .45, pa: [.13, .13, .14], pb: [.035, .035, .04], sat: 0, tint: [.97, .99, 1.03], gam: 1.1, con: 1.28, lift: -.05, shadow: .0, grain: .05 },
+];
+let lookI = 0, LK = LOOKS[0];
+function setLook(i){ lookI = (i + LOOKS.length) % LOOKS.length; LK = LOOKS[lookI]; $('look').textContent = LK.id; $('sub').textContent = LK.id + ' ／ ' + LK.jp;
+  document.body.classList.toggle('dk', LK.dark && fx); document.querySelector('meta[name=theme-color]').content = LK.theme; }
+
+/* ================= camera ================= */
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+const mirrored = () => facing === 'user';
+function crop(){ const va = VW/VH; if (va > A) { const sw = A/va; return [(1 - sw)/2, 0, sw, 1]; } const shh = va/A; return [0, (1 - shh)/2, 1, shh]; }
+function resize(){
+  DPR = Math.min(window.devicePixelRatio || 1, 2); const w = Math.round(innerWidth*DPR), h = Math.round(innerHeight*DPR);
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; } W = w; H2 = h; A = w/h;
+}
+
+/* ================= switching: the paper comes down ================= */
+let fx = false, sweepY = -.2, sweepFrom = -.2, sweepTo = -.2, sweepT0 = 0, sweepOverride = null, firstTears = false;
+const fxOn = () => fx;
+const sweepDone = () => fx && sweepY >= 1.1;
+function setFx(on, now = performance.now()){
+  if (on === fx) return; fx = on; sweepFrom = sweepY; sweepTo = on ? 1.2 : -.2; sweepT0 = now; firstTears = false;
+  $('fx').classList.toggle('on', on); $('fx').textContent = on ? '素のカメラへ' : '黒い涙を流す';
+  document.body.classList.toggle('dk', LK.dark && on);
+  sweepSound(on);
+}
+function stepSweep(now){
+  if (sweepOverride !== null) { sweepY = sweepOverride; return; }
+  const dur = fx ? 1600 : 1100, t = clamp((now - sweepT0)/dur, 0, 1), e = fx ? t*t*(3 - 2*t) : 1 - (1 - t)*(1 - t);
+  sweepY = sweepFrom + (sweepTo - sweepFrom)*e;
+  if (!fx && t >= 1 && sweepY <= -.15 && (dSt.some(v => v) || rK.some(v => v))) wipeAll();
+  // the first tears well up as the paper passes the eyes
+  if (fx && !firstTears && faceOK) { const c = crop(), ey = ((PY[159] + PY[386])/2/ASY - c[1])/c[3];
+    if (sweepY > ey + .05) { firstTears = true; emit(0, .9, 4.5); emit(1, .85, 4.2); spontT = [2.4, 3.3]; } }
+}
+
+/* ================= sound ================= */
+let ac = null, master = null, recDest = null, noiseB = null, sndOn = true, plipN = 0, plipT = 0;
+function audioInit(){
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+    if (!ac) { ac = new AC(); master = ac.createGain(); master.gain.value = .8; master.connect(ac.destination);
+      recDest = ac.createMediaStreamDestination(); master.connect(recDest);
+      noiseB = ac.createBuffer(1, ac.sampleRate, ac.sampleRate); const d = noiseB.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random()*2 - 1; }
+    if (ac.state !== 'running') ac.resume().catch(() => {});
+  } catch (e) { ac = null; }
+}
+function plip(g, wall){ // a drop meeting the wall (bright) or the clothes (dull)
+  if (!ac || !sndOn || ac.state !== 'running') return; const now = ac.currentTime; if (now - plipT < .03 || plipN > 10) return; plipT = now; plipN++;
+  const t = now + .005, f0 = wall ? 820 + Math.random()*700 : 320 + Math.random()*160;
+  const o = ac.createOscillator(); o.type = 'sine'; o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f0*.42, t + .07);
+  const e = ac.createGain(); e.gain.setValueAtTime(0, t); e.gain.linearRampToValueAtTime(.16*g, t + .004); e.gain.exponentialRampToValueAtTime(.001, t + (wall ? .11 : .07));
+  o.connect(e); e.connect(master); o.start(t); o.stop(t + .14);
+  const s = ac.createBufferSource(); s.buffer = noiseB; const bp = ac.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = wall ? 3200 : 1200; bp.Q.value = 1.4;
+  const ne = ac.createGain(); ne.gain.setValueAtTime(.12*g, t); ne.gain.exponentialRampToValueAtTime(.001, t + .025); s.connect(bp); bp.connect(ne); ne.connect(master); s.start(t, Math.random()*.8, .04);
+  setTimeout(() => { plipN = Math.max(0, plipN - 1); }, 140);
+}
+function tone(g){ // a low swell when the eyes open on a flood
+  if (!ac || !sndOn || ac.state !== 'running') return; const t = ac.currentTime + .01;
+  const o = ac.createOscillator(); o.type = 'sine'; o.frequency.value = 55; const o2 = ac.createOscillator(); o2.type = 'sine'; o2.frequency.value = 82.4;
+  const e = ac.createGain(); e.gain.setValueAtTime(0, t); e.gain.linearRampToValueAtTime(g, t + .5); e.gain.exponentialRampToValueAtTime(.001, t + 3.2);
+  o.connect(e); o2.connect(e); e.connect(master); o.start(t); o2.start(t); o.stop(t + 3.3); o2.stop(t + 3.3);
+}
+function sweepSound(on){
+  if (!ac || !sndOn || ac.state !== 'running') return; const t = ac.currentTime + .01, d = on ? 1.5 : 1.0;
+  const s = ac.createBufferSource(); s.buffer = noiseB; s.loop = true; const f = ac.createBiquadFilter(); f.type = 'bandpass'; f.Q.value = .8;
+  f.frequency.setValueAtTime(on ? 300 : 2400, t); f.frequency.exponentialRampToValueAtTime(on ? 2400 : 300, t + d);
+  const e = ac.createGain(); e.gain.setValueAtTime(0, t); e.gain.linearRampToValueAtTime(.06, t + .15); e.gain.linearRampToValueAtTime(.045, t + d*.8); e.gain.exponentialRampToValueAtTime(.001, t + d + .2);
+  s.connect(f); f.connect(e); e.connect(master); s.start(t); s.stop(t + d + .3);
+  if (on) { const o = ac.createOscillator(); o.frequency.setValueAtTime(70, t + d - .05); o.frequency.exponentialRampToValueAtTime(38, t + d + .5);
+    const g = ac.createGain(); g.gain.setValueAtTime(0, t + d - .05); g.gain.linearRampToValueAtTime(.22, t + d); g.gain.exponentialRampToValueAtTime(.001, t + d + .7);
+    o.connect(g); g.connect(master); o.start(t + d - .06); o.stop(t + d + .8); }
+}
+
+/* ================= models ================= */
+let fl = null, seg = null, hl = null, modelFailed = false, testHook = null, lastVT = -1, lastTs = 0, tick = 0, loading = false;
+async function initModels(){
+  if (loading || fl || testHook) return; loading = true;
+  if (window.__shizukuHook && typeof window.__shizukuHook === 'object') { testHook = window.__shizukuHook; loading = false; readyMsg(); return; }
+  try {
+    const V = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+    const fs = await V.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    const fo = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task', delegate: d }, runningMode: 'VIDEO', numFaces: 1 });
+    try { fl = await V.FaceLandmarker.createFromOptions(fs, fo('GPU')); } catch (e) { fl = await V.FaceLandmarker.createFromOptions(fs, fo('CPU')); }
+    const so = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite', delegate: d },
+      runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false });
+    try { seg = await V.ImageSegmenter.createFromOptions(fs, so('GPU')); } catch (e) { try { seg = await V.ImageSegmenter.createFromOptions(fs, so('CPU')); } catch (e2) { seg = null; } }
+    const ho = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate: d }, runningMode: 'VIDEO', numHands: 2 });
+    try { hl = await V.HandLandmarker.createFromOptions(fs, ho('GPU')); } catch (e) { try { hl = await V.HandLandmarker.createFromOptions(fs, ho('CPU')); } catch (e2) { hl = null; } }
+    if (!seg) modelFailed = true;
+    readyMsg();
+  } catch (e) { console.warn(e); fl = null; modelFailed = true;
+    say('顔の検出を読み込めませんでした：' + (e && e.message || e) + '\n（ネット接続を確認）白いスタジオだけを映します。', 12000); }
+  loading = false;
+}
+function readyMsg(){ say(fx ? '' : '顔を映して、下の「黒い涙を流す」を押してください。', 7000); }
+function detect(now){
+  if (!camOK || vid.readyState < 2) return false;
+  if (testHook) { let f = null, s = null, h = null;
+    try { f = testHook.face ? testHook.face(now) : null; } catch (e) { f = null; }
+    try { s = testHook.seg ? testHook.seg(now) : null; } catch (e) { s = null; }
+    try { h = testHook.hands ? testHook.hands(now) : null; } catch (e) { h = null; }
+    if (s && s.data) ingestSeg(s.data, s.w, s.h, now);
+    ingestHands(h, now);
+    return f ? ingestFace(f, now) : lost(); }
+  if (vid.currentTime === lastVT) return false;
+  lastVT = vid.currentTime; const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts; tick++;
+  if (seg && tick % 2 === 0) { try { seg.segmentForVideo(vid, ts, r => { const ms = r && r.confidenceMasks; if (!ms || !ms.length) return; const mk = ms[ms.length - 1];
+    try { ingestSeg(mk.getAsFloat32Array(), mk.width, mk.height, now); } catch (e) {} }); } catch (e) {} }
+  if (hl && tick % 2 === 1) { try { const r = hl.detectForVideo(vid, ts); ingestHands(r && r.landmarks, now); } catch (e) { ingestHands(null, now); } }
+  if (!fl) return false;
+  let r = null; try { r = fl.detectForVideo(vid, ts); } catch (e) { return false; }
+  const lm = r && r.faceLandmarks && r.faceLandmarks[0];
+  return lm ? ingestFace(lm, now) : lost();
+}
+
+/* ================= the frame ================= */
+let lastT = performance.now(), fpsA = 30, shotReq = false;
+function frame(now){
+  requestAnimationFrame(frame);
+  const rdt = (now - lastT)/1000, dt = clamp(rdt, 0, .1); lastT = now; if (rdt > 0) fpsA += (1/Math.max(rdt, .001) - fpsA)*.05;
+  resize(); if (vid.videoWidth) { vidDims(); wallSetup(); }
+  const obs = detect(now);
+  const live = faceLive(now);
+  if (!live && faceOK && now - faceSeen > 600) lost();
+  if (obs) { eyesStep(now); headStep(now); ancX = PX[152]; ancY = PY[152]; ancOK = true; }
+  stepSweep(now);
+  if (sweepY > -.1) {
+    if (live) faceStep(dt, now);
+    freeStep(dt, now);
+    tipsStep(dt, now, live);
+  }
+  if (glOK && glReady()) render(now); else draw2d();
+  if (shotReq) { shotReq = false; saveShot(); }
+}
+let ctx2 = null;
+function draw2d(){ // without WebGL2: just the camera
+  if (gl) return; if (!ctx2) ctx2 = cv.getContext('2d'); if (!ctx2 || !camOK) return; const c = crop();
+  ctx2.save(); if (mirrored()) { ctx2.translate(W, 0); ctx2.scale(-1, 1); } ctx2.drawImage(vid, c[0]*VW, c[1]*VH, c[2]*VW, c[3]*VH, 0, 0, W, H2); ctx2.restore();
+}
+
+/* ================= the start card's drop ================= */
+(function logo(){
+  const c = $('logo'), g = c.getContext('2d'), w = c.width, h = c.height;
+  const x = w/2, y = h*.62, r = w*.2;
+  g.beginPath(); g.moveTo(x, h*.16); g.bezierCurveTo(x + r*.25, y - r*1.6, x + r, y - r*.9, x + r, y); g.arc(x, y, r, 0, Math.PI); g.bezierCurveTo(x - r, y - r*.9, x - r*.25, y - r*1.6, x, h*.16);
+  const gr = g.createLinearGradient(0, h*.16, 0, y + r); gr.addColorStop(0, '#1b1b1d'); gr.addColorStop(1, '#030304'); g.fillStyle = gr; g.fill();
+  g.beginPath(); g.ellipse(x - r*.42, y - r*.3, r*.13, r*.36, -.35, 0, 7); g.fillStyle = 'rgba(255,255,255,.85)'; g.fill();
+  g.beginPath(); g.ellipse(x + r*.45, y + r*.35, r*.05, r*.12, .5, 0, 7); g.fillStyle = 'rgba(255,255,255,.35)'; g.fill();
+})();
+
+/* ================= UI ================= */
+$('go').onclick = async () => {
+  $('go').disabled = true; $('err').textContent = ''; audioInit();
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  if (!glInit()) say('この端末では WebGL2 が使えないため、素のカメラのみです。', 8000);
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  say('顔の検出を読み込み中…'); initModels();
+};
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  lastVT = -1; hasSeg = false; lost(); wallKey = '';
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+cv.addEventListener('pointerdown', () => { const pn = $('panel'); if (!pn.classList.contains('hide')) { pn.classList.add('hide'); return; }
+  audioInit(); if (!fx) { setFx(true); return; } if (sweepDone()) { emit(0, .8 + rnd()*.4); emit(1, .8 + rnd()*.4); } });
+$('look').onclick = () => setLook(lookI + 1);
+$('fx').onclick = () => { audioInit(); setFx(!fx); };
+$('flow').oninput = e => { FLOW = +e.target.value; };
+$('mob').oninput = e => { MOB = +e.target.value; };
+$('dry').oninput = e => { DRY = +e.target.value; };
+$('fling').oninput = e => { FLING = +e.target.value; };
+$('wipeAll').onclick = () => wipeAll();
+$('snd').onclick = e => { sndOn = !sndOn; e.currentTarget.textContent = sndOn ? '音：あり' : '音：なし'; };
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'shizuku_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording') { mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder) { say('このブラウザでは録画できません', 3000); return; }
+  audioInit();
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracks), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err) { say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'shizuku_' + Date.now() + '.' + ext;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+
+/* ================= for the checks ================= */
+window.__shizuku = {
+  state: () => { let drops = 0, running = 0, mass = 0, cx = 0, cy = 0; for (let i = 0; i < NFD; i++) if (dSt[i]) { drops++; if (dSt[i] === 2) running++; mass += dM[i]; cx += dX[i]; cy += dY[i]; }
+    let wet = 0, stain = 0; for (let k = 0; k < FN; k++) { wet += HW[k] > .15 ? 1 : 0; stain += ST[k] > .1 ? 1 : 0; }
+    let wall = 0; for (let k = 0; k < WWet.length; k++) if (WWet[k] + WSt[k] > .15) wall++;
+    let body = 0; for (let k = 0; k < BWet.length; k++) if (BWet[k] + BSt[k] > .15) body++;
+    let falling = 0, flying = 0; for (let i = 0; i < NFR; i++) { if (rK[i] === 1) falling++; if (rK[i] === 2) flying++; }
+    return { fx, sweep: +sweepY.toFixed(3), look: LK.id, gl: glOK, face: faceOK, hasSeg, modelFailed, test: !!testHook, drops, running, mass: +mass.toFixed(2),
+      dropCx: drops ? +(cx/drops).toFixed(2) : null, dropCy: drops ? +(cy/drops).toFixed(2) : null, wetCells: wet, stainCells: stain, wallCells: wall, bodyCells: body, falling, flying,
+      g: [+gC[0].toFixed(3), +gC[1].toFixed(3), +gC[2].toFixed(3)], shake: +shake.toFixed(2), hdt: +lastHdt.toFixed(3), tips: TIPS.map(t => ({ has: t.has, cin: t.cin, load: +t.load.toFixed(3) })),
+      eyes: eyeSt.map(e => e.closed), bothShut: !!bothT0, floods: floodN, blinks: blinkN, obsN, fps: +fpsA.toFixed(1), W, H: H2, err: $('err').textContent, faceScale: +faceScale.toFixed(4), anc: [+ancX.toFixed(3), +ancY.toFixed(3)] }; },
+  set: o => { if ('seed' in o) rnd = srand(o.seed); if ('fx' in o) setFx(!!o.fx); if ('settle' in o) { sweepOverride = null; sweepT0 = -1e9; }
+    if ('sweep' in o) sweepOverride = o.sweep === null ? null : +o.sweep;
+    if ('look' in o) { const i = LOOKS.findIndex(l => l.id === o.look); if (i >= 0) setLook(i); }
+    if ('flow' in o) FLOW = o.flow; if ('mob' in o) MOB = o.mob; if ('dry' in o) DRY = o.dry; if ('fling' in o) FLING = o.fling; if ('wipe' in o) wipeAll();
+    if ('emit' in o) { emit(0, o.emit); emit(1, o.emit); } },
+  // canonical point -> where it is on screen now (S units), and the screen position of the drops
+  screenOf: (x, y) => { const k = cellAt(x, y); return onFace(k) && cellScreen(k, TMP) ? [TMP[0], TMP[1]] : null; },
+  drops: () => { const r = []; for (let i = 0; i < NFD; i++) if (dSt[i]) r.push([+dX[i].toFixed(2), +dY[i].toFixed(2), +dM[i].toFixed(2), dSt[i]]); return r; },
+  fieldAt: (x, y) => { const k = cellAt(x, y); return k < 0 ? null : [HW[k], ST[k]]; },
+  wetBox: () => { let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9; for (let k = 0; k < FN; k++) if (HW[k] + ST[k] > .2) { const x = FX0 + (k % FW + .5)*CELL, y = FY0 + ((k/FW | 0) + .5)*CELL; x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); } return [x0, x1, y0, y1]; },
+};
+setLook(0);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
