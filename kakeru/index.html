@@ -1,0 +1,636 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<title>KAKERU ─ ふたつの光をかけ合わせて放つ</title>
+<meta name="description" content="指2本の先に灯した光をかけ合わせて放つと、当たった物に星・花・氷の魔法がかかる。撮影と録画ができる。">
+<!--
+  かける（KAKERU）── オーナー（アパート / APARTMENT）が持ち込んだ作品。
+  仕組み・シェーダ・三つの術・音・画面・色・言葉はオーナーのもの。
+  ギャラリーで足したもの：REC-FIX と RESUME-FIX、題名と説明、⟲ カメラ、右上の撮影ボタン、カメラが使えないときの決まった文言、
+  カメラの切り替え・再生・録画が失敗したときの扱い、手の点の確認。魔法がゆっくりした動きにもついていくようにした。
+-->
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#0b0a10">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Kaisei+Decol:wght@400;700&display=swap">
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;overflow:hidden;background:#0b0a10;color:#fff;overscroll-behavior:none;
+  font:16px/1.6 "Hiragino Sans","Noto Sans JP",sans-serif;-webkit-user-select:none;user-select:none}
+canvas#c{position:fixed;inset:0;width:100%;height:100%;touch-action:none;display:block}
+video#v{position:fixed;width:2px;height:2px;opacity:.01;pointer-events:none;left:0;top:0}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;min-height:48px;cursor:pointer;touch-action:manipulation}
+button:focus-visible{outline:2px solid #fff;outline-offset:3px}
+[hidden]{display:none!important}
+#start{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:flex-end;
+  padding:max(24px,env(safe-area-inset-top)) 24px max(28px,env(safe-area-inset-bottom));
+  background:linear-gradient(#0b0a1000 30%,#0b0a10d9 68%)}
+#start h1{font:700 clamp(64px,21vw,120px)/1 "Kaisei Decol","Hiragino Mincho ProN",serif;margin:0 0 12px;letter-spacing:-.04em}
+#start p{margin:0 0 22px;max-width:24em}
+#start .go{display:grid;grid-template-columns:1fr 1fr;gap:10px;max-width:460px}
+#start .go button{background:#fff;color:#14121c;border-radius:14px;min-height:58px;font-weight:700}
+#start .go button+button{background:#ffffff26;color:#fff}
+#msg{white-space:pre-line;font-size:14px;margin:14px 0 0;min-height:1.6em;max-width:32em}
+#demo{align-self:flex-start;text-decoration:underline;text-underline-offset:4px;font-size:14px}
+#hint{position:fixed;left:0;right:0;top:calc(max(18px,env(safe-area-inset-top)) + 6px);text-align:center;font-weight:700;
+  text-shadow:0 1px 10px #000,0 0 3px #000;pointer-events:none;padding:0 72px;white-space:pre-line}
+#shot{position:fixed;right:max(14px,env(safe-area-inset-right));top:max(14px,env(safe-area-inset-top));width:48px;height:48px;display:grid;place-items:center}
+#shot i{width:34px;height:34px;border-radius:50%;border:3px solid #fff;box-shadow:0 0 8px #0008,inset 0 0 8px #0008;display:grid;place-items:center}
+#shot i::after{content:"";width:18px;height:18px;border-radius:50%;background:#fff}
+#re{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);background:#fff;color:#14121c;border-radius:14px;font-weight:700;padding:0 24px;min-height:56px}
+button:disabled{opacity:.45}
+#bar{position:fixed;left:0;right:0;bottom:0;padding:0 18px max(18px,env(safe-area-inset-bottom));
+  display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:10px}
+#sp{display:flex;gap:2px}
+#sp button{width:40px;font:700 20px/1 "Kaisei Decol","Hiragino Mincho ProN",serif;opacity:.6;text-shadow:0 0 8px #000;border-radius:12px}
+#sp button[aria-pressed=true]{opacity:1;background:#fff;color:#14121c;text-shadow:none}
+#rec{width:68px;height:68px;border-radius:50%;border:4px solid #fff;display:grid;place-items:center}
+#rec i{width:50px;height:50px;border-radius:50%;background:#ff3b4e;transition:.18s}
+#rec.on i{width:28px;height:28px;border-radius:7px}
+#flip{justify-self:end;font-size:14px;font-weight:700;padding:0 4px;white-space:nowrap;text-shadow:0 0 8px #000}
+#out{position:fixed;inset:0;background:#0b0a10;display:flex;flex-direction:column;
+  padding:max(16px,env(safe-area-inset-top)) 16px max(18px,env(safe-area-inset-bottom));gap:14px}
+#out video,#out img{flex:1;min-height:0;width:100%;object-fit:contain;-webkit-touch-callout:default}
+#out div{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+#out button{border-radius:14px;background:#ffffff26;font-weight:700}
+#out #save{background:#fff;color:#14121c}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<video id="v" playsinline muted autoplay></video>
+
+<div id="hint" hidden aria-live="polite"></div>
+<div id="bar" hidden>
+  <div id="sp"></div>
+  <button id="rec" aria-label="録画"><i></i></button>
+  <button id="flip">⟲ カメラ</button>
+</div>
+<button id="shot" aria-label="いまの画面を撮る" hidden><i></i></button>
+<button id="re" hidden>カメラをつなぎ直す</button>
+
+<section id="start">
+  <h1>かける</h1>
+  <p>指先に灯したふたつの光を、かけ合わせて放つ。当たったものに魔法がかかります。</p>
+  <div class="go"><button id="goF">自分を映す</button><button id="goB">まわりを映す</button></div>
+  <p id="msg" role="status"></p>
+  <button id="demo">カメラなしで試す</button>
+</section>
+
+<section id="out" hidden>
+  <video id="play" playsinline controls loop></video><img id="pic" alt="撮った写真" hidden>
+  <div><button id="again">撮りなおす</button><button id="save">保存・シェア</button></div>
+</section>
+
+<script type="module">
+/* ───────── 調整しやすい値 ───────── */
+const CFG = {
+  height: 1280,       // 描画の縦解像度の上限（重いときは 960 に）
+  mergeSec: 0.9,      // 指を閉じてから光がひとつになるまで
+  closeGap: 0.42,     // 人差し指と中指が「閉じた」とみなす間隔（手の大きさ比）
+  openGap: 0.55,      // 「開いた」とみなす間隔
+  magicSec: 9,        // 当たった場所に魔法が残る秒数
+  reach: 0.42,        // 手から放った光が飛ぶ距離（画面の高さ比）
+};
+/* 術：a,b = ふたつの光 / m = 合わさった光 / kind = かかり方 */
+const SPELLS = [
+  {name:'星', a:[1,.68,.16], b:[.12,.85,.95], m:[1,.80,.36], kind:0, root:220},
+  {name:'花', a:[1,.30,.48], b:[.42,.95,.36], m:[1,.48,.70], kind:1, root:261.6},
+  {name:'氷', a:[.25,1,.80], b:[.36,.50,1],   m:[.48,.86,1], kind:2, root:329.6},
+];
+const TV = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const LEGACY = 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240';
+
+const $ = id => document.getElementById(id);
+const cv = $('c'), vid = $('v');
+const clamp = (x,a,b) => Math.min(b,Math.max(a,x));
+const rnd = (a=1,b) => b===undefined ? Math.random()*a : a+Math.random()*(b-a);
+
+/* ───────── WebGL ───────── */
+const gl = cv.getContext('webgl2',{alpha:false,antialias:false,preserveDrawingBuffer:false,powerPreference:'high-performance'});
+if(!gl){$('msg').textContent='このブラウザでは映像エフェクト（WebGL2）が使えません。';for(const i of['goF','goB','demo'])$(i).disabled=true;throw new Error('no webgl2');}
+
+const VS=`#version 300 es
+void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}`;
+const FS=`#version 300 es
+precision highp float;
+uniform sampler2D uV; uniform vec2 uR; uniform float uT,uVA,uMir,uDark; uniform vec2 uShake;
+uniform vec4 uL[5]; uniform vec3 uC[5];           // 光：x,y,大きさ,強さ
+uniform vec4 uZ[3],uY[3]; uniform vec3 uZC[3];    // 魔法：x,y,半径,強さ / 種類,経過,種
+out vec4 o;
+float h1(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+vec2 h2(vec2 p){float n=h1(p);return vec2(n,h1(p+n+7.1));}
+float ns(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+  return mix(mix(h1(i),h1(i+vec2(1,0)),f.x),mix(h1(i+vec2(0,1)),h1(i+vec2(1,1)),f.x),f.y);}
+float A;
+vec3 cam(vec2 p){vec2 u;
+  if(uVA>A){u=vec2(.5+(p.x/A-.5)*A/uVA*uMir,p.y);}
+  else{u=vec2(.5+(p.x/A-.5)*uMir,.5+(p.y-.5)*uVA/A);}
+  return texture(uV,clamp(u,.002,.998)).rgb;}
+float lum(vec3 c){return dot(c,vec3(.3,.59,.11));}
+void main(){
+  A=uR.x/uR.y; vec2 p=vec2(gl_FragCoord.x/uR.x*A,1.-gl_FragCoord.y/uR.y)+uShake;
+  vec2 q=p; vec3 add=vec3(0),tint=vec3(0); float edge=0.;
+  for(int i=0;i<3;i++){
+    if(uZ[i].w<=0.)continue;
+    vec2 d=p-uZ[i].xy; float l=length(d),age=uY[i].y,sd=uY[i].z,r=uZ[i].z,s=uZ[i].w,a=atan(d.y,d.x);
+    float wob=(ns(d*9.+sd+uT*.25)-.5)*.09;
+    float m=smoothstep(r,r*.55,l+wob)*s, k=uY[i].x; vec3 c=uZC[i];
+    if(k<.5){ // 星：水面のように浮かび、星がまたたく
+      q-=d*m*.24; q+=vec2(sin(d.y*38.+uT*2.6),cos(d.x*34.+uT*2.1))*.006*m;
+      vec2 g=(d+vec2(0,uT*.018))*34.,id=floor(g),f=fract(g)-.5; vec2 off=(h2(id+sd)-.5)*.6; float z=h1(id+sd+3.);
+      vec2 e=abs(f-off); float st=step(.72,z)*(.012/(e.x*e.y*60.+.03+dot(e,e)*2.))*pow(.5+.5*sin(uT*(2.+z*4.)+z*40.),3.);
+      add+=mix(c,vec3(1),.4)*min(st,1.4)*m; tint+=c*m*.16;
+    }else if(k<1.5){ // 花：花びら形にゆっくり渦を巻く
+      float pet=.72+.28*cos(a*5.+uT*.35+l*9.); float mm=smoothstep(r*pet,r*pet*.7,l)*s;
+      float w=mm*.5*sin(uT*.9+l*14.); float cs=cos(w),sn=sin(w); q+=(mat2(cs,-sn,sn,cs)*d-d)*.55-d*mm*.12;
+      float lay=0.; for(int j=1;j<4;j++){float jr=r*pet*float(j)/3.6*(1.+.05*sin(uT*1.3+float(j)));lay+=exp(-pow((l-jr)/.0035,2.));}
+      add+=c*lay*s*.65; tint+=c*mm*.26;
+    }else{ // 氷：割れた結晶ごしに見える
+      vec2 g=d*17.+sd,ib=floor(g),fb=fract(g),best; float d1=9.,d2=9.;
+      for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){vec2 n=vec2(x,y),c2=h2(ib+n);vec2 v=n+c2-fb;float t=dot(v,v);
+        if(t<d1){d2=d1;d1=t;best=ib+n;}else if(t<d2)d2=t;}
+      vec2 hh=h2(best+1.7)-.5; q+=hh*.062*m; float bd=sqrt(d2)-sqrt(d1);
+      edge=smoothstep(.09,.0,bd)*m; add+=c*edge*.5+vec3(1)*pow(max(0.,sin(hh.x*30.+uT*1.4+hh.y*20.)),14.)*.28*m; tint+=c*m*.2;
+    }
+    // 衝撃の輪
+    float e1=exp(-age*1.5), R=.06+age*.62/(1.+age*.35), dl=l-R;
+    q-=normalize(d+1e-4)*exp(-pow(dl/.045,2.))*.045*exp(-age*2.2);
+    float gr=ns(vec2(a*26.,age*7.+sd)); 
+    add+=mix(c,vec3(1),.35)*(exp(-pow(dl/.0028,2.))*(.7+gr)+exp(-abs(dl)/.02)*.35)*e1*step(age,3.);
+    add+=c*pow(ns(vec2(a*13.+sd,age*2.2)),4.)*2.2*exp(-l*3.4)*exp(-age*2.6);
+    add+=vec3(1)*exp(-l*l/(.012+age*.03))*exp(-age*5.)*1.6;
+  }
+  vec3 col=cam(q); float e=.0045;
+  float l0=lum(col); vec2 g=vec2(lum(cam(q+vec2(e,0)))-l0,lum(cam(q+vec2(0,e)))-l0);
+  vec3 nrm=normalize(vec3(-g*2.8,1.)), base=col;
+  col*=1.-uDark*.62; col=mix(col,vec3(lum(col)),uDark*.25);
+  for(int i=0;i<5;i++){
+    float I=uL[i].w; if(I<=.002)continue;
+    vec2 d=p-uL[i].xy; float l=length(d),r=uL[i].z; vec3 c=uC[i];
+    // まわりの面が光に照らされる
+    vec3 ld=normalize(vec3(-d,.16)); float df=max(0.,dot(nrm,ld));
+    float fall=1./(1.+l*l/(r*r*9.+.004));
+    col+=(base*.9+.05)*c*df*fall*I*1.5;
+    // 光そのもの
+    float a=atan(d.y,d.x), fl=ns(vec2(a*3.+uT*2.,l*16.-uT*5.));
+    add+=c*(exp(-l/(r*.62))*(.6+.5*fl))*I;
+    add+=mix(c,vec3(1),.8)*exp(-l*l/(r*r*.055))*I*1.25;
+    add+=c*pow(ns(vec2(a*7.-uT*.7,uT*.8+float(i)*9.)),5.)*exp(-l/(r*1.5))*I*1.3;
+  }
+  col+=tint*(.45+l0); col=clamp(col,0.,1.); add=1.-exp(-add);
+  col=col+add-col*add;
+  vec2 vg=gl_FragCoord.xy/uR-.5; col*=1.-dot(vg,vg)*uDark*.8;
+  o=vec4(col,1);
+}`;
+const PVS=`#version 300 es
+layout(location=0) in vec4 aP; layout(location=1) in vec4 aC; layout(location=2) in vec2 aK;
+uniform vec2 uR; out vec4 vC; out vec2 vK;
+void main(){float A=uR.x/uR.y;gl_Position=vec4(aP.x/A*2.-1.,1.-aP.y*2.,0,1);gl_PointSize=max(1.5,aP.z*uR.y);vC=aC;vK=vec2(aK.x,aP.w);}`;
+const PFS=`#version 300 es
+precision highp float; in vec4 vC; in vec2 vK; out vec4 o;
+void main(){vec2 p=gl_PointCoord*2.-1.;float s=sin(vK.y),c=cos(vK.y);vec2 q=mat2(c,-s,s,c)*p;
+  if(vK.x<.5){float a=exp(-dot(p,p)*4.5)*vC.a;o=vec4((vC.rgb+exp(-dot(p,p)*22.))*a,0);}
+  else if(vK.x<1.5){q.x*=1.9;float r=length(q),b=.82+.1*q.y;float a=smoothstep(b,b-.12,r)*vC.a;
+    o=vec4(vC.rgb*(.72+.35*(q.y*.5+.5))*a,a);}
+  else{float r=max(abs(q.x)*2.1+abs(q.y)*.5,abs(q.y));float a=smoothstep(.9,.8,r)*vC.a;o=vec4((vC.rgb*.55+step(0.,q.x)*.4)*a,a*.35);}
+}`;
+function prog(v,f){const p=gl.createProgram();for(const[t,s]of[[gl.VERTEX_SHADER,v],[gl.FRAGMENT_SHADER,f]]){
+  const h=gl.createShader(t);gl.shaderSource(h,s);gl.compileShader(h);
+  if(!gl.getShaderParameter(h,gl.COMPILE_STATUS))console.error('shader',gl.getShaderInfoLog(h));gl.attachShader(p,h);}
+  gl.linkProgram(p);const u={};const n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);
+  for(let i=0;i<n;i++){const a=gl.getActiveUniform(p,i).name.replace('[0]','');u[a]=gl.getUniformLocation(p,a);}return{p,u};}
+const P1=prog(VS,FS), P2=prog(PVS,PFS);
+const tex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,tex);
+for(const[k,v]of[[gl.TEXTURE_MIN_FILTER,gl.LINEAR],[gl.TEXTURE_MAG_FILTER,gl.LINEAR],[gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE]])gl.texParameteri(gl.TEXTURE_2D,k,v);
+const vao0=gl.createVertexArray(), MAXP=1600, pd=new Float32Array(MAXP*10);
+const vao=gl.createVertexArray(), pb=gl.createBuffer();
+gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,pb);gl.bufferData(gl.ARRAY_BUFFER,pd.byteLength,gl.DYNAMIC_DRAW);
+[[0,4,0],[1,4,16],[2,2,32]].forEach(([l,n,o])=>{gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,n,gl.FLOAT,false,40,o);});
+
+let W=0,H=0,ASP=1,recorder=null;
+function resize(){
+  if(recorder)return; // 録画中は大きさを変えない
+  const w=innerWidth,h=innerHeight,s=Math.min(devicePixelRatio||1,CFG.height/h);
+  W=Math.round(w*s/2)*2;H=Math.round(h*s/2)*2;cv.width=W;cv.height=H;ASP=W/H;
+}
+
+/* ───────── カメラがないときの机の絵 ───────── */
+const still=document.createElement('canvas');
+(function paint(){still.width=720;still.height=1280;const x=still.getContext('2d');
+  let g=x.createLinearGradient(0,0,720,900);g.addColorStop(0,'#6d5a63');g.addColorStop(1,'#a98871');x.fillStyle=g;x.fillRect(0,0,720,1280);
+  x.fillStyle='#e8d3b022';x.beginPath();x.moveTo(420,90);x.lineTo(660,60);x.lineTo(610,560);x.lineTo(370,560);x.fill();
+  g=x.createLinearGradient(0,800,0,1280);g.addColorStop(0,'#7b4d33');g.addColorStop(1,'#3d241a');x.fillStyle=g;x.fillRect(0,800,720,480);
+  for(let i=0;i<60;i++){x.fillStyle=`rgba(30,14,8,${rnd(.03,.14)})`;x.fillRect(rnd(-200,600),rnd(805,1280),rnd(100,600),rnd(1,3));}
+  const sh=(cx,cy,rx)=>{const s=x.createRadialGradient(0,0,0,0,0,rx);s.addColorStop(0,'#1a0c08bb');s.addColorStop(1,'#1a0c0800');x.save();x.translate(cx,cy);x.scale(1,.2);x.fillStyle=s;x.beginPath();x.arc(0,0,rx,0,7);x.fill();x.restore();};
+  // 本
+  sh(180,892,190);[['#2f4a5c',60,848,250,42],['#b4553d',80,808,220,40],['#d9c79c',70,774,200,34]].forEach(([c,a,b,w,h])=>{x.fillStyle=c;x.fillRect(a,b,w,h);x.fillStyle='#ffffff18';x.fillRect(a,b,w,6);x.fillStyle='#0002';x.fillRect(a+18,b,7,h);});
+  // 花瓶と枝
+  sh(470,905,150);x.strokeStyle='#3b3026';x.lineWidth=6;x.lineCap='round';
+  for(const[a,b,c,d]of[[-60,-150,-120,-330],[30,-170,80,-370],[0,-120,-20,-280]]){x.beginPath();x.moveTo(470,640);x.quadraticCurveTo(470+a,640+b,470+c,640+d);x.stroke();
+    for(let i=2;i<9;i++){const t=i/9,u=1-t,px=u*u*470+2*u*t*(470+a)+t*t*(470+c),py=u*u*640+2*u*t*(640+b)+t*t*(640+d);
+      x.fillStyle=['#5e7a4c','#7d9660','#4c6844'][i%3];x.save();x.translate(px,py);x.rotate((i%2?1:-1)*.9+c*.003);x.beginPath();x.ellipse(0,-22,11,27,0,0,7);x.fill();x.restore();}}
+  g=x.createLinearGradient(380,0,560,0);g.addColorStop(0,'#eee6d8');g.addColorStop(.5,'#c9bca8');g.addColorStop(1,'#7f7266');x.fillStyle=g;
+  x.beginPath();x.moveTo(440,630);x.bezierCurveTo(445,700,370,730,385,820);x.bezierCurveTo(395,890,430,902,470,902);x.bezierCurveTo(510,902,545,890,555,820);x.bezierCurveTo(570,730,495,700,500,630);x.fill();
+  x.fillStyle='#4a4038';x.beginPath();x.ellipse(470,630,30,8,0,0,7);x.fill();
+  // りんご
+  sh(300,1002,100);g=x.createRadialGradient(275,920,8,300,945,78);g.addColorStop(0,'#f59a7a');g.addColorStop(.4,'#c8392f');g.addColorStop(1,'#64141b');x.fillStyle=g;
+  x.beginPath();x.arc(278,948,50,0,7);x.arc(322,948,50,0,7);x.fill();x.strokeStyle='#33201a';x.lineWidth=6;x.beginPath();x.moveTo(300,908);x.quadraticCurveTo(304,884,318,874);x.stroke();
+})();
+
+/* ───────── 光・魔法・粒 ───────── */
+let spell=0, now=0, mirror=true, live=false, demoTour=true;
+const parts=[]; const zones=[]; const shots=[];
+const hand={ok:false,seen:-9,px:null,py:null,tip:[[.3,.4],[.4,.4]],size:.2,dir:[0,-1],peace:false,palm:false,gap:1};
+const mg={state:'idle',t:0,lit:0,pos:[[.3,.5],[.4,.5]],orb:[.3,.5],charge:0,palmT:0,lostT:0};
+let shake=0,dark=0,casts=0,hinted='';
+
+function spark(x,y,c,o={}){ if(parts.length>=MAXP)parts.splice(0,40);
+  const a=rnd(6.283),v=rnd(o.v||.05);
+  parts.push({x,y,vx:Math.cos(a)*v+(o.vx||0),vy:Math.sin(a)*v+(o.vy||0),s:rnd(.4,1)*(o.s||.012),life:0,max:rnd(.6,1.2)*(o.max||.7),c,k:o.k||0,r:rnd(6.28),w:rnd(-4,4),g:o.g||0,d:o.d??1.6});}
+
+function cast(tx,ty,fx,fy,power=1){
+  shots.push({x:fx,y:fy,fx,fy,tx:clamp(tx,.05,ASP-.05),ty:clamp(ty,.06,.94),t:0,dur:clamp(Math.hypot(tx-fx,ty-fy)*.75,.16,.5),sp:spell,power});
+  while(shots.length>2)shots.shift(); snd.shoot();
+}
+function burst(x,y,sp,power){
+  const S=SPELLS[sp]; if(zones.length>2)zones.shift();
+  const z={x,y,r:.17+.09*power,age:0,sp,seed:rnd(50),power,dx:0,dy:0};zones.push(z);
+  shake=.022*power+.008; const n=90+90*power|0;
+  for(let i=0;i<n;i++)spark(x,y,i%3?S.m:(i%2?S.a:S.b),{v:.9,s:.014,max:1.1,d:2.6});
+  if(S.kind===1)for(let i=0;i<70;i++)spark(x,y,i%4?[1,.62,.76]:[1,.86,.90],{k:1,v:.65,s:.034,max:4,g:.055,d:2.2});
+  if(S.kind===2)for(let i=0;i<50;i++)spark(x,y,[.75,.93,1],{k:2,v:.75,s:.04,max:2.2,g:.26,d:1.8});
+  snd.boom(S,power); track.lock(z); if(navigator.vibrate)try{navigator.vibrate(40)}catch(e){}
+}
+
+/* ───────── 魔法を物に貼りつける（まわりの模様を追いかける） ───────── */
+const track={cv:document.createElement('canvas'),w:96,h:0,g:null,R:8,
+  grab(){ if(!live||!vid.videoWidth)return false; const h=Math.round(this.w/ASP);
+    if(this.h!==h){this.h=h;this.cv.width=this.w;this.cv.height=h;this.x=this.cv.getContext('2d',{willReadFrequently:true});zones.forEach(z=>z.tp=null);}
+    const va=vid.videoWidth/vid.videoHeight;let sw=vid.videoWidth,sh=vid.videoHeight,sx=0,sy=0;
+    if(va>ASP){sw=sh*ASP;sx=(vid.videoWidth-sw)/2}else{sh=sw/ASP;sy=(vid.videoHeight-sh)/2}
+    this.x.setTransform(mirror?-1:1,0,0,1,mirror?this.w:0,0);this.x.drawImage(vid,sx,sy,sw,sh,0,0,this.w,h);
+    const d=this.x.getImageData(0,0,this.w,h).data,g=this.g?.length===this.w*h?this.g:(this.g=new Float32Array(this.w*h));
+    for(let i=0,j=0;i<g.length;i++,j+=4)g[i]=d[j]*.3+d[j+1]*.59+d[j+2]*.11;return true;},
+  patch(cx,cy){const R=this.R,o=new Float32Array((2*R+1)**2);let k=0;for(let y=-R;y<=R;y++)for(let x=-R;x<=R;x++)
+    o[k++]=this.g[clamp(cy+y,0,this.h-1)*this.w+clamp(cx+x,0,this.w-1)];return o;},
+  lock(z){z.tp=null;z.want=true;},
+  step(){ if(!zones.length||!this.grab())return;
+    for(const z of zones){const s=this.w/ASP; // 1.0（画面の高さ）あたりの画素
+      if(z.want&&!z.tp){z.cx=Math.round(z.x*s);z.cy=Math.round(z.y*s);z.tp=this.patch(z.cx,z.cy);z.want=false;continue;}
+      if(!z.tp)continue; const R=this.R,S=7,n=z.tp.length;let best=1e9,bx=0,by=0,zero=1e9;
+      for(let dy=-S;dy<=S;dy++)for(let dx=-S;dx<=S;dx++){let e=0,k=0;const X=z.cx+dx,Y=z.cy+dy;
+        if(X<R||Y<R||X>=this.w-R||Y>=this.h-R)continue;
+        for(let y=-R;y<=R&&e<best*n;y++){const r=(Y+y)*this.w+X;for(let x=-R;x<=R;x++)e+=Math.abs(this.g[r+x]-z.tp[k++]);}
+        e/=n;if(!dx&&!dy)zero=e;if(e<best){best=e;bx=dx;by=dy;}}
+      if(best<26&&(zero===1e9||zero-best>.7)){z.cx+=bx;z.cy+=by;z.dx+=bx/s;z.dy+=by/s;}
+      if(best<14&&!bx&&!by&&z.cx>=R&&z.cy>=R&&z.cx<this.w-R&&z.cy<this.h-R){const f=this.patch(z.cx,z.cy);for(let i=0;i<n;i++)z.tp[i]+=(f[i]-z.tp[i])*.06;}
+    }}
+};
+
+/* ───────── 音 ───────── */
+const snd={ac:null,
+  init(){ if(this.ac){this.ac.resume();return}
+    const A=window.AudioContext||window.webkitAudioContext;if(!A)return;const ac=this.ac=new A();ac.resume();
+    this.out=ac.createGain();this.out.gain.value=.8;const cp=ac.createDynamicsCompressor();this.out.connect(cp);cp.connect(ac.destination);
+    if(ac.createMediaStreamDestination){this.rec=ac.createMediaStreamDestination();cp.connect(this.rec);}
+    const n=ac.sampleRate*2.6,b=ac.createBuffer(2,n,ac.sampleRate);for(let c=0;c<2;c++){const d=b.getChannelData(c);for(let i=0;i<n;i++)d[i]=(Math.random()*2-1)*(1-i/n)**3;}
+    this.rv=ac.createConvolver();this.rv.buffer=b;const rg=ac.createGain();rg.gain.value=.5;this.rv.connect(rg);rg.connect(this.out);
+    this.nb=ac.createBuffer(1,ac.sampleRate*2,ac.sampleRate);{const d=this.nb.getChannelData(0);for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1;}
+    this.v=[0,1].map(i=>{const o=ac.createOscillator(),o2=ac.createOscillator(),g=ac.createGain(),p=ac.createStereoPanner?ac.createStereoPanner():ac.createGain();
+      o.type='sine';o2.type='triangle';o2.detune.value=7;g.gain.value=0;o.connect(g);o2.connect(g);g.connect(p);p.connect(this.out);p.connect(this.rv);if(p.pan)p.pan.value=i?.5:-.5;o.start();o2.start();return{o,o2,g};});
+  },
+  drone(lit,ch,S){ if(!this.ac)return;const t=this.ac.currentTime;
+    this.v.forEach((v,i)=>{const f=S.root*(i?1.5:1)*Math.pow(2,ch*(i?1.415:2)); // 合わさると同じ高さへ寄っていく
+      v.o.frequency.setTargetAtTime(f,t,.04);v.o2.frequency.setTargetAtTime(f*(1+.004*Math.sin(now*9+i)),t,.04);
+      v.g.gain.setTargetAtTime(lit*(.045+ch*.05),t,.06);});},
+  noise(f0,f1,d,g){const ac=this.ac,t=ac.currentTime,s=ac.createBufferSource(),f=ac.createBiquadFilter(),a=ac.createGain();s.buffer=this.nb;f.type='bandpass';f.Q.value=.8;
+    f.frequency.setValueAtTime(f0,t);f.frequency.exponentialRampToValueAtTime(f1,t+d);a.gain.setValueAtTime(g,t);a.gain.exponentialRampToValueAtTime(.0008,t+d);s.connect(f);f.connect(a);a.connect(this.out);a.connect(this.rv);s.start(t,rnd(1));s.stop(t+d);},
+  tone(f,t0,d,g,type='sine',f1){const ac=this.ac,t=ac.currentTime+t0,o=ac.createOscillator(),a=ac.createGain();o.type=type;o.frequency.setValueAtTime(f,t);if(f1)o.frequency.exponentialRampToValueAtTime(f1,t+d*.6);
+    a.gain.setValueAtTime(0,t);a.gain.linearRampToValueAtTime(g,t+.006);a.gain.exponentialRampToValueAtTime(.0006,t+d);o.connect(a);a.connect(this.out);a.connect(this.rv);o.start(t);o.stop(t+d+.05);},
+  light(i){if(this.ac)this.tone(SPELLS[spell].root*(i?6:4),0,.7,.07);},
+  merge(){if(this.ac){this.tone(SPELLS[spell].root*4,0,1.2,.1);this.tone(SPELLS[spell].root*8,.04,1,.05);}},
+  shoot(){if(this.ac)this.noise(600,4200,.4,.35);},
+  boom(S,p){if(!this.ac)return;this.tone(120,0,1.1,.6*p+.2,'sine',34);this.noise(2600,140,1.3,.55);
+    const sc=[0,4,7,11,14,19,23,26];for(let i=0;i<9;i++)this.tone(S.root*2*Math.pow(2,sc[i%8]/12)*(S.kind===2?2:1),.05+i*(S.kind===1?.09:.055),1.5,.05,S.kind===2?'triangle':'sine');}
+};
+
+/* ───────── 手を見つける ───────── */
+let detector=null, detState='none', lastVT=-1;
+async function loadHands(){
+  if(detState!=='none')return; detState='loading';
+  try{
+    const {HandLandmarker,FilesetResolver}=await import(TV+'/vision_bundle.mjs');
+    const fs=await FilesetResolver.forVisionTasks(TV+'/wasm');
+    const mk=d=>HandLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath:MODEL,delegate:d},runningMode:'VIDEO',numHands:1,minHandDetectionConfidence:.5,minTrackingConfidence:.5});
+    let hl;try{hl=await mk('GPU')}catch(e){hl=await mk('CPU')}
+    let ts=0;detector=()=>{ts=Math.max(ts+1,performance.now());const r=hl.detectForVideo(vid,ts);onHand(r.landmarks&&r.landmarks[0]);};
+    detState='ready';
+  }catch(e){ console.warn('tasks-vision を読めないため旧版を使います',e);
+    try{
+      await new Promise((ok,ng)=>{const s=document.createElement('script');s.src=LEGACY+'/hands.js';s.crossOrigin='anonymous';s.onload=ok;s.onerror=ng;document.head.append(s);});
+      const h=new window.Hands({locateFile:f=>LEGACY+'/'+f});h.setOptions({maxNumHands:1,modelComplexity:1,minDetectionConfidence:.5,minTrackingConfidence:.5});
+      h.onResults(r=>onHand(r.multiHandLandmarks&&r.multiHandLandmarks[0]));await h.initialize();
+      let busy=false;detector=()=>{if(busy)return;busy=true;h.send({image:vid}).catch(()=>{}).finally(()=>busy=false);};detState='ready';
+    }catch(e2){console.error(e2);detState='fail';}
+  }
+}
+function toP(l){const va=vid.videoWidth/vid.videoHeight,m=mirror?-1:1;
+  return va>ASP?[(.5+(l.x-.5)*m*va/ASP)*ASP,l.y]:[(.5+(l.x-.5)*m)*ASP,.5+(l.y-.5)*ASP/va];}
+const D=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
+function onHand(lm){
+  if(!Array.isArray(lm)||lm.length<21||!vid.videoWidth||!lm.every(p=>p&&Number.isFinite(p.x)&&Number.isFinite(p.y))){hand.ok=false;return}
+  const p=lm.map(toP), w=p[0], s=Math.max(.03,D(p[0],p[9]),D(p[5],p[17])*1.1);
+  const up=(t,j)=>D(p[t],w)>D(p[j],w)*1.12;
+  const I=up(8,6),M=up(12,10),R=up(16,14),K=up(20,18);
+  hand.ok=true;hand.seen=now;hand.size=s;hand.gap=D(p[8],p[12])/s;
+  hand.peace=I&&M&&!R&&!K; hand.palm=I&&M&&R&&K;
+  hand.tip=[p[8],p[12]];const dx=(p[8][0]+p[12][0])/2-w[0],dy=(p[8][1]+p[12][1])/2-w[1],l=Math.hypot(dx,dy)||1;hand.dir=[dx/l,dy/l];
+  hand.mid=hand.palm?[(p[0][0]+p[9][0]*2)/3,(p[0][1]+p[9][1]*2)/3]:[(p[8][0]+p[12][0])/2,(p[8][1]+p[12][1])/2];
+}
+
+/* ───────── 術の流れ：灯す → かける → 放つ ───────── */
+function setS(s){mg.state=s;mg.t=0;}
+function update(dt){
+  const S=SPELLS[spell], seen=now-hand.seen<.35; mg.t+=dt;
+  const fol=(o,t,k)=>{const f=1-Math.exp(-k*dt);o[0]+=(t[0]-o[0])*f;o[1]+=(t[1]-o[1])*f;};
+  if(mg.state==='idle'){ mg.lit=Math.max(0,mg.lit-dt*4);
+    if(seen&&hand.peace&&hand.gap>CFG.openGap){mg.pos=hand.tip.map(t=>[...t]);setS('lit');snd.light(0);setTimeout(()=>snd.light(1),130);} }
+  else if(mg.state==='lit'){ mg.lit=Math.min(1,mg.lit+dt*3);mg.charge=0;
+    if(seen){hand.tip.forEach((t,i)=>{const u=hand.size*.22;fol(mg.pos[i],[t[0]+hand.dir[0]*u,t[1]+hand.dir[1]*u],22);});
+      if(hand.peace&&hand.gap<CFG.closeGap&&mg.t>.35)setS('merge');
+      else if(!hand.peace&&!hand.palm){mg.lostT+=dt;if(mg.lostT>.7)setS('idle');}else mg.lostT=0;
+    }else setS('idle'); }
+  else if(mg.state==='merge'){ const k=clamp(mg.t/CFG.mergeSec,0,1);mg.charge=k*.35;
+    if(seen){const u=hand.size*.5;
+      const c=[hand.mid[0]+hand.dir[0]*u,hand.mid[1]+hand.dir[1]*u],r=hand.size*.62*(1-k*k),a=mg.t*(5+k*13);
+      [0,1].forEach(i=>{fol(mg.pos[i],[c[0]+Math.cos(a+i*Math.PI)*r,c[1]+Math.sin(a+i*Math.PI)*r],26);});mg.orb=c;
+      if(k<.7&&hand.peace&&hand.gap>CFG.openGap+.12)setS('lit');}
+    else if(now-hand.seen>.8)setS('idle');
+    if(k>=1){setS('orb');snd.merge();for(let i=0;i<50;i++)spark(mg.orb[0],mg.orb[1],S.m,{v:.4,s:.012});} }
+  else if(mg.state==='orb'){ mg.lit=Math.max(0,mg.lit-dt*6);mg.charge=Math.min(1,.35+mg.t*.4);
+    if(seen){const u=hand.palm?0:hand.size*.5;fol(mg.orb,[hand.mid[0]+hand.dir[0]*u,hand.mid[1]+hand.dir[1]*u],16);}
+    if(seen&&hand.palm){mg.palmT+=dt;if(mg.palmT>.09){casts++;release();}}else mg.palmT=0;
+    if(now-hand.seen>2.5&&live)setS('idle');
+    if(mg.state==='orb'&&Math.random()<dt*60){const a=rnd(6.28),r=.1+.08*mg.charge;parts.push({x:mg.orb[0]+Math.cos(a)*r,y:mg.orb[1]+Math.sin(a)*r,vx:-Math.cos(a)*r*2,vy:-Math.sin(a)*r*2,s:.009,life:0,max:.5,c:Math.random()<.5?S.a:S.b,k:0,r:0,w:0,g:0,d:0});} }
+  if(mg.state!=='orb'&&mg.state!=='merge')mg.charge=Math.max(0,mg.charge-dt*5);
+  if(mg.lit>.3)for(let i=0;i<2;i++)if(Math.random()<dt*45)spark(mg.pos[i][0],mg.pos[i][1],i?S.b:S.a,{v:.05,vy:-.05,s:.010,max:.6});
+
+  for(let i=shots.length;i--;){const s=shots[i],C=SPELLS[s.sp];s.t+=dt/s.dur;const t=Math.min(1,s.t),e=t*t*(3-2*t)*.4+t*.6;
+    s.x=s.fx+(s.tx-s.fx)*e;s.y=s.fy+(s.ty-s.fy)*e-Math.sin(t*Math.PI)*.03;
+    for(let j=0;j<5;j++)spark(s.x,s.y,[C.a,C.b,C.m][j%3],{v:.12,s:.013,max:.5});
+    if(t>=1){shots.splice(i,1);burst(s.tx,s.ty,s.sp,s.power);}}
+  for(let i=zones.length;i--;){const z=zones[i];z.age+=dt;const f=1-Math.exp(-14*dt),mx=z.dx*f,my=z.dy*f;z.x+=mx;z.y+=my;z.dx-=mx;z.dy-=my;
+    if(z.age>CFG.magicSec||z.x<-.4||z.x>ASP+.4||z.y<-.4||z.y>1.4){zones.splice(i,1);continue;}
+    const C=SPELLS[z.sp],left=CFG.magicSec-z.age;
+    if(left>1.2&&z.age>.4&&Math.random()<dt*(C.kind===1?9:22)){const a=rnd(6.28),r=Math.sqrt(rnd(1))*z.r*.85,x=z.x+Math.cos(a)*r,y=z.y+Math.sin(a)*r;
+      if(C.kind===1)spark(x,y,[1,.68,.80],{k:1,v:.05,vy:-.07,s:.026,max:2.6,g:.04,d:.6});else spark(x,y,C.m,{v:.03,vy:C.kind?.04:-.09,s:.010,max:1.3,d:.4});}}
+  for(let i=parts.length;i--;){const q=parts[i];q.life+=dt;if(q.life>q.max){parts[i]=parts[parts.length-1];parts.pop();continue;}
+    const f=Math.exp(-q.d*dt);q.vx*=f;q.vy=q.vy*f+q.g*dt;if(q.k===1)q.vx+=Math.sin(now*2+q.r)*.05*dt;q.x+=q.vx*dt;q.y+=q.vy*dt;q.r+=q.w*dt;}
+  shake*=Math.exp(-6*dt);
+  const td=Math.max(mg.lit*.5,mg.charge>.1?.55+mg.charge*.3:0,shots.length?.75:0,zones.length&&zones.some(z=>z.age<1)?.6:0,zones.some(z=>z.age<CFG.magicSec-1.5)?.3:0);
+  dark+=(td-dark)*(1-Math.exp(-5*dt));
+  snd.drone(Math.max(mg.lit,mg.charge>.05?.9:0),mg.state==='merge'?clamp(mg.t/CFG.mergeSec,0,1):mg.state==='orb'?1:0,S);
+}
+function release(tx,ty){const o=mg.orb,p=mg.charge;
+  if(tx===undefined){tx=o[0]+hand.dir[0]*CFG.reach;ty=o[1]+hand.dir[1]*CFG.reach;}
+  cast(tx,ty,o[0],o[1],p);mg.charge=0;mg.palmT=0;setS('idle');mg.lit=0;}
+
+/* ───────── 描く ───────── */
+const L=new Float32Array(20),LC=new Float32Array(15),Z=new Float32Array(12),ZY=new Float32Array(12),ZC=new Float32Array(9);
+let stillUp=false,camVA=9/16,shotReq=false;
+function draw(){
+  const S=SPELLS[spell]; gl.viewport(0,0,W,H);gl.disable(gl.BLEND);gl.useProgram(P1.p);gl.bindVertexArray(vao0);gl.bindTexture(gl.TEXTURE_2D,tex);
+  if(live&&!switching&&vid.readyState>=2){gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,vid);stillUp=false;}
+  else if(!live&&!stillUp){gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,still);stillUp=true;}
+  L.fill(0);Z.fill(0);const u=P1.u,fk=i=>.9+.1*Math.sin(now*17+i*2)*Math.sin(now*11);
+  const put=(i,x,y,r,I,c)=>{L.set([x,y,r,I],i*4);LC.set(c,i*3);};
+  const hs=clamp(hand.size*.42,.035,.085);
+  put(0,...mg.pos[0],hs,mg.lit*fk(0),S.a);put(1,...mg.pos[1],hs,mg.lit*fk(1),S.b);
+  if(mg.state==='orb')put(2,...mg.orb,(.05+.065*mg.charge)*(1+.05*Math.sin(now*13)),1.15,S.m);
+  shots.forEach((s,i)=>put(3+i,s.x,s.y,.05+.045*s.power,1.2,SPELLS[s.sp].m));
+  zones.forEach((z,i)=>{const g=clamp(z.age/.55,0,1),s=Math.min(1,(CFG.magicSec-z.age)/1.4);Z.set([z.x,z.y,z.r*(1-(1-g)**3)+.001,s],i*4);ZY.set([SPELLS[z.sp].kind,z.age,z.seed,0],i*4);ZC.set(SPELLS[z.sp].m,i*3);});
+  if(live&&!switching&&vid.videoWidth)camVA=vid.videoWidth/vid.videoHeight;const src=live?camVA:still.width/still.height;
+  gl.uniform1i(u.uV,0);gl.uniform2f(u.uR,W,H);gl.uniform1f(u.uT,now);gl.uniform1f(u.uVA,src);gl.uniform1f(u.uMir,live&&mirror?-1:1);gl.uniform1f(u.uDark,dark);
+  gl.uniform2f(u.uShake,Math.sin(now*71)*shake,Math.cos(now*83)*shake);
+  gl.uniform4fv(u.uL,L);gl.uniform3fv(u.uC,LC);gl.uniform4fv(u.uZ,Z);gl.uniform4fv(u.uY,ZY);gl.uniform3fv(u.uZC,ZC);
+  gl.drawArrays(gl.TRIANGLES,0,3);
+  const n=Math.min(MAXP,parts.length);if(n){let j=0;for(let i=0;i<n;i++){const q=parts[i],t=q.life/q.max,a=Math.min(1,t*12)*(q.k?Math.min(1,(1-t)*3):(1-t));
+      pd[j++]=q.x;pd[j++]=q.y;pd[j++]=q.s*(q.k===1?.75+.25*Math.sin(q.r*2):1);pd[j++]=q.r;pd[j++]=q.c[0];pd[j++]=q.c[1];pd[j++]=q.c[2];pd[j++]=a;pd[j++]=q.k;pd[j++]=0;}
+    gl.useProgram(P2.p);gl.uniform2f(P2.u.uR,W,H);gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,pb);gl.bufferSubData(gl.ARRAY_BUFFER,0,pd.subarray(0,n*10));
+    gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.drawArrays(gl.POINTS,0,n);}
+}
+
+/* ───────── 案内の言葉 ───────── */
+let noteS='',noteT=0;const note=(s,sec=5)=>{noteS=s;noteT=now+sec;};
+function hint(){let t='';
+  if(!live)t=casts<2?'魔法をかけたい物をタップ':'';
+  else if(detState==='loading')t='手の見つけ方を準備中…\n（タップなら今すぐ使えます）';
+  else if(detState==='fail')t='手の認識を読み込めませんでした。\nタップで魔法をかけられます';
+  else if(mg.state==='idle'&&!shots.length&&!zones.length)t=casts<3?'指2本を立てて、ひらく':'';
+  else if(mg.state==='lit'&&casts<4)t='指をとじて、かけ合わせる';
+  else if(mg.state==='orb'&&casts<4)t='手をひらいて放つ\n（物をタップしてもOK）';
+  if(recorder)t=''; if(now<noteT)t=noteS; if(t!==hinted){hinted=t;$('hint').textContent=t;}}
+
+/* ───────── ループ ───────── */
+let last=performance.now(),tour=0,tourN=1;
+function frame(t){requestAnimationFrame(frame);const real=Math.min(.5,(t-last)/1000),dt=Math.min(.05,real);last=t;now+=dt;
+  if(live&&!switching&&vid.readyState>=2&&vid.currentTime!==lastVT){lastVT=vid.currentTime;if(detector&&!document.hidden)try{detector()}catch(e){console.warn(e)}track.step();}
+  if(!live&&demoTour){tour-=dt;if(tour<=0){tour=6.5;const sp=(tourN++)%3;spell=sp;const spots=[[.415,.47],[.645,.40],[.655,.58]][sp];
+      const va=still.width/still.height;const x=va>ASP?(.5+(spots[0]-.5)*va/ASP)*ASP:spots[0]*ASP,y=va>ASP?spots[1]:.5+(spots[1]-.5)*ASP/va;cast(x,y,ASP*.5,1.05,.8);}}
+  update(dt);draw();if(shotReq){shotReq=false;photo();}watch(real);hint();}
+
+/* ───────── カメラ ───────── */
+let facing='user',switching=false,stall=0;
+const why=e=>e&&(e.message||e.name)||String(e), halt=s=>s&&s.getTracks().forEach(t=>t.stop());
+const lives=s=>!!s&&s.getVideoTracks().some(t=>t.readyState==='live'), flows=s=>lives(s)&&s.getVideoTracks().some(t=>t.readyState==='live'&&!t.muted);
+const devOf=s=>{try{return s.getVideoTracks()[0].getSettings().deviceId||''}catch(e){return ''}};
+// 応答のない要求でボタンが押せないままにならないように。遅れて届いたものは late で片付ける
+const limit=(p,ms,late)=>new Promise((ok,ng)=>{let over=false;const t=setTimeout(()=>{over=true;ng(new Error('応答がありません'))},ms);
+  Promise.resolve(p).then(v=>{if(over){late&&late(v);return}clearTimeout(t);ok(v)},e=>{clearTimeout(t);ng(e)});});
+async function askCam(f,ms){
+  if(!navigator.mediaDevices?.getUserMedia)throw new Error('getUserMedia is unavailable');
+  const q=navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:f},width:{ideal:1280},height:{ideal:720},frameRate:{ideal:30}}});
+  return ms?limit(q,ms,halt):q;}
+// 映像が本当に届くまで待つ（play() の成功だけでは映っているとは限らない）
+async function showCam(s,tries=3){let err=null;vid.srcObject=s;
+  for(let i=0;i<tries;i++){if(i)await new Promise(r=>setTimeout(r,300));
+    err=null;try{await limit(vid.play(),4000)}catch(e){err=e}
+    for(let t0=performance.now(),c0=-1;performance.now()-t0<(err?400:2500);){
+      if(!vid.paused&&vid.readyState>=2&&vid.videoWidth){if(c0<0)c0=vid.currentTime;if(flows(s)||(lives(s)&&vid.currentTime>c0+.04))return;}
+      await new Promise(r=>setTimeout(r,50));}}
+  throw Object.assign(new Error(err?why(err):'映像が届きません'),{noPicture:true});}
+let cam=null,pics=0,picAt=0;
+if(vid.requestVideoFrameCallback){const f=()=>{pics++;picAt=performance.now();vid.requestVideoFrameCallback(f)};vid.requestVideoFrameCallback(f);}
+function adopt(s,f){cam=s;facing=f;mirror=f==='user';live=true;stall=pics=0;lastVT=-1;$('re').hidden=true;}
+async function openCam(f){const s=await askCam(f);try{await showCam(s)}catch(e){halt(s);vid.srcObject=null;throw e}adopt(s,f);zones.length=0;}
+/* 切り替え、またはつなぎ直し（f が今と同じとき）。新しいカメラが映るまで何も捨てない。だめなら元のカメラに戻し、かけた魔法も残す */
+async function changeCam(f){
+  if(switching)return;switching=true;$('flip').disabled=$('re').disabled=true;const old=cam,was=facing,dev=devOf(old);vid.srcObject=null;
+  try{
+    let s;try{s=await askCam(f,15000)}catch(e){if(!old||!/^(NotReadable|Abort|TrackStart)/.test(e&&e.name))throw e;halt(old);s=await askCam(f,15000);} // 一度に一台しか開けない機種
+    try{await showCam(s)}catch(e){halt(s);throw e}
+    halt(old);const d2=devOf(s);adopt(s,f);hand.ok=false;hand.seen=-9;if(f!==was){zones.forEach(z=>z.tp=null);if(!(dev&&dev===d2))zones.length=0;}
+  }catch(e){
+    let back=null;if(flows(old))try{await showCam(old,1);back=old}catch(_){}
+    if(!back){halt(old);try{const s=await askCam(was,15000);try{await showCam(s);back=s}catch(_){halt(s)}}catch(_){}}
+    if(back)adopt(back,was);else{cam=null;vid.srcObject=null;$('re').hidden=false;}
+    note(f!==was?'カメラを切り替えられませんでした：'+why(e)+(back?'\n元のカメラのまま続けます。':''):'カメラにつなげませんでした：'+why(e),6);
+  }finally{switching=false;$('flip').disabled=$('re').disabled=false;}
+}
+// 使っている途中で映像が止まったら知らせる（コマの通知が来ない機種では、カメラが切れたときだけ）
+function watch(real){if(!live||switching||!cam)return;const off=!lives(cam)||(pics>20&&performance.now()-picAt>2000);
+  if(!off){if(stall>5)$('re').hidden=true;stall=0;return}const s0=stall;stall+=real;if(s0<=5&&stall>5){$('re').hidden=false;note('カメラの映像が止まっています。');}}
+async function go(f){const all=[$('goF'),$('goB'),$('demo')];all.forEach(b=>b.disabled=true);try{snd.init()}catch(e){console.warn(e)}$('msg').textContent='カメラを開いています…';
+  try{await openCam(f);begin();loadHands();}
+  catch(e){console.warn(e);live=false;$('msg').textContent=e.noPicture?'カメラの映像を再生できませんでした：'+why(e)+'\nもう一度ボタンを押してください。':
+    'カメラを起動できませんでした：'+why(e)+'\nHTTPS または localhost で開き、カメラの使用を許可してください。';}
+  all.forEach(b=>b.disabled=false);}
+function begin(){demoTour=false;shots.length=zones.length=0;$('start').hidden=true;$('bar').hidden=$('hint').hidden=false;$('flip').hidden=!live;$('shot').hidden=false;$("rec").style.visibility=canRec?"":"hidden";pick(0);}
+$('goF').onclick=()=>go('user');$('goB').onclick=()=>go('environment');
+$('demo').onclick=()=>{snd.init();spell=0;begin();};
+$('flip').onclick=()=>changeCam(facing==='user'?'environment':'user');$('re').onclick=()=>changeCam(facing);
+
+/* 術えらび */
+$('sp').innerHTML=SPELLS.map((s,i)=>`<button data-i="${i}">${s.name}</button>`).join('');
+function pick(i){spell=i;[...$('sp').children].forEach((b,j)=>b.setAttribute('aria-pressed',j===i));}
+$('sp').onclick=e=>{const b=e.target.closest('button');if(b)pick(+b.dataset.i);};
+
+/* タップした物にかける */
+cv.addEventListener('pointerdown',e=>{if(!$('start').hidden)return;snd.ac?.resume();
+  const x=e.clientX/innerWidth*ASP,y=e.clientY/innerHeight;casts++;
+  if(mg.state==='orb')release(x,y);else cast(x,y,ASP*.5,1.05,.75);});
+
+/* ───────── 録画 ───────── */
+let file=null,url='';
+const canRec=!!(window.MediaRecorder&&cv.captureStream);
+function show(blob,ext,type){file=new File([blob],'kakeru_'+Date.now()+'.'+ext,{type});url=URL.createObjectURL(file);const v=ext!=='png';$('play').hidden=!v;$('pic').hidden=v;
+  if(v){$('play').src=url;$('play').play().catch(()=>{});}else $('pic').src=url;$('out').hidden=false;}
+/* 写真：描いた直後の絵を画像にして、できてから見せる */
+let shooting=0;
+$('shot').onclick=()=>{if(!shooting&&$('out').hidden){shooting=performance.now();shotReq=true;}};
+function photo(){const id=shooting,end=t=>{if(shooting!==id)return false;clearTimeout(slow);shooting=0;t&&note(t);return true;},bad='画像を作れませんでした。もう一度押してください。',slow=setTimeout(()=>end(bad),10000);
+  try{cv.toBlob(b=>{if(!b||!b.size){end(bad);return}if(end())show(b,'png','image/png');},'image/png')}catch(e){end(bad)}}
+/* 録画：止めた・途中で切れた・返事がない、どの終わり方でも finish を一度だけ通る */
+$('rec').onclick=()=>{ if(recorder){recorder.end();return}
+  let st=null,mr=null,err=null,done=false,timer=0;const chunks=[],b=$('rec');
+  const mime=['video/mp4;codecs=avc1.42E01E,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm'].find(m=>MediaRecorder.isTypeSupported(m));
+  const finish=()=>{if(done)return;done=true;clearTimeout(timer);const ty=(mr.mimeType||mime||'video/mp4').split(';')[0];recorder=null;b.disabled=false;b.classList.remove('on');b.setAttribute('aria-label','録画');st.getTracks().forEach(t=>t.stop());resize();
+    const blob=new Blob(chunks,{type:ty});if(blob.size){show(blob,ty.includes('mp4')?'mp4':'webm',ty);if(err)note('録画が途中で止まりました。そこまでの動画です。',8);}
+    else note('録画できませんでした'+(err?'：'+why(err):'')+'\nもう一度ためしてください。',6);};
+  const stop=ms=>{b.disabled=true;clearTimeout(timer);timer=setTimeout(finish,ms);try{if(mr.state!=='inactive')mr.stop()}catch(e){err=err||e;finish()}};
+  try{st=cv.captureStream(30);if(snd.rec)snd.rec.stream.getAudioTracks().forEach(t=>st.addTrack(t.clone()));
+    mr=new MediaRecorder(st,mime?{mimeType:mime,videoBitsPerSecond:9e6}:{videoBitsPerSecond:9e6});
+    mr.ondataavailable=e=>{if(e.data&&e.data.size&&!done)chunks.push(e.data)};mr.onstop=finish;mr.onerror=e=>{err=e&&e.error||new Error('録画が止まりました');stop(2500)};mr.start(500);
+  }catch(e){done=true;if(st)st.getTracks().forEach(t=>t.stop());note('録画を開始できませんでした：'+why(e)+'\nもう一度ためしてください。',5);return}
+  recorder={end:()=>stop(8000)};b.classList.add('on');b.setAttribute('aria-label','録画を止める');};
+$('again').onclick=()=>{$('play').pause();const u=url;setTimeout(()=>URL.revokeObjectURL(u),60000);$('play').removeAttribute('src');$('pic').removeAttribute('src');$('out').hidden=true;};
+$('save').onclick=async()=>{ if(navigator.canShare?.({files:[file]})){try{await navigator.share({files:[file]});return}catch(e){if(e.name==='AbortError')return}}
+  const a=document.createElement('a');a.href=url;a.download=file.name;document.body.append(a);a.click();setTimeout(()=>a.remove(),4000);};
+
+addEventListener('resize',resize);
+document.addEventListener('visibilitychange',()=>{if(document.hidden){if(recorder)recorder.end();}else{snd.ac?.resume();if(live)vid.play().catch(()=>{});last=performance.now();}});
+resize();requestAnimationFrame(frame);
+if(location.hash==='#test')window.__k={mg,hand,zones,shots,parts,get det(){return detState},get live(){return live},cam:()=>({switching,facing,re:!$('re').hidden,flipOff:$('flip').disabled})};
+</script>
+</body>
+</html>
