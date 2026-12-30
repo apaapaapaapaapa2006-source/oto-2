@@ -1,0 +1,983 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#1f3a1a">
+<title>SHIGEMI ─ 茂みの肖像</title>
+<meta name="description" content="カメラに映ったあなたが、葉と花に囲まれた油絵の肖像画になる。じっとしていると蔓と花があなたの輪郭に絡み、動くと葉と花びらが散って背景の茂みがざわめく。">
+<!--
+  SHIGEMI 茂み ─ 茂みの肖像（エフェクト）
+
+  REFERENCE  ケヒンデ・ワイリーの肖像画（ナショナル・ポートレート・ギャラリーの大統領肖像 2018、「A New Republic」の連作）。
+             追いかけた細部：背景は奥行きの無いベタの地に、葉と花の模様がびっしり敷き詰められている／葉は明るい側と暗い側の
+             二色に塗り分けられ、葉脈が細く光る／花は菊・ジャスミン・アガパンサスのように種類がはっきり分かる描き方／
+             そしていちばんの特徴：模様の蔓や花が人物の輪郭の手前まで回り込み、腕や脚に絡む（人物は模様の「中」に座っている）／
+             人物は写真のように端正に、肌はつやと強いハイライトで、輪郭はくっきり切り抜かれている／画面全体に麻布の目。
+  ONE LINE   「ベタの緑の地に葉と花が敷き詰められ、油絵になったあなたがその中に立つ。じっとしていると蔓と花が肩や腕に
+              絡みつき、動くとそれが一斉に葉と花びらになって舞い散る」
+  LAYERS     1 油絵の肖像（主役）。WebGL2 の Kuwahara フィルタで筆のタッチに塗り直し、顔は細かい筆で残す。肌につや、影は深く温かく
+             2 模様の地。ベタの地に、葉の小枝と三種の花を二段に敷き詰めて焼き付けた静かな層
+             3 生きている茂み。いちばん上の段の葉と花は一枚ずつ揺れ、あなたが動いたまわりだけざわめいて花びらをこぼす
+             4 手前の蔓（いちばんの見せ場）。じっとしていると輪郭の外から蔓と花が伸びて体の手前に回り込み、長く止まるほど
+               深く絡む。顔にはかからない。足もと（画面の下）からも茂みが立ち上がる。蔓は体に小さな影を落とす
+             5 散る。動いたところの蔓は葉と花びらに千切れて、くるくる裏返りながら舞って落ち、葉ずれの音が鳴る
+             6 四つの色：VERDURE 緑陰／COBALT 群青に金／VERMILION 朱／NOCTURNE 夜
+             7 麻布の目とワニスの陰り
+  SWITCH     素のカメラ → 絵：画面の四辺から茂みが伸びてきて映像を覆い、通り過ぎたあとに絵が残る。
+             絵 → カメラ：茂みが四辺へ引いていき、素のカメラが戻る。
+  PALETTE    VERDURE 地 #2b4a22 葉 #1c3517〜#86ad45 菊 #f1e3a0 ジャスミン #fbf8ef アガパンサス #5b78d0
+  TYPE       Gloock（題字）・Sometype Mono（小さな英字）・Kaisei Opti（日本語）
+  MOTION     止まっている時間は、蔓がゆっくり伸びて花がひらく。動いた瞬間だけ速く、散った葉は重さと空気の抵抗で
+             ひらひら落ちる。切り替えは 1.8 秒で四辺から。
+  TECH       MediaPipe ImageSegmenter（selfie_multiclass_256x256）の「背景でない」確からしさを人物、「顔の肌」を顔として
+             160 マスの格子に縮め、時間方向になめらかにする。動きはマスクの差と映像の明るさの差。葉と花はすべて起動時に
+             Canvas 2D で描いた小さな絵（スプライト）で、地は焼き付け、上の段と手前と舞う葉だけを毎フレーム描く。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Gloock&family=Sometype+Mono:wght@400;500&family=Kaisei+Opti:wght@400;700&display=swap">
+<style>
+  :root{--ink:#f3efe2;--dim:rgba(243,239,226,.62);--line:rgba(243,239,226,.22);--pill:rgba(18,26,16,.6);--acc:#e8d58e}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:#0d120c;color:var(--ink);overflow:hidden;font-family:"Kaisei Opti","Hiragino Mincho ProN",serif;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #cv{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  #brand{position:fixed;left:calc(env(safe-area-inset-left) + 18px);top:calc(env(safe-area-inset-top) + 14px);pointer-events:none;z-index:2;
+    font-family:"Gloock",serif;font-size:23px;letter-spacing:.2em;line-height:1;color:var(--ink);text-shadow:0 1px 10px rgba(0,0,0,.35)}
+  #brand small{display:block;margin-top:8px;font-family:"Sometype Mono",monospace;font-size:9px;letter-spacing:.28em;color:var(--ink);opacity:.8;text-shadow:0 1px 6px rgba(0,0,0,.6)}
+  #status{position:fixed;left:calc(env(safe-area-inset-left) + 18px);top:calc(env(safe-area-inset-top) + 62px);font-size:12px;letter-spacing:.06em;
+    pointer-events:none;white-space:pre-line;line-height:1.9;max-width:calc(100vw - 130px);z-index:2}
+  #status:not(:empty){background:var(--pill);padding:4px 10px;border-radius:2px}
+  .btn{appearance:none;font:inherit;font-size:12px;letter-spacing:.12em;color:var(--ink);background:var(--pill);border:1px solid var(--line);
+    border-radius:999px;height:38px;min-width:38px;padding:0 16px;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);white-space:nowrap}
+  .btn:active{border-color:var(--acc)}
+  .mono{font-family:"Sometype Mono",monospace;font-size:10.5px}
+  #rec.on{border-color:#b3202a;color:#fff;background:#b3202a}
+  #fx{border-color:var(--acc);color:var(--acc)}
+  #fx.on{background:var(--acc);color:#16200f}
+  .tb{position:fixed;right:calc(env(safe-area-inset-right) + 14px);z-index:3;display:none}
+  .live .tb{display:block}
+  #gear{top:calc(env(safe-area-inset-top) + 12px);padding:0;font-size:15px}
+  #flip{top:calc(env(safe-area-inset-top) + 58px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:7px;align-items:center;z-index:3;
+    padding:14px 10px calc(env(safe-area-inset-bottom) + 18px);pointer-events:none;flex-wrap:wrap}
+  .live #bar{display:flex}
+  #bar .btn{pointer-events:auto}
+  #shot{width:44px;height:44px;padding:0;position:relative;border-radius:50%}
+  #shot::after{content:"";position:absolute;inset:11px;border-radius:50%;border:1px solid var(--ink)}
+  #look{min-width:78px}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 14px);top:calc(env(safe-area-inset-top) + 106px);z-index:3;width:min(290px,calc(100vw - 28px));
+    padding:14px 16px;border:1px solid var(--line);border-radius:10px;background:rgba(14,20,12,.9);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+    display:flex;flex-direction:column;gap:10px;transition:opacity .25s}
+  #panel.hide{opacity:0;pointer-events:none}
+  .sl{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11.5px;color:var(--dim)}
+  .sl input{width:146px;accent-color:var(--acc)}
+  .row{display:flex;flex-wrap:wrap;gap:7px}
+  .row .btn{height:31px;font-size:11px;padding:0 11px;letter-spacing:.08em}
+  #panel .note{font-size:11px;line-height:1.9;color:var(--dim)}
+  #start{position:fixed;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px;text-align:center;
+    background:#2b4a22}
+  #start::before{content:"";position:absolute;inset:0;background:radial-gradient(ellipse at 50% 45%,rgba(0,0,0,0) 0,rgba(0,0,0,.45) 75%);pointer-events:none}
+  #start > *{position:relative}
+  #start svg{width:clamp(120px,32vw,170px);height:auto}
+  #start h1{margin:0;font-family:"Gloock",serif;font-weight:400;font-size:clamp(42px,12vw,78px);letter-spacing:.16em;padding-left:.16em;line-height:1}
+  #start .jp{font-size:13px;letter-spacing:.6em;padding-left:.6em;color:var(--dim)}
+  #start p{margin:6px 0 0;max-width:330px;font-size:14px;line-height:2.1}
+  #go{appearance:none;font:inherit;font-family:"Sometype Mono",monospace;font-size:12px;letter-spacing:.5em;padding:14px 38px 14px 44px;border-radius:999px;
+    border:1px solid var(--acc);background:transparent;color:var(--acc);margin-top:8px}
+  #go:active{background:var(--acc);color:#16200f}
+  #err{color:#f4d79a;font-size:12.5px;line-height:1.8;max-width:340px;white-space:pre-line;min-height:1em}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<div id="brand">SHIGEMI<small>VERDURE ／ 緑陰</small></div>
+<div id="status"></div>
+
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<div id="bar">
+  <button class="btn" id="look">緑陰</button>
+  <button class="btn" id="fx">絵にする</button>
+  <button class="btn mono" id="rec">● REC</button>
+  <button class="btn" id="shot" aria-label="いまの画面を保存"></button>
+</div>
+<div id="panel" class="hide">
+  <label class="sl">蔓の多さ<input id="dens" type="range" min="0.2" max="1.6" step="0.05" value="1"></label>
+  <label class="sl">散りやすさ<input id="sens" type="range" min="0.3" max="3" step="0.05" value="1"></label>
+  <label class="sl">伸びる速さ<input id="grow" type="range" min="0.4" max="3" step="0.05" value="1"></label>
+  <label class="sl">筆の大きさ<input id="brush" type="range" min="0" max="2" step="0.05" value="1"></label>
+  <div class="row">
+    <button class="btn" id="front">手前の蔓：あり</button>
+    <button class="btn" id="snd">音：あり</button>
+    <button class="btn" id="cloth">麻布：あり</button>
+  </div>
+  <div class="note">じっとしていると、蔓と花があなたに絡む。<br>動くと、葉と花びらが散る。</div>
+</div>
+
+<div id="start">
+  <svg viewBox="0 0 160 130" aria-hidden="true">
+    <g fill="none" stroke-linecap="round">
+      <path d="M30 118C52 92 70 70 82 34" stroke="#173016" stroke-width="3"/>
+      <path d="M44 100c-20-2-32-14-36-30 18 0 32 10 36 30z" fill="#1c3517"/><path d="M44 100C30 88 18 80 8 70" stroke="#4a7a2e" stroke-width="1.2"/>
+      <path d="M58 82c4-20 18-30 36-30-4 18-18 30-36 30z" fill="#4a7a2e"/><path d="M58 82c10-12 22-22 36-30" stroke="#86ad45" stroke-width="1.2"/>
+      <path d="M70 62c-16-8-22-24-18-40 14 8 22 22 18 40z" fill="#2f5a24"/>
+    </g>
+    <g transform="translate(108 46)">
+      <g fill="#f1e3a0">
+        <ellipse rx="5" ry="22" transform="rotate(0) translate(0 -14)"/><ellipse rx="5" ry="22" transform="rotate(30) translate(0 -14)"/>
+        <ellipse rx="5" ry="22" transform="rotate(60) translate(0 -14)"/><ellipse rx="5" ry="22" transform="rotate(90) translate(0 -14)"/>
+        <ellipse rx="5" ry="22" transform="rotate(120) translate(0 -14)"/><ellipse rx="5" ry="22" transform="rotate(150) translate(0 -14)"/>
+        <ellipse rx="5" ry="22" transform="rotate(180) translate(0 -14)"/><ellipse rx="5" ry="22" transform="rotate(210) translate(0 -14)"/>
+        <ellipse rx="5" ry="22" transform="rotate(240) translate(0 -14)"/><ellipse rx="5" ry="22" transform="rotate(270) translate(0 -14)"/>
+        <ellipse rx="5" ry="22" transform="rotate(300) translate(0 -14)"/><ellipse rx="5" ry="22" transform="rotate(330) translate(0 -14)"/>
+      </g>
+      <circle r="7" fill="#b48a2a"/>
+    </g>
+    <g transform="translate(122 102)" fill="#5b78d0"><circle r="5" cx="-8"/><circle r="5" cx="6" cy="-4"/><circle r="5" cy="8"/><circle r="4" cx="-2" cy="-10"/></g>
+  </svg>
+  <h1>SHIGEMI</h1>
+  <div class="jp">茂みの肖像</div>
+  <p>あなたが、葉と花に囲まれた肖像画になる。<br>じっとしていると蔓があなたに絡み、<br>動けば葉と花びらが散る。</p>
+  <button id="go">START</button>
+  <div id="err"></div>
+</div>
+<script type="module">
+const $ = id => document.getElementById(id);
+const cv = $('cv'), vid = $('vid'), statusEl = $('status');
+const ctx = cv.getContext('2d', { alpha: false });
+const say = (t, ms) => { statusEl.textContent = t; clearTimeout(say.t); if (ms) say.t = setTimeout(() => { if (statusEl.textContent === t) statusEl.textContent = ''; }, ms); };
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+const fin = v => typeof v === 'number' && Number.isFinite(v);
+const mk = (w, h) => { const c = document.createElement('canvas'); c.width = Math.max(1, w | 0); c.height = Math.max(1, h | 0); return c; };
+const mobile = /iPhone|iPad|Android/i.test(navigator.userAgent) || Math.min(screen.width, screen.height) < 600;
+function srand(seed){ let s = seed >>> 0; return () => ((s = (s*1664525 + 1013904223) >>> 0)/4294967296); }
+let rnd = Math.random;
+const ease = x => { x = clamp(x, 0, 1); return x < .5 ? 2*x*x : 1 - Math.pow(-2*x + 2, 2)/2; };
+const easeOut = x => { x = clamp(x, 0, 1); return 1 - Math.pow(1 - x, 3); };
+const backOut = x => { x = clamp(x, 0, 1); const c = 1.4; return 1 + (c + 1)*Math.pow(x - 1, 3) + c*Math.pow(x - 1, 2); };
+const TAU = Math.PI*2;
+const hexA = (h, a) => { const n = parseInt(h.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; };
+const hex3 = h => { const n = parseInt(h.slice(1), 16); return [(n >> 16)/255, ((n >> 8) & 255)/255, (n & 255)/255]; };
+
+/* ---------------- the four grounds ---------------- */
+// leaves: [shade, lit, vein]; flowers: kinds and their colours; grade: how the sitter is painted
+const LOOKS = [
+  { id: 'VERDURE', jp: '緑陰', ground: '#2b4a22', veil: '#22401c', stem: '#1a3214',
+    leaves: [['#17301a', '#2c5426', '#5f8a3e'], ['#24461d', '#3f6c2a', '#8ab04c'], ['#1d3b20', '#356235', '#76a15a'], ['#2e5223', '#5a8a32', '#a9c866']],
+    flowers: ['mum', 'jasmine', 'agap'], fw: [.42, .33, .25],
+    mum: ['#7a5a16', '#d9b64c', '#f6eab0'], jasmine: ['#d7a59c', '#f3efe2', '#fffdf6'], agap: ['#26357e', '#4a66c4', '#9fb5f2'],
+    grade: { sat: 1.06, con: 1.14, lift: .01, sh: '#1d1410', hi: '#fff3dc', warm: [1.03, 1.0, .96], gloss: .26 }, ui: '#e8d58e' },
+  { id: 'COBALT', jp: '群青', ground: '#1c3486', veil: '#1a2f78', stem: '#5c4211',
+    leaves: [['#7d5a17', '#b88d33', '#ecd38b'], ['#8f6a20', '#d1a849', '#fae7a6'], ['#6c4c12', '#a37a28', '#dcbf73'], ['#9a7629', '#e0bd62', '#fff0c0']],
+    flowers: ['peony', 'mum', 'jasmine'], fw: [.42, .3, .28],
+    peony: ['#a98f6a', '#e8dcc4', '#fffaf0'], mum: ['#8a6419', '#dcb04a', '#fbe8a8'], jasmine: ['#c9b48d', '#f1ead8', '#fffdf6'],
+    grade: { sat: 1.05, con: 1.16, lift: .01, sh: '#140f14', hi: '#fff1d6', warm: [1.04, 1.0, .94], gloss: .28 }, ui: '#ecd38b' },
+  { id: 'VERMILION', jp: '朱', ground: '#b5341f', veil: '#a52e1b', stem: '#16322a',
+    leaves: [['#12302a', '#1f4f40', '#4f8a72'], ['#173b31', '#2b6650', '#6aa588'], ['#0f2a24', '#1b4538', '#437d66'], ['#1d4637', '#357a5c', '#7fbb96']],
+    flowers: ['peony', 'jasmine', 'mum'], fw: [.45, .32, .23],
+    peony: ['#b45a6a', '#eaa3ab', '#fde3e2'], jasmine: ['#d9a3a0', '#f6efe6', '#fffdf8'], mum: ['#a8746e', '#f0d2c6', '#fff6ee'],
+    grade: { sat: 1.04, con: 1.18, lift: 0, sh: '#1a0c0a', hi: '#fff0e2', warm: [1.03, .99, .96], gloss: .26 }, ui: '#f3cfa8' },
+  { id: 'NOCTURNE', jp: '夜', ground: '#0d110e', veil: '#0b0e0c', stem: '#14261b',
+    leaves: [['#0f2318', '#1f4430', '#4c7c5f'], ['#132b1e', '#2a5a3e', '#62967a'], ['#0c1d14', '#183a28', '#3e6b52'], ['#173626', '#33694a', '#7bb08f']],
+    flowers: ['lily', 'jasmine', 'peony'], fw: [.42, .33, .25],
+    lily: ['#b7ad8e', '#ece6d2', '#fffdf4'], jasmine: ['#b9a7a0', '#ebe5da', '#fffcf4'], peony: ['#3c0710', '#8f1626', '#d6475a'],
+    grade: { sat: 1.05, con: 1.28, lift: -.02, sh: '#07090a', hi: '#fff8e8', warm: [1.03, 1.0, .96], gloss: .4 }, ui: '#e6dfc8' },
+];
+let lookI = 0, LK = LOOKS[0];
+
+/* ---------------- canvas / sizes ---------------- */
+let W = 0, H = 0, SH = 1, GW = 0, GH = 0;
+const glc = mk(16, 16);
+function resize(){
+  const dpr = Math.min(devicePixelRatio || 1, 2); let w = innerWidth*dpr, h = innerHeight*dpr;
+  const k = Math.min(1, Math.sqrt((mobile ? 1.1e6 : 1.7e6)/(w*h))); w = Math.max(16, Math.round(w*k)); h = Math.max(16, Math.round(h*k));
+  if (w === W && h === H) return; W = cv.width = w; H = cv.height = h; SH = Math.min(W, H);
+  const gk = Math.min(1, (mobile ? 600 : 760)/SH); GW = glc.width = Math.round(W*gk); GH = glc.height = Math.round(H*gk);
+  layoutKey = '';
+}
+addEventListener('resize', resize);
+
+/* ---------------- sprites: every leaf and flower is drawn once, here ---------------- */
+// a sprite: { c: canvas, ax, ay: the stem base / centre, L: its reference length in sprite px, sil: dark silhouette for shadows }
+function leafShape(g, L, Wd, bend){
+  // a leaf lying along +x from (0,0) to (L, bend); upper (lit) and lower (shade) halves split by the midrib
+  const up = new Path2D(), lo = new Path2D();
+  up.moveTo(0, 0); up.bezierCurveTo(L*.18, -Wd*1.05, L*.62, -Wd*.95 + bend*.55, L, bend); up.quadraticCurveTo(L*.5, bend*.55, 0, 0);
+  lo.moveTo(0, 0); lo.bezierCurveTo(L*.18, Wd*1.05, L*.62, Wd*.95 + bend*.55, L, bend); lo.quadraticCurveTo(L*.5, bend*.55, 0, 0);
+  return { up, lo };
+}
+function drawLeaf(g, x, y, ang, L, Wd, col, bend, flipLit){
+  g.save(); g.translate(x, y); g.rotate(ang); if (flipLit) g.scale(1, -1);
+  const { up, lo } = leafShape(g, L, Wd, bend);
+  let gr = g.createLinearGradient(0, 0, L, 0); gr.addColorStop(0, col[0]); gr.addColorStop(.55, col[1]); gr.addColorStop(1, col[1]);
+  g.fillStyle = gr; g.fill(up);
+  gr = g.createLinearGradient(0, 0, L, 0); gr.addColorStop(0, shadeMix(col[0], .7)); gr.addColorStop(1, col[0]);
+  g.fillStyle = gr; g.fill(lo);
+  // a light edge on the lit side, the way a painter picks out a leaf against the ground
+  g.strokeStyle = hexA(col[2], .35); g.lineWidth = Math.max(1, L*.012); g.stroke(up);
+  g.strokeStyle = hexA(col[2], .85); g.lineWidth = Math.max(1, L*.016); g.beginPath(); g.moveTo(L*.02, 0); g.quadraticCurveTo(L*.5, bend*.55, L*.94, bend*.95); g.stroke();
+  g.lineWidth = Math.max(.8, L*.007);
+  for (let k = 1; k <= 5; k++) { const t = k/6.4, mx = t*L, my = bend*.55*2*t*(1 - t) + bend*t*t;
+    for (const s of [-1, 1]) { g.strokeStyle = hexA(col[2], s < 0 ? .4 : .22); g.beginPath(); g.moveTo(mx, my);
+      g.quadraticCurveTo(mx + L*.07, my + s*Wd*.35, mx + L*.15, my + s*Wd*.62*(1 - t*.55) + bend*.08); g.stroke(); } }
+  g.restore();
+}
+function shadeMix(h, k){ const c = hex3(h); return `rgb(${c[0]*k*255 | 0},${c[1]*k*255 | 0},${c[2]*k*255 | 0})`; }
+function newSprite(w, h, ax, ay, L){ const c = mk(w, h); return { c, g: c.getContext('2d'), ax, ay, L }; }
+function finishSprite(s, wantSil){
+  if (wantSil) { const c = mk(s.c.width, s.c.height), g = c.getContext('2d'); g.drawImage(s.c, 0, 0); g.globalCompositeOperation = 'source-in';
+    g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height); s.sil = c; }
+  delete s.g; return s;
+}
+function makeSprig(R, Ls, look, variant){
+  const s = newSprite(Ls*1.32, Ls*.92, Ls*.04, Ls*.46, Ls), g = s.g; g.translate(s.ax, s.ay);
+  const bend = (R() - .5)*Ls*.22, n = 5 + (R()*4 | 0), broad = variant % 3;
+  const P = t => [t*Ls, bend*4*t*(1 - t)*.8 + bend*.2*t], T = t => Math.atan2(bend*.8*4*(1 - 2*t) + bend*.2, Ls);
+  // stem
+  g.strokeStyle = look.stem; g.lineCap = 'round';
+  g.lineWidth = Ls*.016; g.beginPath(); g.moveTo(0, 0); for (let i = 1; i <= 20; i++) { const p = P(i/20*.93); g.lineTo(p[0], p[1]); } g.stroke();
+  const cols = look.leaves;
+  const leaves = [];
+  for (let i = 0; i < n; i++) { const t = .14 + i/(n)*.8, side = i % 2 ? 1 : -1, p = P(t), a = T(t) + side*(.62 + R()*.45);
+    const L = Ls*(.36 - t*.14)*(.85 + R()*.3), Wd = L*(broad === 0 ? .2 : broad === 1 ? .3 : .25);
+    leaves.push([p[0], p[1], a, L, Wd, cols[(R()*cols.length) | 0], (R() - .5)*L*.25, side > 0]); }
+  const tp = P(.93); leaves.push([tp[0], tp[1], T(.93) + (R() - .5)*.2, Ls*.3, Ls*.3*(broad === 1 ? .3 : .22), cols[(R()*cols.length) | 0], (R() - .5)*Ls*.05, R() < .5]);
+  // back leaves first: the ones on the shade side, then the lit side
+  leaves.sort((a, b) => (a[7] ? 1 : 0) - (b[7] ? 1 : 0));
+  for (const q of leaves) drawLeaf(g, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
+  return finishSprite(s, true);
+}
+function makeLeaf(R, L, look){
+  const s = newSprite(L*1.1, L*.7, L*.04, L*.35, L), g = s.g; drawLeaf(g, s.ax, s.ay, 0, L, L*(.2 + R()*.1), look.leaves[(R()*look.leaves.length) | 0], (R() - .5)*L*.2, R() < .5);
+  return finishSprite(s, false);
+}
+function petalPath(g, len, wid, tipRound){
+  g.beginPath(); g.moveTo(0, 0); g.bezierCurveTo(-wid, len*.25, -wid*(tipRound ? 1.05 : .8), len*.8, 0, len); g.bezierCurveTo(wid*(tipRound ? 1.05 : .8), len*.8, wid, len*.25, 0, 0);
+}
+function petalFill(g, len, c0, c1, c2){ const gr = g.createLinearGradient(0, 0, 0, len); gr.addColorStop(0, c0); gr.addColorStop(.45, c1); gr.addColorStop(1, c2); g.fillStyle = gr; g.fill(); }
+function lighten(h, k){ const c = hex3(h); return '#' + c.map(v => (Math.round((v + (1 - v)*k)*255) | 256).toString(16).slice(1)).join(''); }
+function makeFlower(R, kind, Rr, look, tone = 0){
+  const s = newSprite(Rr*2.3, Rr*2.3, Rr*1.15, Rr*1.15, Rr), g = s.g, C = tone ? look[kind].map((h, i) => lighten(h, tone*(i ? .55 : .3))) : look[kind]; g.translate(s.ax, s.ay);
+  if (kind === 'mum') {
+    const rings = [[1, 30, .085, .62], [.8, 26, .08, .78], [.6, 21, .075, .9], [.4, 15, .07, 1]];
+    for (const [rr, n, wd, lit] of rings) { const off = R()*TAU;
+      for (let i = 0; i < n; i++) { const a = off + i/n*TAU + (R() - .5)*.08, len = Rr*rr*(.8 + R()*.22);
+        g.save(); g.rotate(a); petalPath(g, len, Rr*wd, true);
+        petalFill(g, len, C[0], shadeMix(C[1], .8 + lit*.2), lit > .95 ? C[2] : shadeMix(C[2], .86 + lit*.14)); g.strokeStyle = hexA(C[0], .35); g.lineWidth = 1; g.stroke(); g.restore(); } }
+    const cg = g.createRadialGradient(-Rr*.04, -Rr*.04, 0, 0, 0, Rr*.2); cg.addColorStop(0, C[1]); cg.addColorStop(1, C[0]);
+    g.fillStyle = cg; g.beginPath(); g.arc(0, 0, Rr*.17, 0, TAU); g.fill();
+  } else if (kind === 'jasmine') {
+    // a small cluster: three flowers, two buds, two leaves
+    const lv = look.leaves[1]; drawLeaf(g, 0, 0, R()*TAU, Rr*.95, Rr*.22, lv, Rr*.06, false); drawLeaf(g, 0, 0, R()*TAU, Rr*.85, Rr*.2, look.leaves[0], -Rr*.05, true);
+    for (let b = 0; b < 2; b++) { const a = R()*TAU; g.save(); g.rotate(a); g.translate(0, Rr*.45); petalPath(g, Rr*.38, Rr*.07, false); petalFill(g, Rr*.38, C[0], C[1], C[2]); g.restore(); }
+    const F = [[0, 0, 1], [Rr*.5, -Rr*.32, .72], [-Rr*.46, Rr*.38, .66]];
+    for (const [x, y, k] of F) { g.save(); g.translate(x, y); const off = R()*TAU;
+      for (let i = 0; i < 5; i++) { g.save(); g.rotate(off + i/5*TAU); petalPath(g, Rr*.5*k, Rr*.17*k, false); petalFill(g, Rr*.5*k, C[0], C[1], C[2]);
+        g.strokeStyle = hexA(C[0], .3); g.lineWidth = 1; g.stroke(); g.restore(); }
+      g.fillStyle = '#c9b25a'; g.beginPath(); g.arc(0, 0, Rr*.05*k, 0, TAU); g.fill(); g.restore(); }
+  } else if (kind === 'agap') {
+    // an umbel: florets on thin stalks around a point
+    const F = [];
+    for (let i = 0; i < 22; i++) { const a = R()*TAU, r = Math.sqrt(R())*Rr*.66; F.push([Math.cos(a)*r, Math.sin(a)*r, R()]); }
+    F.sort((a, b) => a[2] - b[2]);
+    for (const [x, y, z] of F) { g.strokeStyle = shadeMix(look.leaves[2][1], .8 + z*.3); g.lineWidth = Math.max(1, Rr*.018); g.beginPath(); g.moveTo(0, 0); g.lineTo(x*.85, y*.85); g.stroke(); }
+    for (const [x, y, z] of F) { g.save(); g.translate(x, y); const off = Math.atan2(y, x) - Math.PI/2, k = .75 + z*.4;
+      for (let i = 0; i < 6; i++) { g.save(); g.rotate(off + i/6*TAU); petalPath(g, Rr*.2*k, Rr*.07*k, false);
+        petalFill(g, Rr*.2*k, C[0], shadeMix(C[1], .78 + z*.3), z > .55 ? C[2] : C[1]); g.restore(); }
+      g.fillStyle = C[0]; g.beginPath(); g.arc(0, 0, Rr*.025, 0, TAU); g.fill(); g.restore(); }
+  } else if (kind === 'peony') {
+    const rings = [[1, 8, .5], [.82, 8, .44], [.64, 7, .4], [.46, 6, .36], [.3, 5, .3]];
+    for (let ri = 0; ri < rings.length; ri++) { const [rr, n, wd] = rings[ri], off = R()*TAU, lit = ri/(rings.length - 1);
+      for (let i = 0; i < n; i++) { const a = off + i/n*TAU + (R() - .5)*.2, len = Rr*rr*(.9 + R()*.15);
+        g.save(); g.rotate(a);
+        // a ruffled, round petal
+        g.beginPath(); g.moveTo(0, 0); const w = len*wd*1.6;
+        g.bezierCurveTo(-w, len*.2, -w*1.15, len*.85, -w*.4, len*.98);
+        g.quadraticCurveTo(-w*.2, len*(1.04 + R()*.04), 0, len*.95); g.quadraticCurveTo(w*.2, len*(1.04 + R()*.04), w*.4, len*.98);
+        g.bezierCurveTo(w*1.15, len*.85, w, len*.2, 0, 0);
+        petalFill(g, len, C[0], shadeMix(C[1], .82 + lit*.18), lit > .6 ? C[2] : shadeMix(C[2], .9 + lit*.1));
+        g.strokeStyle = hexA(C[0], .55); g.lineWidth = Math.max(1, Rr*.012); g.stroke(); g.restore(); } }
+    g.fillStyle = hexA(C[0], .9); g.beginPath(); g.arc(0, 0, Rr*.1, 0, TAU); g.fill();
+    g.fillStyle = '#e2c25a'; for (let i = 0; i < 9; i++) { const a = R()*TAU, r = R()*Rr*.08; g.beginPath(); g.arc(Math.cos(a)*r, Math.sin(a)*r, Rr*.018, 0, TAU); g.fill(); }
+  } else if (kind === 'lily') {
+    const off = R()*TAU;
+    for (const back of [1, 0]) for (let i = 0; i < 3; i++) { const a = off + (i*2 + (back ? 1 : 0))/6*TAU + (R() - .5)*.12, len = Rr*(back ? .95 : 1.02);
+      g.save(); g.rotate(a); g.beginPath(); g.moveTo(0, 0); const w = Rr*.2;
+      g.bezierCurveTo(-w, len*.3, -w*.9, len*.7, w*.25, len); g.bezierCurveTo(w*.7, len*.72, w*1.05, len*.3, 0, 0);
+      petalFill(g, len, '#9fb27a', back ? shadeMix(C[1], .85) : C[1], back ? shadeMix(C[2], .9) : C[2]);
+      g.strokeStyle = hexA(C[0], .5); g.lineWidth = Math.max(1, Rr*.01); g.stroke();
+      g.strokeStyle = hexA(C[0], .45); g.beginPath(); g.moveTo(0, len*.05); g.quadraticCurveTo(w*.05, len*.5, w*.2, len*.9); g.stroke();
+      g.fillStyle = hexA('#8a3a2a', .5); for (let k = 0; k < 6; k++) { g.beginPath(); g.arc((R() - .5)*w*.6, len*(.2 + R()*.35), Rr*.012, 0, TAU); g.fill(); }
+      g.restore(); }
+    for (let i = 0; i < 6; i++) { const a = off + i/6*TAU + .25, l = Rr*(.5 + R()*.1); g.strokeStyle = '#d9d3a8'; g.lineWidth = Math.max(1, Rr*.012);
+      g.beginPath(); g.moveTo(0, 0); const ex = Math.cos(a)*l, ey = Math.sin(a)*l; g.quadraticCurveTo(ex*.5 + ey*.1, ey*.5 - ex*.1, ex, ey); g.stroke();
+      g.fillStyle = '#7a3412'; g.save(); g.translate(ex, ey); g.rotate(a + Math.PI/2); g.beginPath(); g.ellipse(0, 0, Rr*.05, Rr*.018, 0, 0, TAU); g.fill(); g.restore(); }
+  }
+  return finishSprite(s, true);
+}
+function makePetal(R, kind, L, look){
+  const C = look[kind], s = newSprite(L*.7, L*1.08, L*.35, L*.04, L), g = s.g; g.translate(s.ax, s.ay);
+  const wd = kind === 'peony' ? .42 : kind === 'lily' ? .2 : kind === 'agap' ? .2 : .16;
+  petalPath(g, L, L*wd, kind === 'peony' || kind === 'mum'); petalFill(g, L, C[0], C[1], C[2]);
+  g.strokeStyle = hexA(C[0], .4); g.lineWidth = 1; g.stroke(); return finishSprite(s, false);
+}
+let SPR = null;
+function buildSprites(){
+  const R = srand(7 + lookI*101), look = LK, Q = mobile ? 300 : 360;
+  const sprigs = [], flowers = [], leaves = [], petals = [];
+  for (let i = 0; i < 6; i++) sprigs.push(makeSprig(R, Q, look, i));
+  look.flowers.forEach((k, ki) => { for (let i = 0; i < 3; i++) flowers.push({ kind: k, w: look.fw[ki]*2/3, s: makeFlower(R, k, Q*.42, look, i === 2 ? .45 : 0) }); });
+  for (let i = 0; i < 4; i++) leaves.push(makeLeaf(R, Q*.35, look));
+  for (const k of look.flowers) petals.push(makePetal(R, k, Q*.2, look));
+  SPR = { sprigs, flowers, leaves, petals };
+}
+function pickFlower(R){ let u = R(); for (const f of SPR.flowers) { u -= f.w/2; if (u <= 0) return f; } return SPR.flowers[SPR.flowers.length - 1]; }
+
+/* ---------------- the ground: baked pattern, the live top layer, the front ---------------- */
+let bgC = null, texC = null, vigC = null, layoutKey = '', LIVE = [], FRONT = [], WIPE = [];
+function poisson(R, w, h, r, k = 18, x0 = 0, y0 = 0){
+  const cs = r/Math.SQRT2, gw = Math.ceil(w/cs) + 1, gh = Math.ceil(h/cs) + 1, grid = new Int32Array(gw*gh).fill(-1), pts = [], act = [];
+  const add = (x, y) => { pts.push([x, y]); act.push(pts.length - 1); grid[((y/cs) | 0)*gw + ((x/cs) | 0)] = pts.length - 1; };
+  add(R()*w, R()*h);
+  while (act.length && pts.length < 4000) { const ai = (R()*act.length) | 0, [px, py] = pts[act[ai]]; let ok = false;
+    for (let t = 0; t < k; t++) { const a = R()*TAU, d = r*(1 + R()), x = px + Math.cos(a)*d, y = py + Math.sin(a)*d;
+      if (x < 0 || y < 0 || x >= w || y >= h) continue; const gx = (x/cs) | 0, gy = (y/cs) | 0; let far = true;
+      for (let j = Math.max(0, gy - 2); j <= Math.min(gh - 1, gy + 2) && far; j++) for (let i = Math.max(0, gx - 2); i <= Math.min(gw - 1, gx + 2); i++) {
+        const q = grid[j*gw + i]; if (q >= 0) { const dx = pts[q][0] - x, dy = pts[q][1] - y; if (dx*dx + dy*dy < r*r) { far = false; break; } } }
+      if (far) { add(x, y); ok = true; break; } }
+    if (!ok) act.splice(ai, 1); }
+  return pts.map(p => [p[0] + x0, p[1] + y0]);
+}
+function stamp(g, s, x, y, ang, len, alpha = 1){
+  const k = len/s.L, c = Math.cos(ang)*k, sn = Math.sin(ang)*k; g.setTransform(c, sn, -sn, c, x, y); g.globalAlpha = alpha; g.drawImage(s.c, -s.ax, -s.ay);
+}
+function layout(){
+  const key = W + 'x' + H + ':' + lookI; if (key === layoutKey) return; layoutKey = key;
+  if (!SPR || SPR.look !== lookI) { buildSprites(); SPR.look = lookI; }
+  const R = srand(19 + lookI*7);
+  // 1. the baked ground: two tiers of sprigs, a veil of the ground colour between them, then flowers
+  bgC = mk(W, H); const g = bgC.getContext('2d'); g.fillStyle = LK.ground; g.fillRect(0, 0, W, H);
+  const m = SH*.12;
+  for (const [x, y] of poisson(R, W + 2*m, H + 2*m, SH*.085, 18, -m, -m)) stamp(g, SPR.sprigs[(R()*6) | 0], x, y, R()*TAU, SH*(.17 + R()*.08));
+  g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = .38; g.fillStyle = LK.veil; g.fillRect(0, 0, W, H); g.globalAlpha = 1;
+  for (const [x, y] of poisson(R, W + 2*m, H + 2*m, SH*.11, 18, -m, -m)) stamp(g, SPR.sprigs[(R()*6) | 0], x, y, R()*TAU, SH*(.18 + R()*.09));
+  // flowers come in drifts: some patches crowd, others are all leaves
+  for (const [x, y] of poisson(R, W + m, H + m, SH*.13, 18, -m/2, -m/2)) {
+    const dn = noise2(x/SH*1.7 + lookI*3, y/SH*1.7); if (dn < -.08) continue;
+    const f = pickFlower(R), n = dn > .18 && R() < .5 ? 2 : 1;
+    for (let q = 0; q < n; q++) { const r = SH*(.028 + R()*R()*.06); stamp(g, f.s, x + (q ? (R() - .5)*SH*.09 : 0), y + (q ? (R() - .5)*SH*.09 : 0), R()*TAU, r);
+      // a leaf tucked over some flowers, so they sit inside the thicket rather than on it
+      if (R() < .35) stamp(g, SPR.sprigs[(R()*6) | 0], x + (R() - .5)*r, y + (R() - .5)*r, R()*TAU, SH*(.12 + R()*.06)); } }
+  g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1;
+  // 2. the live top layer: these move
+  LIVE = [];
+  for (const [x, y] of poisson(R, W + m, H + m, SH*.16, 18, -m/2, -m/2)) {
+    const fl = R() < .26, f = fl ? pickFlower(R) : null;
+    LIVE.push({ x, y, s: fl ? f.s : SPR.sprigs[(R()*6) | 0], kind: fl ? f.kind : null, fl, a0: R()*TAU, len: fl ? SH*(.03 + R()*R()*.06) : SH*(.18 + R()*.08),
+      ph: R()*TAU, sw: 0, sv: 0, jit: 0, shed: 0 }); }
+  // 3. the front: places a vine may grow from; the vine itself turns to reach into the body
+  FRONT = [];
+  for (const [x, y] of poisson(R, W, H*1.06, SH*.072, 18, 0, 0)) {
+    const fl = R() < .3, f = fl ? pickFlower(R) : null;
+    FRONT.push({ x, y, s: fl ? f.s : SPR.sprigs[(R()*6) | 0], kind: fl ? f.kind : null, fl, len: fl ? SH*(.045 + R()*.03) : SH*(.15 + R()*.09),
+      off: (R() - .5)*1.1, gT: 1.1 + R()*1.4, g: 0, ang: -Math.PI/2, angT: -Math.PI/2, cool: 0, ok: false, zone: 0, depth: R(), keep: R(), ph: R()*TAU, sw: 0 }); }
+  // 4. the wipe: a ring of growth that sweeps in from the four edges when the painting arrives
+  WIPE = [];
+  for (const [x, y] of poisson(R, W + m, H + m, SH*.075, 18, -m/2, -m/2)) {
+    const fl = R() < .28, f = fl ? pickFlower(R) : null, d = edgeD(x, y) + noise2(x/SH*3.1, y/SH*3.1)*.22;
+    WIPE.push({ x, y, d, s: fl ? f.s : SPR.sprigs[(R()*6) | 0], fl, a: Math.atan2(H/2 - y, W/2 - x) + (R() - .5)*1.6, len: fl ? SH*(.06 + R()*.03) : SH*(.2 + R()*.08) }); }
+  buildReveal();
+  // canvas weave and varnish
+  if (!texC) { texC = mk(192, 192); const tg = texC.getContext('2d'), id = tg.createImageData(192, 192), Rn = srand(3);
+    for (let y = 0; y < 192; y++) for (let x = 0; x < 192; x++) { const i = (y*192 + x)*4;
+      const th = Math.sin(y*TAU/3.2 + Math.sin(x*.21)*.8)*.5 + Math.sin(x*TAU/3.4 + Math.sin(y*.17)*.8)*.5;
+      const v = 128 + th*15 + (Rn() - .5)*22; id.data[i] = id.data[i + 1] = id.data[i + 2] = clamp(v, 0, 255); id.data[i + 3] = 255; }
+    tg.putImageData(id, 0, 0); }
+  vigC = mk(W, H); const vg = vigC.getContext('2d'), gr = vg.createRadialGradient(W/2, H*.46, SH*.25, W/2, H*.5, Math.hypot(W, H)*.62);
+  gr.addColorStop(0, 'rgba(255,248,235,1)'); gr.addColorStop(.6, 'rgba(235,225,205,1)'); gr.addColorStop(1, 'rgba(120,105,85,1)'); vg.fillStyle = gr; vg.fillRect(0, 0, W, H);
+}
+function edgeD(x, y){ return Math.min(x, W - x, y, H - y)/(SH*.5); }
+function hash2(i, j){ let h = (i*374761393 + j*668265263) | 0; h = (h ^ (h >>> 13))*1274126177; return ((h ^ (h >>> 16)) >>> 0)/4294967296; }
+function noise2(x, y){ const i = Math.floor(x), j = Math.floor(y), fx = x - i, fy = y - j, u = fx*fx*(3 - 2*fx), v = fy*fy*(3 - 2*fy);
+  const a = hash2(i, j), b = hash2(i + 1, j), c = hash2(i, j + 1), d = hash2(i + 1, j + 1); return (a + (b - a)*u + (c - a)*v + (a - b - c + d)*u*v) - .5; }
+let RVW = 0, RVH = 0, RV = null, rvC = null, rvG = null, rvID = null;
+function buildReveal(){
+  RVW = 64; RVH = Math.max(8, Math.round(64*H/W)); if (H > W) { RVH = 64; RVW = Math.max(8, Math.round(64*W/H)); }
+  RV = new Float32Array(RVW*RVH); rvC = mk(RVW, RVH); rvG = rvC.getContext('2d'); rvID = rvG.createImageData(RVW, RVH);
+  for (let j = 0; j < RVH; j++) for (let i = 0; i < RVW; i++) { const x = (i + .5)/RVW*W, y = (j + .5)/RVH*H; RV[j*RVW + i] = edgeD(x, y) + noise2(x/SH*3.1, y/SH*3.1)*.22; }
+}
+
+/* ---------------- camera ---------------- */
+let stream = null, facing = 'user', camOK = false;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+const mirrored = () => facing === 'user';
+function vScale(w = W, h = H){ const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9; return Math.max(w/vw, h/vh); }
+function v2s(u, v, out){ const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, s = vScale(); if (mirrored()) u = 1 - u;
+  out[0] = W/2 + (u - .5)*vw*s; out[1] = H/2 + (v - .5)*vh*s; return out; }
+function s2v(x, y, out){ const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, s = vScale(); let u = .5 + (x - W/2)/(vw*s); if (mirrored()) u = 1 - u;
+  out[0] = u; out[1] = .5 + (y - H/2)/(vh*s); return out; }
+function drawCam(g){
+  const s = vScale(), dw = vid.videoWidth*s, dh = vid.videoHeight*s; g.save(); if (mirrored()) { g.translate(W, 0); g.scale(-1, 1); }
+  g.drawImage(vid, (W - dw)/2, (H - dh)/2, dw, dh); g.restore();
+}
+
+/* ---------------- the work grid: the person, the face, the motion (in camera uv) ---------------- */
+let MW = 0, MH = 0, MK = null, MKp = null, FK = null, BK = null, FB = null, MO = null, LU = null, LUp = null, TMP = null, mtex8 = null;
+let shC = null, shID = null, hasMask = false, maskT = -1e9, lastObs = -1, area = 0, pcx = -1, pcy = -1, fcx = -1, fcy = -1, fr = 0, motion = 0, stillT = 0, lostN = 0, freshN = 0;
+const lumC = mk(16, 16), lumG = lumC.getContext('2d', { willReadFrequently: true });
+function ensureGrid(){
+  const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9; let w, h;
+  if (vw >= vh) { w = 160; h = Math.max(8, Math.round(160*vh/vw)); } else { h = 160; w = Math.max(8, Math.round(160*vw/vh)); }
+  if (w === MW && h === MH) return;
+  MW = w; MH = h; const n = w*h; MK = new Float32Array(n); MKp = new Float32Array(n); FK = new Float32Array(n); BK = new Float32Array(n); FB = new Float32Array(n);
+  MO = new Float32Array(n); LU = new Float32Array(n); LUp = new Float32Array(n); TMP = new Float32Array(n); mtex8 = new Uint8Array(n*2);
+  lumC.width = w; lumC.height = h; hasMask = false; freshN = 0;
+}
+function boxBlur(src, dst, r){
+  // separable box blur, src -> dst (TMP is the scratch)
+  for (let y = 0; y < MH; y++) { let acc = 0; const o = y*MW;
+    for (let x = -r; x <= r; x++) acc += src[o + clamp(x, 0, MW - 1)];
+    for (let x = 0; x < MW; x++) { TMP[o + x] = acc/(2*r + 1); acc += src[o + Math.min(MW - 1, x + r + 1)] - src[o + Math.max(0, x - r)]; } }
+  for (let x = 0; x < MW; x++) { let acc = 0;
+    for (let y = -r; y <= r; y++) acc += TMP[clamp(y, 0, MH - 1)*MW + x];
+    for (let y = 0; y < MH; y++) { dst[y*MW + x] = acc/(2*r + 1); acc += TMP[Math.min(MH - 1, y + r + 1)*MW + x] - TMP[Math.max(0, y - r)*MW + x]; } }
+}
+// person / face: arrays of w*h confidences (0..1) as the camera sees them
+function ingestMask(person, w, h, face, now){
+  if (!person || !(w > 0) || !(h > 0) || !(person.length >= w*h) || !fin(now)) return false;
+  ensureGrid();
+  const hasFace = !!(face && face.length >= w*h);
+  let sum = 0;
+  for (let j = 0; j < MH; j++) { const sy = Math.min(h - 1, ((j + .5)/MH*h) | 0);
+    for (let i = 0; i < MW; i++) { const sx = Math.min(w - 1, ((i + .5)/MW*w) | 0), k = sy*w + sx, o = j*MW + i;
+      let v = +person[k]; v = v > 0 ? (v > 1 ? 1 : v) : 0; let f = hasFace ? +face[k] : 0; f = f > 0 ? (f > 1 ? 1 : f) : 0;
+      TMP[o] = v; FB[o] = f; sum += v; } }
+  const newArea = sum/(MW*MH);
+  const dtO = lastObs < 0 ? 1/30 : clamp((now - lastObs)/1000, 1/120, .25); lastObs = now;
+  // tracking lost: nobody, or a sudden jump from nobody to somebody. Neither of these is movement.
+  if (newArea < .004) { lostN++; if (lostN > 2) { hasMask = false; MK.fill(0); MKp.fill(0); MO.fill(0); BK.fill(0); FK.fill(0); motion = 0; stillT = 0; area = 0; pcx = pcy = -1; fcx = fcy = -1; fr = 0; freshN = 0; } return true; }
+  lostN = 0;
+  const fresh = !hasMask; const a = fresh ? 1 : clamp(dtO*22, .35, 1);
+  for (let i = 0; i < MW*MH; i++) { MKp[i] = MK[i]; MK[i] += (TMP[i] - MK[i])*a; FK[i] += (FB[i] - FK[i])*(fresh ? 1 : a); }
+  if (fresh) { MKp.set(MK); freshN = 0; }
+  freshN++;
+  hasMask = true; maskT = now; area = newArea;
+  boxBlur(MK, BK, 6); boxBlur(FK, FB, 3);
+  // where the person and the face are, in screen px
+  let sx = 0, sy = 0, sw = 0, fx = 0, fy = 0, fw = 0;
+  for (let j = 0; j < MH; j++) for (let i = 0; i < MW; i++) { const o = j*MW + i, m = MK[o], f = FK[o]; if (m > .5) { sx += i*m; sy += j*m; sw += m; } if (f > .4) { fx += i*f; fy += j*f; fw += f; } }
+  const P = [0, 0];
+  if (sw > 0) { v2s((sx/sw + .5)/MW, (sy/sw + .5)/MH, P); pcx = P[0]; pcy = P[1]; }
+  if (fw > 3) { v2s((fx/fw + .5)/MW, (fy/fw + .5)/MH, P); fcx = P[0]; fcy = P[1]; const vs = vScale(); fr = Math.sqrt(fw/Math.PI)*(vid.videoWidth*vs/MW); }
+  else { fcx = fcy = -1; fr = 0; }
+  // motion: the mask's own change, and the picture's change inside the person (a hand passing in front of the body)
+  lumG.drawImage(vid, 0, 0, MW, MH); let px = null; try { px = lumG.getImageData(0, 0, MW, MH).data; } catch (e) { px = null; }
+  const dec = Math.exp(-dtO/.28); let tot = 0;
+  for (let i = 0; i < MW*MH; i++) { LUp[i] = LU[i]; if (px) LU[i] = (px[i*4]*.3 + px[i*4 + 1]*.59 + px[i*4 + 2]*.11)/255; }
+  const warm = freshN > 3;
+  for (let i = 0; i < MW*MH; i++) {
+    let d = Math.abs(MK[i] - MKp[i])*2.2;
+    if (px && warm) d += Math.max(0, Math.abs(LU[i] - LUp[i]) - .045)*2.4*MK[i];
+    if (!warm) d = 0;
+    // per-second rate, so a slow camera does not look like stillness or a fast one like a storm
+    d *= clamp(1/(dtO*30), .4, 2.5);
+    MO[i] = Math.max(MO[i]*dec, d); tot += MO[i]*MK[i];
+  }
+  motion = sw > 0 ? tot/Math.max(1, sw) : 0;
+  if (motion < .05) stillT += dtO; else if (motion > .12) stillT = Math.max(0, stillT - dtO*6);
+  // the soft shadow the sitter casts on the ground
+  if (!shC || shC.width !== MW || shC.height !== MH) { shC = mk(MW, MH); shID = shC.getContext('2d').createImageData(MW, MH); }
+  for (let i = 0; i < MW*MH; i++) shID.data[i*4 + 3] = clamp(BK[i]*1.4, 0, 1)*255;
+  shC.getContext('2d').putImageData(shID, 0, 0);
+  // the mask texture for the painter
+  for (let i = 0; i < MW*MH; i++) { mtex8[i*2] = MK[i]*255; mtex8[i*2 + 1] = Math.min(1, FK[i]*1.2)*255; }
+  growFront(dtO, now);
+  return true;
+}
+const VV = [0, 0];
+function gIdx(x, y){ s2v(x, y, VV); const i = (VV[0]*MW) | 0, j = (VV[1]*MH) | 0; if (i < 0 || j < 0 || i >= MW || j >= MH) return -1; return j*MW + i; }
+function gAt(A, x, y){ const k = gIdx(x, y); return k < 0 ? 0 : A[k]; }
+function motionAt(x, y){ if (!hasMask) return 0; s2v(x, y, VV); const ci = (VV[0]*MW) | 0, cj = (VV[1]*MH) | 0; let m = 0;
+  for (let j = cj - 2; j <= cj + 2; j += 2) for (let i = ci - 2; i <= ci + 2; i += 2) if (i >= 0 && j >= 0 && i < MW && j < MH) m = Math.max(m, MO[j*MW + i]); return m; }
+// the direction into the body at a screen point (screen radians), from the blurred mask
+function inward(x, y){ s2v(x, y, VV); const i = clamp((VV[0]*MW) | 0, 1, MW - 2), j = clamp((VV[1]*MH) | 0, 1, MH - 2);
+  let gx = BK[j*MW + i + 1] - BK[j*MW + i - 1], gy = BK[(j + 1)*MW + i] - BK[(j - 1)*MW + i];
+  if (mirrored()) gx = -gx; const vs = vScale(); gx *= vid.videoWidth*vs/MW; gy *= vid.videoHeight*vs/MH;
+  if (Math.abs(gx) + Math.abs(gy) < 1e-6) return null; return Math.atan2(gy, gx); }
+function nearFace(x, y, pad){ if (fr <= 0) return false; return Math.hypot(x - fcx, (y - fcy)*.9) < fr*pad + SH*.02; }
+
+/* ---------------- the front vines ---------------- */
+let dens = 1, sens = 1, growK = 1, frontOn = true, sndOn = true, clothOn = true, brushK = 1;
+function growFront(dt, now){
+  if (!fx || !FRONT.length) return;
+  const hi = .42/sens, lo = .13/sens, sf = clamp(stillT/7, 0, 1);
+  // vines in front of the middle of the body are few: most of them reach in over the outline
+  let nDeep = 0, nLow = 0; for (const f of FRONT) if (f.g > 0) { if (f.zone === 2) nDeep++; else if (f.zone === 1) nLow++; }
+  const capDeep = Math.round(3*sf*dens), capLow = Math.round((2 + 3*sf)*dens);
+  for (const f of FRONT) {
+    f.cool = Math.max(0, f.cool - dt);
+    let ok = false, ang = null;
+    if (frontOn && hasMask && f.keep < .8*dens) {
+      const b = gAt(BK, f.x, f.y), bottom = f.y > H*.9;
+      let zone = 0;
+      if (bottom && b > .45) { zone = 1; ok = f.g > 0 || nLow < capLow; ang = -Math.PI/2 + f.off*.7; }
+      else if (b > .04 && b < .62) { ang = inward(f.x, f.y); ok = ang !== null; }
+      else if (b >= .62) { zone = 2; ok = f.g > 0 || (f.fl && nDeep < capDeep && f.depth < .5*sf); if (ok) { ang = inward(f.x, f.y); if (ang === null) ang = f.off*3; } }
+      if (ok && f.g <= 0) { if (zone === 1) nLow++; else if (zone === 2) nDeep++; }
+      f.zone = zone;
+      if (ok) { const a = ang + (bottom ? 0 : f.off*.55), tx = f.x + Math.cos(a)*f.len*1.1, ty = f.y + Math.sin(a)*f.len*1.1;
+        if (nearFace(f.x, f.y, 1.25) || nearFace(tx, ty, 1.15) || gAt(FB, f.x, f.y) > .06 || gAt(FB, tx, ty) > .06) ok = false;
+        if (ok) f.angT = a; }
+    }
+    f.ok = ok;
+    // turn toward the body (shortest way)
+    let da = f.angT - f.ang; da = Math.atan2(Math.sin(da), Math.cos(da)); f.ang += da*clamp(dt*(f.g < .05 ? 30 : 3), 0, 1);
+    if (f.g <= 0 && !ok) continue;
+    const m = motionAt(f.x, f.y), mt = Math.max(m, motionAt(f.x + Math.cos(f.ang)*f.len*.6, f.y + Math.sin(f.ang)*f.len*.6));
+    if (f.g > .25 && mt > hi) { scatter(f, mt); f.g = 0; f.cool = 1 + Math.random()*.8; continue; }
+    if (ok && f.cool <= 0 && mt < lo && (motion < .08 || f.g > 0)) f.g = Math.min(1, f.g + dt*growK/f.gT);
+    else if (!ok) f.g = Math.max(0, f.g - dt/.6);
+  }
+}
+
+/* ---------------- falling leaves and petals ---------------- */
+const PN = 420; const pX = new Float32Array(PN), pY = new Float32Array(PN), pVX = new Float32Array(PN), pVY = new Float32Array(PN), pR = new Float32Array(PN),
+  pVR = new Float32Array(PN), pPh = new Float32Array(PN), pVP = new Float32Array(PN), pL = new Float32Array(PN), pLife = new Float32Array(PN), pS = new Int16Array(PN), pK = new Uint8Array(PN);
+let pHead = 0, pCount = 0, rustleQ = 0;
+function spawnBit(x, y, vx, vy, sprite, kind, len){
+  const i = pHead; pHead = (pHead + 1) % PN; pX[i] = x; pY[i] = y; pVX[i] = vx; pVY[i] = vy; pR[i] = Math.random()*TAU; pVR[i] = (Math.random() - .5)*7;
+  pPh[i] = Math.random()*TAU; pVP[i] = 3 + Math.random()*6; pL[i] = len; pLife[i] = 2.6 + Math.random()*2; pS[i] = sprite; pK[i] = kind;
+}
+function scatter(f, m){
+  const n = f.fl ? 8 + (f.g*8 | 0) : 6 + (f.g*6 | 0), out = f.ang + Math.PI, sp = SH*(.4 + clamp(m, 0, 2)*.4);
+  for (let k = 0; k < n; k++) { const u = f.fl ? Math.random()*.3 : .15 + Math.random()*.85, x = f.x + Math.cos(f.ang)*f.len*u, y = f.y + Math.sin(f.ang)*f.len*u;
+    const a = out + (Math.random() - .5)*2.2, v = sp*(.4 + Math.random()*.8);
+    if (f.fl) { const pi = Math.max(0, LK.flowers.indexOf(f.kind)); spawnBit(x, y, Math.cos(a)*v, Math.sin(a)*v - SH*.25, pi, 1, SH*(.028 + Math.random()*.02)); }
+    else spawnBit(x, y, Math.cos(a)*v, Math.sin(a)*v - SH*.2, (Math.random()*4) | 0, 0, SH*(.06 + Math.random()*.04)); }
+  rustle(f.x, clamp(m, .2, 1.6));
+}
+function stepBits(dt){
+  const gr = SH*.42, drag = Math.exp(-dt*1.6); pCount = 0;
+  for (let i = 0; i < PN; i++) { if (pLife[i] <= 0) continue; pLife[i] -= dt; pCount++;
+    pVX[i] = pVX[i]*drag + Math.sin(pPh[i]*.7)*SH*.5*dt; pVY[i] = pVY[i]*drag + gr*dt*(.55 + .45*Math.abs(Math.cos(pPh[i])));
+    pX[i] += pVX[i]*dt; pY[i] += pVY[i]*dt; pR[i] += pVR[i]*dt; pPh[i] += pVP[i]*dt;
+    if (pY[i] > H + SH*.1 || pX[i] < -SH*.2 || pX[i] > W + SH*.2) pLife[i] = 0; }
+}
+function drawBits(g){
+  for (let i = 0; i < PN; i++) { if (pLife[i] <= 0) continue; const s = pK[i] ? SPR.petals[pS[i]] || SPR.petals[0] : SPR.leaves[pS[i]] || SPR.leaves[0];
+    const k = pL[i]/s.L, fl = Math.cos(pPh[i]), c = Math.cos(pR[i]), sn = Math.sin(pR[i]);
+    g.setTransform(c*k*fl, sn*k*fl, -sn*k, c*k, pX[i], pY[i]); g.globalAlpha = clamp(pLife[i]/.6, 0, 1); g.drawImage(s.c, -s.ax, -s.ay); }
+  g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1;
+}
+
+/* ---------------- WebGL2: the sitter, painted ---------------- */
+let gl = null, glOK = false, prog = null, U = {}, texCam = null, texMask = null;
+const VS = `#version 300 es
+in vec2 p; void main(){ gl_Position = vec4(p, 0., 1.); }`;
+const FS = `#version 300 es
+precision highp float;
+uniform sampler2D uCam, uMask;
+uniform vec2 uRes, uVid; uniform float uS, uMir, uStep, uHasMask, uTime;
+uniform float gSat, gCon, gLift, gGloss; uniform vec3 gSh, gHi, gWarm;
+out vec4 o;
+vec2 toUV(vec2 p){ vec2 uv = vec2(.5) + (p - uRes*.5)/(uVid*uS); if (uMir > .5) uv.x = 1. - uv.x; return uv; }
+void main(){
+  vec2 p = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
+  vec2 uv = toUV(p);
+  vec2 mk = uHasMask > .5 ? texture(uMask, uv).rg : vec2(1., 0.);
+  float a = smoothstep(.42, .68, mk.r);
+  if (uv.x < 0. || uv.y < 0. || uv.x > 1. || uv.y > 1.) a = 0.;
+  if (a < .003) { o = vec4(0.); return; }
+  // generalized Kuwahara (eight soft sectors, polynomial weights): flat strokes that follow the forms, crisp where colours meet.
+  // samples outside the person do not count, so the room never bleeds into the edge of the figure
+  float fc = smoothstep(.15, .7, mk.g);
+  vec2 d = vec2(uMir > .5 ? -1. : 1., 1.)*uStep*mix(1., .45, fc)/(uVid*uS);
+  const float ZETA = .5, ZC = .58;
+  float eta = (ZETA + cos(ZC))/(sin(ZC)*sin(ZC));
+  vec4 M[8]; vec3 Q[8];
+  for (int k = 0; k < 8; k++) { M[k] = vec4(0.); Q[k] = vec3(0.); }
+  for (int j = -4; j <= 4; j++) for (int i = -4; i <= 4; i++) {
+    vec2 v = vec2(float(i), float(j))*.25; float r2 = dot(v, v); if (r2 > 1.) continue;
+    vec2 su = uv + vec2(float(i), float(j))*d;
+    vec3 c = texture(uCam, su).rgb; float g = exp(-3.125*r2)*(uHasMask > .5 ? smoothstep(.2, .6, texture(uMask, su).r) + .02 : 1.);
+    for (int k = 0; k < 8; k++) {
+      float an = float(k)*.785398; float cs = cos(an), sn = sin(an);
+      vec2 w2 = vec2(cs*v.x + sn*v.y, -sn*v.x + cs*v.y);
+      float z = max(0., w2.y + ZETA - eta*w2.x*w2.x); float w = z*z*g;
+      M[k] += vec4(c*w, w); Q[k] += c*c*w;
+    }
+  }
+  vec4 acc = vec4(0.);
+  for (int k = 0; k < 8; k++) { if (M[k].w <= 1e-5) continue; vec3 mu = M[k].rgb/M[k].w; vec3 sg = abs(Q[k]/M[k].w - mu*mu);
+    float w = 1./(1. + pow(255.*(sg.r + sg.g + sg.b), 4.)); acc += vec4(mu*w, w); }
+  vec3 col = acc.w > 0. ? acc.rgb/acc.w : texture(uCam, uv).rgb;
+  vec3 raw = texture(uCam, uv).rgb;
+  col = mix(col, raw, fc*.18);
+  // the painter's grade: richer colour, deeper warm shadows, a glossy highlight
+  float L = dot(col, vec3(.299, .587, .114));
+  col = mix(vec3(L), col, gSat)*gWarm;
+  col = (col - .45)*gCon + .45 + gLift;
+  float L2 = dot(col, vec3(.299, .587, .114));
+  col = mix(col, gSh + col*.55, (1. - smoothstep(.0, .34, L2))*.55);
+  col += gHi*smoothstep(.58, .92, L2)*gGloss;
+  // a painted edge: a touch darker just inside the cut, like a figure set against the ground
+  col *= .86 + .14*smoothstep(.6, .9, mk.r);
+  o = vec4(clamp(col, 0., 1.)*a, a);
+}`;
+function glInit(){
+  try { gl = glc.getContext('webgl2', { premultipliedAlpha: true, alpha: true, antialias: false }); } catch (e) { gl = null; }
+  if (!gl) return false;
+  const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o)); return o; };
+  try { prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog)); } catch (e) { console.warn(e); gl = null; return false; }
+  gl.useProgram(prog);
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  for (const n of ['uCam', 'uMask', 'uRes', 'uVid', 'uS', 'uMir', 'uStep', 'uHasMask', 'uTime', 'gSat', 'gCon', 'gLift', 'gGloss', 'gSh', 'gHi', 'gWarm']) U[n] = gl.getUniformLocation(prog, n);
+  const mkTex = () => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); return t; };
+  texCam = mkTex(); texMask = mkTex();
+  gl.uniform1i(U.uCam, 0); gl.uniform1i(U.uMask, 1);
+  glc.addEventListener('webglcontextrestored', () => { glOK = glInit(); });
+  return true;
+}
+function paintSitter(now){
+  if (!glOK || !vid.videoWidth) return false;
+  gl.viewport(0, 0, GW, GH);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texCam);
+  try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, vid); } catch (e) { return false; }
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texMask);
+  if (hasMask && mtex8) { gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, MW, MH, 0, gl.RG, gl.UNSIGNED_BYTE, mtex8); }
+  const G = LK.grade;
+  gl.uniform2f(U.uRes, GW, GH); gl.uniform2f(U.uVid, vid.videoWidth, vid.videoHeight); gl.uniform1f(U.uS, vScale(GW, GH)); gl.uniform1f(U.uMir, mirrored() ? 1 : 0);
+  gl.uniform1f(U.uStep, Math.max(.01, Math.min(GW, GH)*.0042*brushK)); gl.uniform1f(U.uHasMask, hasMask || !modelFailed ? (hasMask ? 1 : 0) : 0);
+  gl.uniform1f(U.uTime, now/1000);
+  gl.uniform1f(U.gSat, G.sat); gl.uniform1f(U.gCon, G.con); gl.uniform1f(U.gLift, G.lift); gl.uniform1f(U.gGloss, G.gloss);
+  gl.uniform3fv(U.gSh, hex3(G.sh)); gl.uniform3fv(U.gHi, hex3(G.hi)); gl.uniform3fv(U.gWarm, G.warm);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  if (!hasMask && !modelFailed) return false;
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  return true;
+}
+
+/* ---------------- sound: leaves ---------------- */
+let AC = null, master = null, recDest = null, noiseB = null, rT = 0, rN = 0;
+function audioInit(){
+  const A = window.AudioContext || window.webkitAudioContext; if (!A) return;
+  try { AC = new A(); master = AC.createGain(); master.gain.value = .6; const comp = AC.createDynamicsCompressor(); comp.threshold.value = -18; comp.ratio.value = 4;
+    master.connect(comp); comp.connect(AC.destination); recDest = AC.createMediaStreamDestination(); comp.connect(recDest);
+    noiseB = AC.createBuffer(1, AC.sampleRate*1.5 | 0, AC.sampleRate); const d = noiseB.getChannelData(0); let b = 0;
+    for (let i = 0; i < d.length; i++) { const w = Math.random()*2 - 1; b = b*.6 + w*.4; d[i] = (Math.random() < .08 ? w*1.6 : b)*.8; }
+    AC.resume && AC.resume(); } catch (e) { AC = null; }
+}
+// a dry rustle: crackly noise through a band, short
+function rustle(x, k){
+  if (!AC || !sndOn || AC.state !== 'running' || !noiseB) return;
+  const now = AC.currentTime; if (now - rT > .2) { rT = now; rN = 0; } if (++rN > 2) return;
+  const src = AC.createBufferSource(), bp = AC.createBiquadFilter(), hp = AC.createBiquadFilter(), g = AC.createGain();
+  src.buffer = noiseB; bp.type = 'bandpass'; bp.frequency.value = 2600 + Math.random()*2600; bp.Q.value = .7; hp.type = 'highpass'; hp.frequency.value = 900;
+  const dur = .22 + k*.25; g.gain.setValueAtTime(0, now); g.gain.linearRampToValueAtTime(.22*k, now + .02); g.gain.exponentialRampToValueAtTime(.001, now + dur);
+  const pan = AC.createStereoPanner ? AC.createStereoPanner() : null; if (pan) pan.pan.value = clamp(x/W*2 - 1, -.8, .8);
+  src.connect(bp); bp.connect(hp); hp.connect(g); if (pan) { g.connect(pan); pan.connect(master); } else g.connect(master);
+  src.start(now, Math.random()*.8, dur + .05);
+}
+
+/* ---------------- models ---------------- */
+let seg = null, loading = false, modelFailed = false, lastTs = 0, lastVT = -1;
+async function initModels(){
+  if (loading || seg) return; loading = true;
+  if (typeof window.__shigemiTestSeg === 'function') { seg = { test: true }; loading = false; readyMsg(); return; }
+  try {
+    const V = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+    const fs = await V.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    const so = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite', delegate: d },
+      runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false });
+    try { seg = await V.ImageSegmenter.createFromOptions(fs, so('GPU')); } catch (e) { seg = await V.ImageSegmenter.createFromOptions(fs, so('CPU')); }
+    readyMsg();
+  } catch (e) { console.warn(e); seg = null; modelFailed = true; say('人物の切り抜きを読み込めませんでした（ネット接続を確認）。\n画面ぜんぶが絵になります。', 12000); }
+  loading = false;
+}
+function readyMsg(){ say(fx ? '' : '下の「絵にする」を押してください。', 6000); }
+let PB = null;
+function detect(now){
+  if (!seg || !camOK || vid.readyState < 2) return;
+  if (seg.test) { let r = null; try { r = window.__shigemiTestSeg(vid, now); } catch (e) { r = null; }
+    if (r) { try { ingestMask(r.person, r.width, r.height, r.face, now); } catch (e) { console.warn(e); } } return; }
+  const ts = Math.max(lastTs + 1, Math.round(now)); lastTs = ts;
+  try { seg.segmentForVideo(vid, ts, r => { const ms = r && r.confidenceMasks; if (!ms || ms.length < 4) return;
+    try { const bg = ms[0].getAsFloat32Array(), fc = ms[3].getAsFloat32Array(), w = ms[0].width, h = ms[0].height;
+      if (!PB || PB.length !== w*h) PB = new Float32Array(w*h); for (let i = 0; i < w*h; i++) PB[i] = 1 - bg[i];
+      ingestMask(PB, w, h, fc, now); } catch (e) {} }); } catch (e) {}
+}
+
+/* ---------------- switching: the thicket grows in from the edges ---------------- */
+let fx = false, fxP = 0, fxFrom = 0, fxT0 = -1e9, pc = null, fadeC = null, fadeA = 0;
+const DUR = 1800;
+function setFx(on, now = performance.now()){
+  if (on === fx) return;
+  fxFrom = fxP; fx = on; fxT0 = now; const b = $('fx'); b.textContent = on ? 'カメラに戻す' : '絵にする'; b.classList.toggle('on', on);
+  if (on) { if (!modelFailed) say('', 1); for (const f of FRONT) { f.g = 0; f.cool = .6; } stillT = 0; setTimeout(() => rustle(W*.2, .9), 120); setTimeout(() => rustle(W*.8, .9), 380); }
+  else { for (let i = 0; i < PN; i++) pLife[i] = Math.min(pLife[i], .5); setTimeout(() => rustle(W/2, .7), 100); }
+}
+function drawWipe(g, f){
+  // the growth front: everything near the line where camera meets painting
+  const band = .14;
+  for (const w of WIPE) { const t = 1 - Math.abs(w.d - f)/band; if (t <= 0) continue;
+    stamp(g, w.s, w.x, w.y, w.a + (1 - t)*.5, w.len*(.4 + .6*easeOut(t))); }
+  g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1;
+}
+
+/* ---------------- the frame ---------------- */
+let lastNow = 0, fpsA = 30, shotReq = false;
+function drawPainting(g, now, dt){
+  g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1; g.globalCompositeOperation = 'source-over';
+  g.drawImage(bgC, 0, 0);
+  const t = now/1000, hi = .42/sens;
+  // live top layer: a slow breeze, and a rustle where you move
+  for (const l of LIVE) {
+    const m = motionAt(l.x, l.y);
+    l.sv += ((m > .05 ? clamp(m, 0, 1.5)*.8*(l.ph > Math.PI ? 1 : -1) : 0) - l.sw)*clamp(dt*9, 0, 1) - l.sv*clamp(dt*3, 0, 1);
+    l.sw += l.sv*clamp(dt*8, 0, 1)*3;
+    l.jit = m > .06 ? Math.sin(t*23 + l.ph*7)*clamp(m, 0, 1.2)*.14 : l.jit*.9;
+    if (m > hi*.9 && (l.shed -= dt) <= 0) { l.shed = .25 + Math.random()*.5; const pi = Math.max(0, LK.flowers.indexOf(l.kind));
+      for (let k = 0; k < 3; k++) { const ox = (Math.random() - .5)*l.len*.6, oy = (Math.random() - .5)*l.len*.6;
+        if (l.fl) spawnBit(l.x + ox, l.y + oy, (Math.random() - .5)*SH*.7, -SH*(.1 + Math.random()*.35), pi, 1, SH*(.026 + Math.random()*.018));
+        else if (k === 0) spawnBit(l.x + ox, l.y + oy, (Math.random() - .5)*SH*.7, -SH*(.1 + Math.random()*.3), (Math.random()*4) | 0, 0, SH*(.05 + Math.random()*.03)); } }
+    stamp(g, l.s, l.x, l.y, l.a0 + Math.sin(t*.7 + l.ph)*.035 + l.sw + l.jit, l.len);
+  }
+  g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1;
+  // the sitter, with a soft shadow on the ground behind
+  if (hasMask && shC) { const vs = vScale(), dw = vid.videoWidth*vs, dh = vid.videoHeight*vs; g.save(); g.globalAlpha = .5;
+    g.translate(SH*.018, SH*.028); if (mirrored()) { g.translate(W, 0); g.scale(-1, 1); } g.drawImage(shC, (W - dw)/2, (H - dh)/2, dw, dh); g.restore(); }
+  if (paintSitter(now)) g.drawImage(glc, 0, 0, W, H);
+  // the front vines and their small shadows on you
+  const live = [];
+  for (const f of FRONT) if (f.g > .01) live.push(f);
+  if (live.length) {
+    const so = SH*.012;
+    for (const f of live) { const s = f.s, k = f.len*(f.zone ? .68 : 1.12)*(f.fl ? .55 + .45*backOut(clamp((f.g - .25)/.75, 0, 1)) : backOut(f.g))/s.L;
+      if (!s.sil || k <= 0) continue; const a = f.ang + (f.fl ? 0 : (1 - f.g)*-.7) + Math.sin(t*.9 + f.ph)*.03;
+      const c = Math.cos(a)*k, sn = Math.sin(a)*k; g.setTransform(c, sn, -sn, c, f.x + so, f.y + so*1.5); g.globalAlpha = .28*clamp(f.g*2, 0, 1); g.drawImage(s.sil, -s.ax, -s.ay); }
+    for (const f of live) { const s = f.s, k = f.len*(f.zone ? .68 : 1.12)*(f.fl ? .55 + .45*backOut(clamp((f.g - .25)/.75, 0, 1)) : backOut(f.g))/s.L;
+      if (k <= 0) continue; const a = f.ang + (f.fl ? 0 : (1 - f.g)*-.7) + Math.sin(t*.9 + f.ph)*.03;
+      const c = Math.cos(a)*k, sn = Math.sin(a)*k; g.setTransform(c, sn, -sn, c, f.x, f.y); g.globalAlpha = f.fl ? clamp((f.g - .2)*4, 0, 1) : clamp(f.g*3, 0, 1); g.drawImage(s.c, -s.ax, -s.ay); }
+    g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1;
+  }
+  // without the person cut-out, the thicket frames the whole picture instead
+  if (modelFailed && !hasMask) drawWipe(g, .12);
+  drawBits(g);
+  // linen and varnish
+  if (clothOn) { g.globalCompositeOperation = 'overlay'; g.globalAlpha = .3; g.fillStyle = g.createPattern(texC, 'repeat'); g.fillRect(0, 0, W, H); }
+  g.globalCompositeOperation = 'multiply'; g.globalAlpha = .55; g.drawImage(vigC, 0, 0);
+  g.globalCompositeOperation = 'source-over'; g.globalAlpha = 1;
+}
+function frame(now){
+  requestAnimationFrame(frame);
+  resize();
+  const dt = clamp((now - (lastNow || now))/1000, 0, .1); lastNow = now; if (dt > 0) fpsA += (1/dt - fpsA)*.05;
+  if (camOK && vid.videoWidth) {
+    const vt = vid.currentTime, newFrame = vt !== lastVT; lastVT = vt;
+    if (newFrame || seg && seg.test) detect(now);
+  }
+  layout();
+  // tracking that stops arriving (no new masks) lets go of the vines
+  if (hasMask && now - maskT > 900) { hasMask = false; for (const f of FRONT) f.ok = false; MO.fill(0); motion = 0; stillT = 0; }
+  if (!hasMask && fx) for (const f of FRONT) if (f.g > 0) f.g = Math.max(0, f.g - dt/.6);
+  const tp = typeof window.__shigemiP === 'number' ? window.__shigemiP : null;
+  if (tp !== null) fxP = tp; else { const k = clamp((now - fxT0)/DUR, 0, 1); fxP = fx ? fxFrom + (1 - fxFrom)*k : fxFrom*(1 - k); }
+  stepBits(dt);
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+  const cam = camOK && vid.videoWidth;
+  if (fxP <= 0.001) { if (cam) drawCam(ctx); else { ctx.fillStyle = '#0d120c'; ctx.fillRect(0, 0, W, H); } }
+  else if (fxP >= .999) drawPainting(ctx, now, dt);
+  else {
+    if (cam) drawCam(ctx); else { ctx.fillStyle = '#0d120c'; ctx.fillRect(0, 0, W, H); }
+    if (!pc || pc.width !== W || pc.height !== H) pc = mk(W, H);
+    const pg = pc.getContext('2d'); drawPainting(pg, now, dt);
+    const f = ease(fxP)*1.42 - .12;
+    for (let i = 0; i < RVW*RVH; i++) { const a = clamp((f - RV[i])/.05, 0, 1); rvID.data[i*4 + 3] = a*255; }
+    rvG.putImageData(rvID, 0, 0);
+    pg.setTransform(1, 0, 0, 1, 0, 0); pg.globalCompositeOperation = 'destination-in'; pg.imageSmoothingEnabled = true; pg.drawImage(rvC, 0, 0, W, H); pg.globalCompositeOperation = 'source-over';
+    ctx.drawImage(pc, 0, 0);
+    drawWipe(ctx, f);
+  }
+  if (fadeA > 0 && fadeC) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = fadeA; ctx.drawImage(fadeC, 0, 0); ctx.globalAlpha = 1; fadeA = Math.max(0, fadeA - dt/.7); }
+  if (shotReq) { shotReq = false; saveShot(); }
+}
+
+/* ---------------- controls ---------------- */
+function setLook(i){
+  if (W && fxP > .5) { if (!fadeC || fadeC.width !== W || fadeC.height !== H) fadeC = mk(W, H); fadeC.getContext('2d').drawImage(cv, 0, 0); fadeA = 1; }
+  lookI = (i + LOOKS.length) % LOOKS.length; LK = LOOKS[lookI]; $('look').textContent = LK.jp;
+  $('brand').innerHTML = 'SHIGEMI<small>' + LK.id + ' ／ ' + LK.jp + '</small>';
+  document.documentElement.style.setProperty('--acc', LK.ui);
+  layoutKey = ''; layout();
+}
+$('go').onclick = async () => {
+  $('go').disabled = true; audioInit();
+  try { await startCam(); } catch (e) { $('err').textContent = camErr(e); $('go').disabled = false; return; }
+  glOK = glInit(); if (!glOK) say('この端末では WebGL2 が使えないため、肖像は筆で塗られません。', 8000);
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  say('人物の切り抜きを読み込み中…'); initModels();
+};
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  lastVT = -1; hasMask = false; lastObs = -1; MW = 0; for (const f of FRONT) f.g = 0;
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+cv.addEventListener('pointerdown', () => { const pn = $('panel'); if (!pn.classList.contains('hide')) { pn.classList.add('hide'); return; } if (!fx) setFx(true); });
+$('look').onclick = () => setLook(lookI + 1);
+$('fx').onclick = () => setFx(!fx);
+$('dens').oninput = e => { dens = +e.target.value; };
+$('sens').oninput = e => { sens = +e.target.value; };
+$('grow').oninput = e => { growK = +e.target.value; };
+$('brush').oninput = e => { brushK = +e.target.value; };
+$('front').onclick = e => { frontOn = !frontOn; e.currentTarget.textContent = frontOn ? '手前の蔓：あり' : '手前の蔓：なし'; };
+$('snd').onclick = e => { sndOn = !sndOn; e.currentTarget.textContent = sndOn ? '音：あり' : '音：なし'; };
+$('cloth').onclick = e => { clothOn = !clothOn; e.currentTarget.textContent = clothOn ? '麻布：あり' : '麻布：なし'; };
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'shigemi_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording') { mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder) { say('このブラウザでは録画できません', 3000); return; }
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracks), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err) { say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'shigemi_' + Date.now() + '.' + ext;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+// for the checks
+window.__shigemi = {
+  state: () => { let n = 0, cx = 0, cy = 0, onFace = 0; for (const f of FRONT) if (f.g > .3) { n++; cx += f.x; cy += f.y; if (nearFace(f.x, f.y, 1)) onFace++; }
+    return { fx, fxP: +fxP.toFixed(2), look: LK.id, gl: glOK, hasMask, modelFailed, front: n, frontCX: n ? +(cx/n/W).toFixed(3) : null, frontCY: n ? +(cy/n/H).toFixed(3) : null, onFace,
+      personCX: pcx >= 0 ? +(pcx/W).toFixed(3) : null, personCY: pcy >= 0 ? +(pcy/H).toFixed(3) : null, faceR: +(fr/SH).toFixed(3),
+      motion: +motion.toFixed(4), stillT: +stillT.toFixed(2), bits: pCount, fps: +fpsA.toFixed(1), W, H, err: $('err').textContent }; },
+  set: o => { if ('seed' in o) rnd = srand(o.seed); if ('fx' in o) setFx(!!o.fx); if ('settle' in o) fxT0 = performance.now() - DUR - 10;
+    if ('p' in o) window.__shigemiP = o.p; if ('look' in o) { const i = LOOKS.findIndex(l => l.id === o.look); if (i >= 0) setLook(i); }
+    if ('still' in o) stillT = o.still; if ('grow' in o) growK = o.grow; if ('sens' in o) sens = o.sens; if ('cloth' in o) clothOn = !!o.cloth; },
+  ingest: (p, w, h, f) => ingestMask(p, w, h, f, performance.now()),
+};
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
