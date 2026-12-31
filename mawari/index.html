@@ -1,0 +1,626 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+<title>MAWARI ─ 人は止まり、まわりが揺れる</title>
+<meta name="description" content="人のまわりを3秒まわりこんで撮ると、真ん中の人だけがぴたりと止まり、うしろの景色が奥行きごと揺れつづける。">
+<!--
+  まわり（MAWARI）── オーナーが送ってくれた短い動画（廃墟に立つ人は写真のように動かず、まわりの景色だけが大きく揺れてくり返す）から。
+  PORTRAIT 元の動画を1コマずつ見て分かったこと
+           ・人は1枚の写真のまま。場所も大きさも表情も変わらない
+           ・カメラは人のまわりを回っている。手前の柱と奥の壁が逆向きに動き、人の立つ所だけが動かない
+           ・約1.5秒でひと回りし、切れ目なく続く。75コマすべてが違う絵
+           ・人から遠いほど横へ流れてぶれ、画面の端は丸くたわんで少し溶ける。黒が浮いた、しずんだ色
+  LAYERS   1 スマホで3秒まわりこんで撮った本物の奥行き（作りものの立体にはしない）
+           2 体の軸を全部のコマで重ね、いちばんはっきり写った1枚の人だけを残す
+           3 となりのコマとの間を流れに沿って作り、手の速さのむらをならして、行って戻る（輪になるなら回しつづける）
+           4 流れの向きのぶれ、外側のたわみ、古いスライドの色
+  TECH     WebGL2。体の点は PoseLandmarker、切り抜きは InteractiveSegmenter。重ね合わせと景色の流れは自前の計算。
+-->
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#100e0d">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Zen+Old+Mincho:wght@500;700&display=swap">
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;overflow:hidden;background:#100e0d;color:#f4f0e8;overscroll-behavior:none;font:16px/1.6 "Hiragino Sans","Noto Sans JP",sans-serif;-webkit-user-select:none;user-select:none}
+canvas#c{position:fixed;inset:0;width:100%;height:100%;touch-action:none;display:block}
+video#v{position:fixed;width:2px;height:2px;opacity:.01;pointer-events:none;left:0;top:0}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;min-height:48px;cursor:pointer;touch-action:manipulation}
+button:focus-visible,input:focus-visible{outline:2px solid #f4f0e8;outline-offset:3px}
+button:disabled{opacity:.45}
+[hidden]{display:none!important}
+#start{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:flex-end;padding:max(24px,env(safe-area-inset-top)) 24px max(26px,env(safe-area-inset-bottom));background:linear-gradient(#100e0d00 46%,#100e0dd9 78%)}
+#start h1{font:500 clamp(54px,16vw,96px)/1.1 "Zen Old Mincho","Hiragino Mincho ProN",serif;margin:0 0 10px -.05em}
+#start p{margin:0 0 22px;max-width:24em;font-size:15px;line-height:1.85;color:#e6e0d6}
+#start .go{display:grid;grid-template-columns:1fr 1fr;gap:10px;max-width:460px}
+#start .go button{background:#f4f0e8;color:#16130f;min-height:56px;font-weight:600;font-size:15px}
+#start .go button+button{background:#f4f0e81a;color:#f4f0e8;box-shadow:inset 0 0 0 1px #f4f0e873}
+#start #msg{white-space:pre-line;font-size:14px;margin:12px 0 0;min-height:1.6em;max-width:32em}
+#pick{align-self:flex-start;text-decoration:underline;text-underline-offset:4px;font-size:14px}
+@media (max-height:640px){#start{background:linear-gradient(0deg,#100e0df2 26%,#100e0da8 64%,#100e0d00)}}
+@media (max-height:460px){#start h1{font-size:46px;margin-bottom:4px}#start p{margin-bottom:12px;line-height:1.7}#start .go button{min-height:46px}}
+#hint{position:fixed;left:0;right:0;top:calc(max(18px,env(safe-area-inset-top)) + 6px);text-align:center;font-weight:500;font-size:15px;line-height:1.7;text-shadow:0 1px 10px #000,0 0 3px #000;pointer-events:none;padding:0 68px;white-space:pre-line}
+#bar{position:fixed;left:0;right:0;bottom:0;padding:0 18px max(20px,env(safe-area-inset-bottom));display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:10px;min-height:92px}
+#bar>button{text-shadow:0 0 8px #000;font-size:14px;font-weight:500;white-space:nowrap}
+#retry{grid-column:1;justify-self:start}#go,#rec{grid-column:2;grid-row:1}#flip,#gear{grid-column:3;grid-row:1;justify-self:end}
+#go{width:76px;height:76px;border-radius:50%;display:grid;place-items:center;position:relative}
+#go i{width:58px;height:58px;border-radius:50%;background:#f4f0e8;transition:.2s}
+#go.on i{width:26px;height:26px;border-radius:5px}
+#ring{position:absolute;inset:0;border-radius:50%;--p:0;background:conic-gradient(#f4f0e8 calc(var(--p)*360deg),#f4f0e84d 0);-webkit-mask:radial-gradient(closest-side,#0000 calc(100% - 4px),#000 calc(100% - 3px));mask:radial-gradient(closest-side,#0000 calc(100% - 4px),#000 calc(100% - 3px))}
+#rec{width:68px;height:68px;border-radius:50%;border:2px solid #f4f0e8e0;display:grid;place-items:center}
+#rec i{width:54px;height:54px;border-radius:50%;background:#c9372c;transition:.18s}
+#rec.on i{width:28px;height:28px;border-radius:6px}
+#shot{position:fixed;right:max(14px,env(safe-area-inset-right));top:max(14px,env(safe-area-inset-top));width:48px;height:48px;display:grid;place-items:center}
+#shot i{width:34px;height:34px;border-radius:50%;border:2px solid #fff;box-shadow:0 0 8px #0008,inset 0 0 8px #0008;display:grid;place-items:center}
+#shot i::after{content:"";width:18px;height:18px;border-radius:50%;background:#fff}
+#re,#quit{position:fixed;left:50%;transform:translateX(-50%);padding:0 24px;min-height:52px;font-weight:600}
+#re{top:50%;background:#f4f0e8;color:#16130f}
+#quit{bottom:max(28px,env(safe-area-inset-bottom));font-size:14px;font-weight:500;text-shadow:0 0 8px #000}
+#sheet{position:fixed;right:14px;bottom:calc(max(20px,env(safe-area-inset-bottom)) + 86px);width:min(300px,calc(100vw - 28px));background:#100e0de0;padding:16px 18px 10px;display:grid;gap:12px;font-size:14px}
+#sheet label{display:grid;grid-template-columns:6.2em 1fr;align-items:center;gap:10px;min-height:36px}
+#sheet input[type=range]{width:100%;accent-color:#f4f0e8;height:32px}
+#sheet input[type=checkbox]{width:22px;height:22px;accent-color:#f4f0e8}
+#out{position:fixed;inset:0;background:#100e0d;display:flex;flex-direction:column;padding:max(16px,env(safe-area-inset-top)) 16px max(18px,env(safe-area-inset-bottom));gap:14px}
+#out video,#out img{flex:1;min-height:0;width:100%;object-fit:contain;-webkit-touch-callout:default}
+#out div{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+#out button{background:#f4f0e81f;font-weight:600}
+#out #save{background:#f4f0e8;color:#16130f}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<video id="v" playsinline muted autoplay></video>
+<div id="hint" hidden aria-live="polite"></div>
+<div id="bar" hidden>
+  <button id="retry">撮りなおす</button>
+  <button id="go" aria-label="撮りはじめる"><span id="ring"></span><i></i></button>
+  <button id="rec" aria-label="動画にする"><i></i></button>
+  <button id="flip">⟲ カメラ</button><button id="gear" aria-expanded="false" aria-controls="sheet">⚙ 調整</button>
+</div>
+<button id="shot" aria-label="いまの画面を撮る" hidden><i></i></button>
+<button id="re" hidden>カメラをつなぎ直す</button><button id="quit" hidden>やめる</button>
+<section id="sheet" aria-label="調整" hidden>
+  <label>はやさ<input id="sp" type="range" min=".4" max="1.8" step=".01" value="1"></label>
+  <label>揺れの幅<input id="am" type="range" min=".15" max="1" step=".01" value="1"></label>
+  <label>流れるぶれ<input id="sm" type="range" min="0" max="2.5" step=".01" value="1"></label>
+  <label>音<input id="au" type="checkbox" checked></label>
+</section>
+<section id="start">
+  <h1>まわり</h1>
+  <p>真ん中の人は写真のように止まったまま。まわりの景色だけが、奥行きごと揺れつづけます。</p>
+  <div class="go"><button id="goF">自分を撮る</button><button id="goB">人を撮る</button></div>
+  <p id="msg" role="status"></p>
+  <button id="pick">とってあった動画から作る</button><input id="file" type="file" accept="video/*" hidden>
+</section>
+<section id="out" hidden>
+  <video id="play" playsinline controls loop></video><img id="pic" alt="撮った写真" hidden>
+  <div><button id="again">もどる</button><button id="save">保存・シェア</button></div>
+</section>
+<script type="module">
+/* ───────── 調整しやすい値 ───────── */
+const CFG = {
+  height: 1280,     // 描画の長辺の上限
+  sweep: 3,         // まわりこんで撮る秒数
+  frames: 48,       // そのあいだに撮るコマ数
+  swingSec: 1.9,    // 行って戻るまでの秒数
+  loopSec: 1.7,     // 輪になって撮れたとき、ひと回りの秒数
+  shutter: .026,    // 流れるぶれの長さ（秒）
+  lens: .17,        // 外側のたわみ
+  demo: 620,        // はじめの画面の絵の細かさ
+};
+const TV = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const $ = id => document.getElementById(id), cv = $('c'), vid = $('v');
+const gl = cv.getContext('webgl2',{alpha:false,antialias:false,preserveDrawingBuffer:false,powerPreference:'high-performance'});
+if(!gl){$('msg').textContent='このブラウザでは映像エフェクト（WebGL2）が使えません。';for(const i of['goF','goB','pick'])$(i).disabled=true;throw new Error('no webgl2');}
+let live=false,mirror=false,facing='environment',switching=false,stall=0,fileMode=false;
+
+/* ═════════ 現像：撮ったコマから、人だけを止める ═════════
+   座標は「高さを1とする」：生のコマ (0..RA, 0..1) と、仕上がりの絵 (0..OA, 0..1)。
+   コマごとに 体の軸の中心 P・長さ L・傾き G を求めて、仕上がりの絵の同じ場所・同じ大きさに重ねる。 */
+const clamp=(x,a,b)=>x<a?a:x>b?b:x, med=a=>{const b=[...a].sort((p,q)=>p-q);return b.length?b[b.length>>1]:0;};
+const bil=(I,x,y)=>{x=x<0?0:x>I.w-1.001?I.w-1.001:x;y=y<0?0:y>I.h-1.001?I.h-1.001:y;const x0=x|0,y0=y|0,fx=x-x0,fy=y-y0,i=y0*I.w+x0,a=I.a;return(a[i]*(1-fx)+a[i+1]*fx)*(1-fy)+(a[i+I.w]*(1-fx)+a[i+I.w+1]*fx)*fy;};
+const half=p=>{const w=p.w>>1,h=p.h>>1,a=new Float32Array(w*h);for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=2*y*p.w+2*x;a[y*w+x]=(p.a[i]+p.a[i+1]+p.a[i+p.w]+p.a[i+p.w+1])*.25;}return{w,h,a};};
+const pyr=(g,n)=>{const L=[g];for(let k=1;k<n;k++)L.push(half(L[k-1]));return L;};
+function box(src,w,h,r,out=new Float32Array(w*h),tmp=new Float32Array(w*h)){
+  for(let y=0;y<h;y++){let s=0;const o=y*w;for(let x=-r;x<=r;x++)s+=src[o+(x<0?0:x>=w?w-1:x)];for(let x=0;x<w;x++){tmp[o+x]=s;const p=x+r+1,q=x-r;s+=src[o+(p>=w?w-1:p)]-src[o+(q<0?0:q)];}}
+  const k=1/((2*r+1)**2);for(let x=0;x<w;x++){let s=0;for(let y=-r;y<=r;y++)s+=tmp[(y<0?0:y>=h?h-1:y)*w+x];for(let y=0;y<h;y++){out[y*w+x]=s*k;const p=y+r+1,q=y-r;s+=tmp[(p>=h?h-1:p)*w+x]-tmp[(q<0?0:q)*w+x];}}return out;}
+/* ── 点の追跡（人の体の上の角だけを、となりのコマへ） ── */
+const LV=3,PR=3,PN=49,cur=new Float32Array(PN);
+function corners(P,cell,max,ok){const I=P[0],w=I.w,h=I.h,a=I.a,out=[];for(let cy=8;cy<h-8;cy+=cell)for(let cx=8;cx<w-8;cx+=cell){let best=0,bx=0,by=0;for(let y=cy;y<Math.min(h-8,cy+cell);y+=2)for(let x=cx;x<Math.min(w-8,cx+cell);x+=2){if(!ok(x,y))continue;let xx=0,yy=0,xy=0;for(let v=-3;v<=3;v++)for(let u=-3;u<=3;u++){const i=(y+v)*w+x+u,p=(a[i+1]-a[i-1])*.5,q=(a[i+w]-a[i-w])*.5;xx+=p*p;yy+=q*q;xy+=p*q;}
+      const e=(xx+yy)*.5-Math.sqrt((xx-yy)**2*.25+xy*xy);if(e>best){best=e;bx=x;by=y;}}if(best>60)out.push([best,bx,by]);}
+  return out.sort((p,q)=>q[0]-p[0]).slice(0,max).map(([,x,y])=>({x,y}));}
+function lk(p,A,B,qx,qy){let ncc=0;for(let k=LV-1;k>=0;k--){const I=A[k],J=B[k],s=1/(1<<k),X0=(p.x+.5)*s-.5,Y0=(p.y+.5)*s-.5,T=new Float32Array(PN),X=new Float32Array(PN),Y=new Float32Array(PN);let m=0,n=0,xx=1e-3,yy=1e-3,xy=0,te=0;
+    for(let v=-PR;v<=PR;v++)for(let u=-PR;u<=PR;u++,n++){T[n]=bil(I,X0+u,Y0+v);m+=T[n];X[n]=(bil(I,X0+u+1,Y0+v)-bil(I,X0+u-1,Y0+v))*.5;Y[n]=(bil(I,X0+u,Y0+v+1)-bil(I,X0+u,Y0+v-1))*.5;xx+=X[n]*X[n];yy+=Y[n]*Y[n];xy+=X[n]*Y[n];}m/=PN;for(n=0;n<PN;n++){T[n]-=m;te+=T[n]*T[n];}te=Math.sqrt(te);const dt=xx*yy-xy*xy;if(dt<1)continue;
+    let x=(qx+.5)*s-.5,y=(qy+.5)*s-.5;for(let it=0;it<8;it++){let M=0;n=0;for(let v=-PR;v<=PR;v++)for(let u=-PR;u<=PR;u++,n++){cur[n]=bil(J,x+u,y+v);M+=cur[n];}M/=PN;let e=0,cr=0,bx=0,by=0;for(n=0;n<PN;n++){const z=cur[n]-M;e+=z*z;cr+=z*T[n];}e=Math.sqrt(e);ncc=cr/(e*te+1e-6);const g=clamp(e>1?te/e:1,.5,2);
+      for(n=0;n<PN;n++){const r=T[n]-(cur[n]-M)*g;bx+=r*X[n];by+=r*Y[n];}const ux=(yy*bx-xy*by)/dt,uy=(xx*by-xy*bx)/dt;x+=clamp(ux,-2,2);y+=clamp(uy,-2,2);if(ux*ux+uy*uy<4e-4)break;}
+    qx=(x+.5)/s-.5;qy=(y+.5)/s-.5;}
+  return qx>2&&qy>2&&qx<A[0].w-3&&qy<A[0].h-3&&ncc>.72?{qx,qy}:null;}
+function fitSim(ms){const n=ms.length;let ax=0,ay=0,bx=0,by=0;for(const m of ms){ax+=m.x;ay+=m.y;bx+=m.qx;by+=m.qy;}ax/=n;ay/=n;bx/=n;by/=n;let s=0,c=0,e=1e-9;for(const m of ms){const x=m.x-ax,y=m.y-ay,u=m.qx-bx,v=m.qy-by;c+=x*u+y*v;s+=x*v-y*u;e+=x*x+y*y;}c/=e;s/=e;return[c,s,bx-c*ax+s*ay,by-s*ax-c*ay];}
+const apS=(m,x,y)=>[m[0]*x-m[1]*y+m[2],m[1]*x+m[0]*y+m[3]];
+function stepSim(A,B,ok,g){const ms=[];for(const p of corners(A,Math.max(7,A[0].h/34|0),70,ok)){const q=apS(g,p.x,p.y),r=lk(p,A,B,q[0],q[1])||lk(p,A,B,p.x,p.y);if(r)ms.push({...p,...r});}
+  if(ms.length<6)return null;const er=(m,h)=>{const q=apS(h,m.x,m.y);return Math.hypot(q[0]-m.qx,q[1]-m.qy);},sc=h=>{let s=0;for(const m of ms){const e=er(m,h);if(e<1.4)s+=1-(e/1.4)**2*.5;}return s;};let best=null,bs=0;
+  for(let i=0;i<60;i++){const p=ms[Math.random()*ms.length|0],q=ms[Math.random()*ms.length|0];if((p.x-q.x)**2+(p.y-q.y)**2<144)continue;const h=fitSim([p,q]),k=Math.hypot(h[0],h[1]);if(!(k>.8&&k<1.25))continue;const s=sc(h);if(s>bs){bs=s;best=h;}}
+  if(!best)return null;let inl=ms.filter(m=>er(m,best)<1.8);for(let r=0;r<2&&inl.length>=5;r++){best=fitSim(inl);inl=ms.filter(m=>er(m,best)<1.4);}return inl.length>=5&&inl.length>ms.length*.3?best:null;}
+/* 時々の目印（体の点）と、となり同士の細かい動きを、いちばん無理なくつなぐ */
+function fuse(q,wa,d,wb){const n=q.length,A=new Float64Array(n),C=new Float64Array(n),R=new Float64Array(n);for(let i=0;i<n;i++){A[i]=wa[i]+1e-6;R[i]=wa[i]*q[i];if(i){A[i]+=wb[i-1];R[i]+=wb[i-1]*d[i-1];}if(i<n-1){A[i]+=wb[i];R[i]-=wb[i]*d[i];C[i]=-wb[i];}}
+  for(let i=1;i<n;i++){const m=C[i-1]/A[i-1];A[i]-=m*C[i-1];R[i]-=m*R[i-1];}const x=new Float64Array(n);x[n-1]=R[n-1]/A[n-1];for(let i=n-2;i>=0;i--)x[i]=(R[i]-C[i]*x[i+1])/A[i];return x;}
+/* ── まわりの景色の流れ（A の点 x は、次のコマの x+F にある） ── */
+function flow(A,B,WA,WB,LN=4){const pa=[A],pb=[B],wa=[WA],wb=[WB];for(let k=1;k<LN;k++){pa.push(half(pa[k-1]));pb.push(half(pb[k-1]));wa.push(half(wa[k-1]));wb.push(half(wb[k-1]));}
+  let U=null,V=null,pw=0,ph=0;for(let k=LN-1;k>=0;k--){const a=pa[k],b=pb[k],w=a.w,h=a.h,n=w*h,u=new Float32Array(n),v=new Float32Array(n);
+    if(U){const I={w:pw,h:ph,a:U},J={w:pw,h:ph,a:V};for(let y=0;y<h;y++)for(let x=0;x<w;x++){const X=(x+.5)/2-.5,Y=(y+.5)/2-.5;u[y*w+x]=bil(I,X,Y)*2;v[y*w+x]=bil(J,X,Y)*2;}}
+    const gx=new Float32Array(n),gy=new Float32Array(n);for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=y*w+x;gx[i]=(a.a[x<w-1?i+1:i]-a.a[x?i-1:i])*.5;gy[i]=(a.a[y<h-1?i+w:i]-a.a[y?i-w:i])*.5;}
+    const xx=new Float32Array(n),yy=new Float32Array(n),xy=new Float32Array(n),xt=new Float32Array(n),yt=new Float32Array(n),c=new Float32Array(n),t=new Float32Array(n),r=k>1?2:3,its=k>1?4:3;
+    for(let it=0;it<its;it++){for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=y*w+x,X=x+u[i],Y=y+v[i],inb=X>=0&&Y>=0&&X<=w-1&&Y<=h-1,z=bil(b,X,Y)-a.a[i];let W=inb?wa[k].a[i]*bil(wb[k],X,Y):0;W*=1/(1+z*z*.004);xx[i]=gx[i]*gx[i]*W;yy[i]=gy[i]*gy[i]*W;xy[i]=gx[i]*gy[i]*W;xt[i]=-gx[i]*z*W;yt[i]=-gy[i]*z*W;}
+      for(const q of[xx,yy,xy,xt,yt])box(q,w,h,r,q,t);
+      const du=new Float32Array(n),dv=new Float32Array(n);for(let i=0;i<n;i++){const L=1.2,p=xx[i]+L,q=yy[i]+L,D=p*q-xy[i]*xy[i];du[i]=clamp((q*xt[i]-xy[i]*yt[i])/D,-1.5,1.5);dv[i]=clamp((p*yt[i]-xy[i]*xt[i])/D,-1.5,1.5);const e=(xx[i]+yy[i])*.5-Math.sqrt((xx[i]-yy[i])**2*.25+xy[i]*xy[i]);c[i]=.004+e/(e+6)+.12*(xx[i]+yy[i])/(xx[i]+yy[i]+12);u[i]+=du[i];v[i]+=dv[i];}
+      // 手がかりの多い所の動きを、少ない所へ広げる
+      const cs=box(c,w,h,2,new Float32Array(n),t);for(const f of[u,v]){for(let i=0;i<n;i++)xx[i]=f[i]*c[i];box(xx,w,h,2,xx,t);for(let i=0;i<n;i++)f[i]=xx[i]/cs[i];}}
+    U=u;V=v;pw=w;ph=h;}
+  return{w:pw,h:ph,u:U,v:V};}
+/* 局所の明るさの差をそろえる（露出が変わっても流れを読めるように） */
+function level(g){const m=box(g.a,g.w,g.h,Math.max(3,g.h/22|0)),o=new Float32Array(g.a.length);for(let i=0;i<o.length;i++)o[i]=g.a[i]-m[i]*.85;return{w:g.w,h:g.h,a:o};}
+/* 流れの道のり。来た道を戻ったぶんは引く（手前の柱が横切っただけでは戻ったことにしない：動いている点の6割以上が逆を向いたときだけ） */
+function travel(fs,W){let s=0,sg=1;const at=[0],n=fs.length;for(let i=0;i<n;i++){const f=fs[i],p=fs[i-1];let m=0,k=0,a=0,r=0;for(let j=0;j<f.u.length;j+=3){if(W[i].a[j]<.5)continue;const l=Math.hypot(f.u[j],f.v[j]);m+=l;k++;if(p&&l>.25){const q=Math.hypot(p.u[j],p.v[j]);if(q>.25){a++;if(f.u[j]*p.u[j]+f.v[j]*p.v[j]<-.2*l*q)r++;}}}
+    if(a>k*.15&&r>a*.6)sg=-sg;s+=sg*m/Math.max(1,k)/f.h;at.push(s);}return at;}
+/* ═════════ 描画 ═════════ */
+const EXT=gl.getExtension('EXT_color_buffer_float')||gl.getExtension('EXT_color_buffer_half_float');
+const HF=EXT?gl.RGBA16F:gl.RGBA8, HT=EXT?gl.HALF_FLOAT:gl.UNSIGNED_BYTE;
+const QV=`#version 300 es
+out vec2 v; void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);v=p;gl_Position=vec4(p*2.-1.,0,1);}`;
+const HEAD=`#version 300 es
+precision highp float; precision highp sampler2D; in vec2 v; out vec4 o;
+float h1(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+vec2 h2(vec2 p){float n=h1(p);return vec2(n,h1(p+n+7.1));}
+float ns(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h1(i),h1(i+vec2(1,0)),f.x),mix(h1(i+vec2(0,1)),h1(i+vec2(1,1)),f.x),f.y);}
+float fbm(vec2 p){float s=0.,a=.5;for(int i=0;i<4;i++){s+=a*ns(p);p=p*2.03+17.;a*=.5;}return s;}
+`;
+/* 取りこみ：カメラの絵をそのまま（自分を撮るときは鏡向きに） */
+const GRAB=HEAD+`uniform sampler2D uS; uniform float uMir; void main(){vec2 u=vec2(uMir>0.?1.-v.x:v.x,1.-v.y);o=vec4(texture(uS,u).rgb,1.);}`;
+/* 仕上がりの場所へ重ね、人を抜く。uT：仕上がり→生の相似変換 [c,s,x,y] */
+const WARP=HEAD+`uniform sampler2D uS,uM; uniform vec4 uT; uniform float uOA,uRA;
+void main(){vec2 X=vec2(v.x*uOA,1.-v.y),r=vec2(uT.x*X.x-uT.y*X.y+uT.z,uT.y*X.x+uT.x*X.y+uT.w),u=vec2(r.x/uRA,r.y);
+  vec2 e=min(u,1.-u)*vec2(uRA,1.);float a=smoothstep(0.,.018,min(e.x,e.y))*(1.-texture(uM,vec2(v.x,1.-v.y)).r);
+  o=vec4(texture(uS,vec2(u.x,1.-u.y)).rgb*a,a);}`;
+/* 抜いた所を埋める：前後のコマに写っている本物の背景を、流れに沿って運んでくる。それでも足りない所だけ、まわりの色で */
+const CARRY=HEAD+`uniform sampler2D uS,uG,uF; uniform float uD,uK; void main(){vec4 a=texture(uS,v);if(uK>0.){vec2 f=texture(uF,vec2(v.x,1.-v.y)).xy*vec2(1.,-1.)*uD;vec2 q=v+f;vec4 g=texture(uG,q);vec2 e=step(vec2(0),q)*step(q,vec2(1));a+=g*(1.-a.a)*.985*e.x*e.y;}o=a;}`;
+const FILL=HEAD+`uniform sampler2D uS,uG,uH; uniform vec2 uPx; void main(){vec4 a=texture(uS,v),g=texture(uG,v),h=texture(uH,v);float p=pow(g.a,10.),q=pow(h.a,10.);vec3 cg=g.rgb/max(g.a,1e-3),ch=h.rgb/max(h.a,1e-3);float w=p+q;
+  vec4 s=vec4(0);for(int l=2;l<9;l++){vec4 t=textureLod(uS,v,float(l));t+=textureLod(uS,v+vec2(.7,.2)*exp2(float(l))*uPx,float(l))+textureLod(uS,v+vec2(-.5,.55)*exp2(float(l))*uPx,float(l))+textureLod(uS,v+vec2(-.2,-.7)*exp2(float(l))*uPx,float(l));s+=t*.25*(1.-s.a);if(s.a>.99)break;}vec3 c=s.rgb/max(s.a,1e-3);
+  float no=min(p,q)/max(max(p,q),1e-5)*smoothstep(.025,.10,length(cg-ch));no=max(no,.75*smoothstep(.12,.40,length((cg*p+ch*q)/max(w,1e-4)-c))*(1.-smoothstep(.25,.8,w))); // 前と後ろの答えが食いちがう所は使わない
+  vec3 f=mix(c,(cg*p+ch*q)/max(w,1e-4),smoothstep(.02,.35,w)*(1.-no)*(1.-smoothstep(.14,.42,textureLod(uS,v,4.3).a))); // 境目のすぐ内側は、となりの色をのばす（継ぎ目を出さない）
+ o=vec4(mix(f,a.rgb/max(a.a,.02),smoothstep(.45,.96,a.a)),1.);}`;
+/* となりのコマとの間を、流れに沿って作る */
+const MIDF=HEAD+`uniform sampler2D uA,uB,uF; uniform float uK; void main(){vec2 f=texture(uF,vec2(v.x,1.-v.y)).xy*vec2(1.,-1.);vec3 a=texture(uA,v-f*uK).rgb,b=texture(uB,v+f*(1.-uK)).rgb;o=vec4(mix(a,b,uK),1.);}`;
+/* 仕上げ：まわりは流れの向きにぶれ、外へいくほど丸くたわむ。人は1枚の写真のまま、いちばん手前に */
+const PLAY=HEAD+`uniform sampler2D uP,uF,uS,uM; uniform vec4 uT,uCr; uniform vec2 uC,uR; uniform float uOA,uRA,uV,uLens,uW,uFade,uTm,uCut,uRaw;
+void main(){vec2 z=(v-.5)*uR+.5,X=vec2(z.x*uOA,1.-z.y),d=X-uC;float r2=dot(d,d);float sd=smoothstep(uW,uW+.34,abs(d.x));vec2 Y=uC+d*(1.-uLens*sd*vec2(1.,.8));vec2 q=vec2(Y.x/uOA,1.-Y.y);
+  vec2 f=texture(uF,vec2(q.x,1.-q.y)).xy*vec2(1.,-1.)*uV*(.45+1.35*smoothstep(.02,.22,r2));float l=length(f*vec2(uOA,1.));f*=min(1.,.16/max(l,1e-4));
+  float j=h1(gl_FragCoord.xy)-.5;vec3 c=vec3(0);float w=0.;for(int i=0;i<11;i++){float t=(float(i)+j)/11.-.45;float k=1.-abs(t)*.7;c+=texture(uP,q+f*t).rgb*k;w+=k;}c/=w;
+  // 人
+  vec2 r=vec2(uT.x*X.x-uT.y*X.y+uT.z,uT.y*X.x+uT.x*X.y+uT.w);vec2 m=(r-uCr.xy)/uCr.z;float a=0.;
+  if(m.x>0.&&m.y>0.&&m.x<1.&&m.y<1.){a=texture(uM,m).r;a*=smoothstep(0.,.004,min(min(r.x,uRA-r.x),min(r.y,1.-r.y))+.002);}
+  vec2 k=vec2(.006,0);vec2 gm=vec2(texture(uM,m+k.xy).r-texture(uM,m-k.xy).r,texture(uM,m+k.yx).r-texture(uM,m-k.yx).r);vec2 r3=r+gm/max(length(gm),.2)*.0065*(1.-a); // ふちの色は、少し内側から取る
+  vec3 s=texture(uS,vec2(r3.x/uRA,1.-r3.y)).rgb;float rim=a*(1.-a)*4.;vec3 near=textureLod(uP,q,5.).rgb;s=mix(s,s*.85+near*.22,rim*.5);
+  c=mix(c,s,a*uCut);
+  // 古いスライドのような、しずんだ色と黒の浮き
+  vec3 g=c;float L=dot(g,vec3(.3,.58,.12));g=mix(vec3(L),g,.94);g=mix(g,g*g*(3.-2.*g),.38);g=g*.965+vec3(.020,.017,.020);
+  vec2 e=(v-.5)*vec2(.92,1.);float vg=1.-smoothstep(.14,.75,dot(e,e)*1.35)*.55;g*=vg;g+=(h1(gl_FragCoord.xy+fract(uTm*7.)*91.)-.5)*.030*(1.-L*.5);
+  vec2 bd=step(vec2(0),z)*step(z,vec2(1));o=vec4(mix(vec3(.063,.055,.051),mix(c,g,uFade),bd.x*bd.y),1.);}`; // 画面の向きを変えたときは、絵を切らずに全部見せる
+/* 生のコマや今のカメラを、画面いっぱいに */
+const COVER=HEAD+`uniform sampler2D uS; uniform vec4 uQ; uniform float uDim,uTm; void main(){vec2 u=(v-.5)*uQ.xy+.5;if(uQ.z>0.)u.x=1.-u.x;if(uQ.w>0.)u.y=1.-u.y;vec3 c=texture(uS,u).rgb;float L=dot(c,vec3(.3,.58,.12));c=mix(c,mix(vec3(L),c,.45)*.55+vec3(.02),uDim);
+  vec2 e=v-.5;c*=1.-dot(e,e)*.5*uDim;o=vec4(c,1.);}`;
+/* はじめの画面：回廊に立つ服の型（トルソー）。まわりだけが揺れる見本 */
+const DEMO=HEAD+`uniform vec2 uR; uniform float uT,uA,uB,uTm;
+float bx(vec3 p,vec3 b){vec3 q=abs(p)-b;return length(max(q,0.))+min(max(q.x,max(q.y,q.z)),0.);}
+float cy(vec3 p,float r,float h){vec2 d=vec2(length(p.xz)-r,abs(p.y)-h);return min(max(d.x,d.y),0.)+length(max(d,0.));}
+float sm(float a,float b,float k){float h=clamp(.5+.5*(b-a)/k,0.,1.);return mix(b,a,h)-k*h*(1.-h);}
+float body(vec3 p){vec3 q=p-vec3(0,1.52,0);float y=q.y;float ax=.235+.045*smoothstep(-.12,.30,y)-.075*exp(-pow((y+.10)/.14,2.))+.035*exp(-pow((y+.40)/.16,2.));float az=ax*.62+.030*exp(-pow((y-.20)/.11,2.))*step(0.,q.z);
+  float t=(length(vec2(q.x/ax,q.z/az))-1.)*min(ax,az)*.8;t=max(t,abs(y+.06)-.50);float sh=length((q-vec3(0,.36,0))/vec3(.27,.115,.155))-1.;sh*=.10;float nk=cy(q-vec3(0,.52,0),.062,.075)-.008;
+  float cap=cy(q-vec3(0,.61,0),.050,.012)-.01;return min(sm(sm(t,sh,.05),nk,.06),cap);}
+float stand(vec3 p){float s=cy(p-vec3(0,.52,0),.018,.52);s=min(s,length((p-vec3(0,1.0,0))*vec3(1,.8,1))-.045);vec3 q=p;float a=atan(q.z,q.x);float k=6.28318/3.;a=mod(a+k*.5,k)-k*.5;q.xz=length(q.xz)*vec2(cos(a),sin(a));float leg=length(vec2(q.z,q.y-.30*exp(-q.x*5.2)-.012))-.015;leg=max(leg,q.x-.36);return min(s,leg*.7);}
+vec2 room(vec3 p){vec2 r=vec2(p.y,1.);float c=3.55-p.y;vec3 q=p;q.z=mod(p.z+1.3,2.6)-1.3;
+  float sl=bx(vec3(p.x-.9,p.y-3.6,q.z),vec3(.55,.4,.55));c=max(c,-sl);if(c<r.x)r=vec2(c,2.);
+  float w=min(p.x+3.3,3.1-p.x);float ar=max(abs(q.z)-.92,p.y-2.05);ar=min(ar,length(vec2(q.z,p.y-2.05))-.92);float lw=max(p.x+3.1,-ar);lw=max(lw,-(p.x+3.7));w=min(max(3.1-p.x,0.)+0.,lw);if(w<r.x)r=vec2(w,3.);
+  vec3 k=vec3(p.x+1.72,p.y,q.z);float co=cy(k-vec3(0,1.7,0),.165-.012*p.y*.4,1.75);co=min(co,bx(k-vec3(0,.10,0),vec3(.26,.10,.26)));co=min(co,bx(k-vec3(0,3.42,0),vec3(.27,.12,.27)));if(co<r.x)r=vec2(co,4.);
+  float bk=p.z+9.;if(bk<r.x)r=vec2(bk,5.);float pn=bx(p-vec3(2.98,1.55,-1.2),vec3(.05,.75,.95));if(pn<r.x)r=vec2(pn,6.);pn=bx(p-vec3(2.98,1.6,1.7),vec3(.05,.6,.6));if(pn<r.x)r=vec2(pn,7.);return r;}
+vec3 lit(vec3 p,vec3 n,vec3 al,float ao){vec3 L=normalize(vec3(-.82,.44,.36));float d=max(dot(n,L),0.);float s=1.;if(d>0.){float t=.03;for(int i=0;i<26;i++){float h=room(p+L*t).x;s=min(s,9.*h/t);t+=clamp(h,.04,.5);if(s<.01||t>7.)break;}s=clamp(s,0.,1.);if(p.x+L.x*8.>-3.3)s=s;}
+  float sky=exp(-pow(length(vec2(p.x-.9,mod(p.z+1.3,2.6)-1.3))/1.1,2.))*max(n.y,0.)*.35;return al*(vec3(4.3,3.25,2.05)*d*s+vec3(.15,.185,.25)*(.55+.45*n.y)*ao+vec3(.75,.85,1.)*sky*ao+vec3(.20,.15,.11)*max(-n.x*.5+.5,0.)*ao*.7);}
+void main(){vec2 u=(gl_FragCoord.xy-.5*uR)/uR.y;u.y+=uB;float fov=1.62;vec3 ta=vec3(0,1.16,0);
+  float z=4.15+.55*cos(uA*1.7),an=uA;vec3 ro=vec3(sin(an)*z,1.42,cos(an)*z);vec3 w=normalize(ta-ro),s=normalize(cross(w,vec3(0,1,0))),t=cross(s,w);float br=1.-.20*dot(u,u);vec3 rd=normalize(s*u.x*br+t*u.y*br+w*fov);
+  float d=.05;vec2 h=vec2(1,0);for(int i=0;i<92;i++){h=room(ro+rd*d);if(h.x<.0015*d||d>22.)break;d+=h.x*.92;}
+  vec3 p=ro+rd*d,c=vec3(.62,.70,.80)*1.1;if(d<22.){vec2 e=vec2(.002,0);vec3 n=normalize(vec3(room(p+e.xyy).x-room(p-e.xyy).x,room(p+e.yxy).x-room(p-e.yxy).x,room(p+e.yyx).x-room(p-e.yyx).x));float ao=1.;for(int i=1;i<5;i++){float k=float(i)*.11;ao-=(k-room(p+n*k).x)*.75/float(i);}ao=clamp(ao,.12,1.);
+    vec3 al=vec3(.60,.56,.50)*(.82+.36*fbm(p.xz*1.3+p.y*1.7));al*=.90+.2*fbm(vec2(p.x*7.+p.z*5.,p.y*9.));
+    if(h.y<1.5){vec2 g=p.xz/.62;vec2 f=abs(fract(g)-.5);float ln=smoothstep(.485,.497,max(f.x,f.y));float ck=mod(floor(g.x)+floor(g.y),2.);al=mix(vec3(.50,.46,.41),vec3(.115,.105,.10),ck)*(.75+.5*fbm(p.xz*3.));al*=1.-.5*ln;}
+    else if(h.y>4.5&&h.y<5.5)al=vec3(.46,.24,.17)*(.7+.6*fbm(p.xy*2.));else if(h.y>5.5&&h.y<6.5){vec2 q=p.zy-vec2(-1.2,1.55);al=mix(vec3(.62,.12,.07),vec3(.88,.62,.18),smoothstep(-.02,.02,sin(q.x*5.+q.y*3.+fbm(q*2.)*3.)));al=mix(al,vec3(.07,.10,.16),step(.86,abs(q.x))+step(.67,abs(q.y)));}
+    else if(h.y>6.5){vec2 q=p.zy-vec2(1.7,1.6);al=mix(vec3(.10,.22,.30),vec3(.85,.80,.70),smoothstep(.01,-.01,length(q)-.36));al=mix(al,vec3(.12),step(.53,max(abs(q.x),abs(q.y))));}
+    c=lit(p,n,al,ao);if(h.y<1.5){float b=length(p.xz*vec2(1.,1.));c*=1.-.62*exp(-b*b*7.);vec3 r=reflect(rd,n);c+=vec3(.55,.60,.68)*pow(1.-max(dot(n,-rd),0.),5.)*.35;}c=mix(c,vec3(.62,.50,.36),1.-exp(-d*.013));}
+  // 型は、いつも同じ向きのまま
+  vec3 R0=vec3(0,1.42,4.7);w=normalize(ta-R0);s=normalize(cross(w,vec3(0,1,0)));t=cross(s,w);rd=normalize(s*u.x+t*u.y+w*fov);d=3.7;float hh=1.,id=0.,mn=9.,dm=0.,px=1.15/(uR.y*fov);for(int i=0;i<70;i++){vec3 q=R0+rd*d;float a=body(q),b=stand(q);hh=min(a,b);if(hh<mn){mn=hh;dm=d;id=a<b?1.:0.;}if(hh<.0012||d>5.6)break;d+=hh*.8;}
+  vec3 bg=c;float cv=hh<.004?1.:clamp(1.-mn/(px*dm),0.,1.);if(cv>0.){if(hh>=.004)d=dm;vec3 q=R0+rd*d;vec2 e=vec2(.0025,0);
+    #define M(p) min(body(p),stand(p))
+    vec3 n=normalize(vec3(M(q+e.xyy)-M(q-e.xyy),M(q+e.yxy)-M(q-e.yxy),M(q+e.yyx)-M(q-e.yyx)));vec3 al=id>.5?vec3(.80,.72,.61)*(.93+.10*fbm(q.xy*vec2(160.,150.)))*(1.-.35*smoothstep(.006,.002,abs(q.x))*step(0.,q.z))*(1.-.20*smoothstep(.005,.002,abs(q.y-1.42))):vec3(.10,.075,.055);
+    if(id>.5&&q.y>2.10)al=vec3(.10,.07,.05);vec3 L=normalize(vec3(-.72,.52,.62));float df=max(dot(n,L),0.),rm=pow(1.-max(dot(n,-rd),0.),3.);c=al*(vec3(1.65,1.36,1.02)*df+vec3(.18,.21,.27)*(.6+.4*n.y)+vec3(.30,.27,.24)*rm);if(id<.5)c+=vec3(.6)*pow(max(dot(reflect(rd,n),L),0.),30.);c=mix(bg,c,cv);}
+  c=1.-exp(-c*1.02);c=pow(c,vec3(1./2.2));o=vec4(c,1.);}`;
+const BLEND=HEAD+`uniform sampler2D uA,uB; uniform float uK; void main(){o=vec4(mix(texture(uB,v).rgb,texture(uA,v).rgb,uK),1.);}`;
+function prog(f){const p=gl.createProgram();for(const[t,s]of[[gl.VERTEX_SHADER,QV],[gl.FRAGMENT_SHADER,f]]){const h=gl.createShader(t);gl.shaderSource(h,s);gl.compileShader(h);if(!gl.getShaderParameter(h,gl.COMPILE_STATUS))console.error('shader',gl.getShaderInfoLog(h));gl.attachShader(p,h);}
+  gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))console.error('link',gl.getProgramInfoLog(p));const u={},n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);for(let i=0;i<n;i++){const a=gl.getActiveUniform(p,i).name;u[a]=gl.getUniformLocation(p,a);}return{p,u};}
+const PG=prog(GRAB),PW=prog(WARP),PL=prog(FILL),PK=prog(CARRY),PM=prog(MIDF),PY=prog(PLAY),PC=prog(COVER),PD=prog(DEMO),PB=prog(BLEND);
+gl.bindVertexArray(gl.createVertexArray());gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
+const mkTex=(mip)=>{const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);for(const[k,v]of[[gl.TEXTURE_MIN_FILTER,mip?gl.LINEAR_MIPMAP_LINEAR:gl.LINEAR],[gl.TEXTURE_MAG_FILTER,gl.LINEAR],[gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE]])gl.texParameteri(gl.TEXTURE_2D,k,v);return t;};
+const mkRT=(w,h,mip,i=gl.RGBA8,ty=gl.UNSIGNED_BYTE)=>{const t=mkTex(mip);gl.texImage2D(gl.TEXTURE_2D,0,i,w,h,0,gl.RGBA,ty,null);const f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);return{t,f,w,h};};
+const rmRT=r=>{if(r){gl.deleteTexture(r.t);gl.deleteFramebuffer(r.f);}};
+const mask8=(w,h,a)=>{const t=mkTex();gl.texImage2D(gl.TEXTURE_2D,0,gl.R8,w,h,0,gl.RED,gl.UNSIGNED_BYTE,a);return t;};
+/* pass(プログラム, 描く先, {名前: 値})：絵は [texture]、数は数・配列 */
+function pass(P,rt,un){gl.bindFramebuffer(gl.FRAMEBUFFER,rt?rt.f:null);gl.viewport(0,0,rt?rt.w:cv.width,rt?rt.h:cv.height);gl.useProgram(P.p);let n=0;for(const k in un){const x=un[k],l=P.u[k];if(l==null)continue;if(x instanceof WebGLTexture){gl.activeTexture(gl.TEXTURE0+n);gl.bindTexture(gl.TEXTURE_2D,x);gl.uniform1i(l,n++);}else if(typeof x==='number')gl.uniform1f(l,x);else gl['uniform'+x.length+'fv'](l,x);}gl.drawArrays(gl.TRIANGLES,0,3);}
+const mips=t=>{gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,t);gl.generateMipmap(gl.TEXTURE_2D);};
+const vtex=mkTex();gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array([20,18,17,255]));
+/* ═════════ 撮る → 現像 → 揺れる ═════════ */
+const rnd=(a,b)=>b===undefined?Math.random()*a:a+Math.random()*(b-a), ez=x=>{x=clamp(x,0,1);return x*x*(3-2*x);}, tick=()=>new Promise(r=>setTimeout(r));
+let W=2,H=2,OA=.5,state='start',now=0,last=0,recorder=null,shotReq=false,noteT=0,hintAt=0,job=0;
+const set={speed:1,amp:1,smear:1,snd:true};
+let raws=[],his=[],show=null; // show：できあがった一組
+function resize(){if(recorder)return;const w=innerWidth,h=innerHeight,s=Math.min(devicePixelRatio||1,CFG.height/Math.max(w,h));cv.width=Math.max(2,Math.round(w*s/2)*2);cv.height=Math.max(2,Math.round(h*s/2)*2);W=cv.width;H=cv.height;OA=W/H;rmRT(rtMid);rtMid=null;rmRT(rtD[0]);rmRT(rtD[1]);rtD=[null,null];}
+let rtMid=null,rtD=[null,null],rtN=0;
+
+/* ── 部品（体の点・切り抜き）を読む ── */
+const MDL=[['https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',5777746],['https://storage.googleapis.com/mediapipe-models/interactive_segmenter/magic_touch/float32/1/magic_touch.tflite',6227884]];
+let pose=null,segm=null,loading=null,loadPct=0;const got=[0,0];
+async function fetchBuf(i){const r=await fetch(MDL[i][0]);if(!r.ok)throw new Error('HTTP '+r.status);if(!r.body?.getReader){const b=new Uint8Array(await r.arrayBuffer());got[i]=1;return b;}const rd=r.body.getReader(),p=[];let n=0;for(;;){const{done,value}=await rd.read();if(done)break;p.push(value);n+=value.length;got[i]=Math.min(1,n/MDL[i][1]);loadPct=Math.round((got[0]*.45+got[1]*.45)*100);}const b=new Uint8Array(n);let o=0;for(const x of p){b.set(x,o);o+=x.length;}return b;}
+function load(){return loading||(loading=(async()=>{const V=await import(TV+'/vision_bundle.mjs'),fs=await V.FilesetResolver.forVisionTasks(TV+'/wasm'),[a,b]=await Promise.all([fetchBuf(0),fetchBuf(1)]);loadPct=92;
+  pose=await V.PoseLandmarker.createFromOptions(fs,{baseOptions:{modelAssetBuffer:a,delegate:'CPU'},runningMode:'IMAGE',numPoses:2,minPoseDetectionConfidence:.4,minPosePresenceConfidence:.4,outputSegmentationMasks:true});loadPct=96;await tick();
+  segm=await V.InteractiveSegmenter.createFromOptions(fs,{baseOptions:{modelAssetBuffer:b,delegate:'CPU'},outputConfidenceMasks:true,outputCategoryMask:false});loadPct=100;})().catch(e=>{loading=null;console.warn(e);throw e;}));}
+const maskOf=m=>m?{a:Float32Array.from(m.getAsFloat32Array()),w:m.width,h:m.height}:null;
+const poC=document.createElement('canvas'),poG=poC.getContext('2d');
+function posesOf(img){const r=[];if(poC.width!==img.width||poC.height!==img.height){poC.width=img.width;poC.height=img.height;}poG.putImageData(img,0,0);try{pose.detect(poC,q=>{(q.landmarks||[]).forEach((L,i)=>{if(L&&L.length>=33&&L.every(p=>Number.isFinite(p.x)&&Number.isFinite(p.y))){const x=[11,12,23,24].reduce((s,k)=>s+L[k].x/4,0),y=[11,12,23,24].reduce((s,k)=>s+L[k].y/4,0),ys=L.filter(p=>p.y<1.05).map(p=>p.y);r.push({x,y,s:Math.max(...ys)-Math.min(...ys),L:L.map(p=>({x:p.x,y:p.y,v:p.visibility==null?1:p.visibility})),m:maskOf(q.segmentationMasks&&q.segmentationMasks[i])});}});});}catch(e){console.warn(e)}return r;}
+const cut=document.createElement('canvas');cut.width=cut.height=512;const cg=cut.getContext('2d',{willReadFrequently:true});
+function segAt(src,sw,sh,x,y,S,kx,ky){cg.fillStyle='#666';cg.fillRect(0,0,512,512);const k=512/S;cg.drawImage(src,-x*k,-y*k,sw*k,sh*k);let o=null;try{segm.segment(cut,{keypoint:{x:clamp((kx-x)/S,.01,.99),y:clamp((ky-y)/S,.01,.99)}},r=>{const m=r.confidenceMasks;o=maskOf(m&&m[m.length-1]);});}catch(e){console.warn(e)}return o&&o.a.length>=o.w*o.h?o:null;}
+
+/* ── 取りこみ ── */
+const smC=document.createElement('canvas'),smG=smC.getContext('2d',{willReadFrequently:true});
+const freeRaws=()=>{raws.forEach(r=>rmRT(r.rt));his.forEach(r=>rmRT(r.rt));raws=[];his=[];};
+/* 1コマ：場面用（長辺960）・計算用（長辺480）・人の写真用（撮ったままの大きさ。数枚だけ） */
+function grab(src,sw,sh,mir,t){const a=Math.max(sw,sh),k=Math.min(1,960/a),w=Math.round(sw*k/2)*2,h=Math.round(sh*k/2)*2;gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,vtex);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,src);
+  const rt=mkRT(w,h);pass(PG,rt,{uS:vtex,uMir:mir?1:0});const cw=Math.round(sw*480/a/16)*16,ch=Math.round(cw*sh/sw/2)*2; // 幅は16の倍数（そうでないと、体の点を読む部品が止まる）
+  if(smC.width!==cw||smC.height!==ch){smC.width=cw;smC.height=ch;}smG.setTransform(mir?-1:1,0,0,1,mir?cw:0,0);smG.drawImage(src,0,0,cw,ch);
+  const r={rt,img:smG.getImageData(0,0,cw,ch),t,ra:sw/sh};raws.push(r);if(raws.length%5===3&&his.length<9){const K=Math.min(1,1920/a),hrt=mkRT(Math.round(sw*K),Math.round(sh*K));pass(PG,hrt,{uS:vtex,uMir:mir?1:0});his.push({rt:hrt,i:raws.length-1});}}
+let cap=null;
+function startCap(){if(state!=='live'||switching||!live)return;freeRaws();job++;cap={t:0,n:0,vt:-1,pic:pics,dur:CFG.sweep};state='cap';ui();snd.swell();load().catch(()=>{});}
+function capStep(dt){cap.t+=dt;const fresh=vid.requestVideoFrameCallback?pics!==cap.pic:vid.currentTime!==cap.vt;
+  if(fresh&&vid.readyState>=2&&vid.videoWidth&&cap.t>=cap.n*cap.dur/CFG.frames-.012){cap.pic=pics;cap.vt=vid.currentTime;try{grab(vid,vid.videoWidth,vid.videoHeight,mirror&&!fileMode,cap.t);}catch(e){console.warn(e)}cap.n=Math.max(cap.n+1,Math.floor(cap.t*CFG.frames/cap.dur));}
+  $('ring').style.setProperty('--p',clamp(cap.t/cap.dur,0,1));if(cap.t>=cap.dur||raws.length>=CFG.frames||(fileMode&&vid.ended))endCap();}
+function endCap(){if(state!=='cap')return;const c=cap;cap=null;$('ring').style.setProperty('--p',0);if(raws.length<8||(!fileMode&&c.t<.7)){freeRaws();toLive('短すぎました。3秒くらいかけて、まわりを動いてください。');return;}
+  if(fileMode)vid.pause();if(!his.length)his=[{rt:raws[raws.length>>1].rt,i:raws.length>>1,shared:true}];develop().catch(e=>{if(e===STOP)return;console.warn(e);freeRaws();toLive(e.say||'うまく現像できませんでした。もう一度撮ってください。\n'+why(e));});}
+const STOP={},bad=t=>Object.assign(new Error(t),{say:t});
+let devP=0,devI=0,devT=null;
+
+/* ── 現像 ── */
+async function develop(){state='dev';ui();const mine=++job,alive=()=>{if(mine!==job)throw STOP;},R=raws,n=R.length,ra=R[0].ra,sw=R[0].img.width,sh=R[0].img.height,mid=n>>1;devP=0;devI=mid;
+  const step=async(p,i)=>{devP=p;if(i!=null)devI=i;await tick();alive();};
+  if(!segm){const t0=performance.now();let err=null;load().catch(e=>err=e);while(!segm){if(err||performance.now()-t0>60000)throw bad('人を切り抜く部品を読み込めませんでした。\n通信を確かめて、もう一度撮ってください。');devP=-loadPct-1;await new Promise(r=>setTimeout(r,120));alive();}}
+  // 1. 計算用の白黒と、体の点
+  const need=i=>i%2===0||i===n-1||his.some(h=>h.i===i); // 体の点は2コマに1回と、人の写真の候補だけ。あいだは追跡でつなぐ
+  for(let i=0;i<n;i++){const d=R[i].img.data,w=sw>>1,h=sh>>1,g=new Float32Array(w*h);for(let y=0;y<h;y++)for(let x=0;x<w;x++){let s=0;for(const o of[0,4,sw*4,sw*4+4]){const j=(2*y*sw+2*x)*4+o;s+=d[j]*.3+d[j+1]*.59+d[j+2]*.11;}g[y*w+x]=s*.25;}R[i].g=pyr({w,h,a:g},LV);R[i].ps=need(i)?posesOf(R[i].img):[];R[i].rd=need(i);if(need(i))await step(.55*(i+1)/n,i);}
+  const gw=sw>>1,gh=sh>>1; // 白黒の大きさ。生の座標（高さ1）へは /gh
+  // 2. 軸：頭・肩・腰・足首のうち、ほとんどのコマで見えている点だけを使う
+  const J=[[7,8],[11,12],[23,24],[27,28]],pt=(r,j)=>{const a=r.po.L[j[0]],b=r.po.L[j[1]];return{x:(a.x+b.x)/2*ra,y:(a.y+b.y)/2,ok:Math.min(a.v,b.v)>.5&&(a.y+b.y)/2<1.0&&(a.y+b.y)/2>-.02};};
+  // 主役えらび：撮りはじめの真ん中あたりで、いちばん大きく真ん中にいる人。そこから前後へ、同じ人をたどる（通りがかりの人にとびうつらない）
+  {const sc=p=>p.s-Math.abs(p.x-.5)*1.7,st=[];for(let i=0;i<n;i++)for(const p of R[i].ps)if(p.s>.2&&Math.abs(p.x-.5)<.33)st.push({i,p,v:sc(p)-Math.abs(i-mid)/n*.25});st.sort((a,b)=>b.v-a.v);const s0=st[0];if(s0)for(const d of[1,-1]){let q=s0.p,lost=0;for(let i=s0.i+(d<0?-1:0);i>=0&&i<n;i+=d){let b=null,bd=.13+.04*lost;for(const p of R[i].ps){const e=Math.hypot(p.x-q.x,(p.y-q.y)/ra)+Math.abs(Math.log(p.s/q.s))*.25;if(e<bd){bd=e;b=p;}}if(b){R[i].po=b;q=b;lost=0;}else if(R[i].rd)lost++;}}for(const r of R)r.ps=null;}
+  const ps=R.filter(r=>r.po),man=ps.length>R.filter(r=>r.rd).length*.45;let use=man?J.filter(j=>ps.filter(r=>pt(r,j).ok).length>ps.length*.8):[];if(man&&use.length<2)use=[[7,8],[9,10]];
+  const P=new Array(n).fill(null),wa=new Float64Array(n);let refMask=null;
+  if(man){for(let i=0;i<n;i++){if(!R[i].po)continue;const q=use.map(j=>pt(R[i],j));if(q.filter(p=>p.ok).length<use.length&&use.length>2)continue;let x=0,y=0;for(const p of q){x+=p.x/q.length;y+=p.y/q.length;}let l=0;for(const p of q)l+=(p.x-x)**2+(p.y-y)**2;const a=q[0],b=q[q.length-1];P[i]={x,y,l:Math.log(Math.sqrt(l/q.length)+1e-4),a:Math.atan2(-(b.x-a.x),b.y-a.y)};wa[i]=1;}
+    // ひとコマだけ大きく外れた点は使わない
+    for(const k of['x','y','l','a'])for(let i=0;i<n;i++){if(!P[i])continue;const nb=[];for(let j=Math.max(0,i-5);j<=Math.min(n-1,i+5);j++)if(P[j])nb.push(P[j][k]);if(Math.abs(P[i][k]-med(nb))>(k==='l'?.10:k==='a'?.09:.035))wa[i]=0;}}
+  else{ // 人がいないとき：真ん中の物を主役にする
+    smC.width=sw;smC.height=sh;smG.setTransform(1,0,0,1,0,0);let kx=sw/2,ky=sh/2,ln=0;const S=Math.min(sw,sh)*.98,at=async(i,kx,ky)=>{smG.putImageData(R[i].img,0,0);const x=kx-S/2,y=ky-S/2,m=segAt(smC,sw,sh,x,y,S,kx,ky);if(!m)return null;let s=0,sx=0,sy=0,e=0,en=0;for(let v=0;v<m.h;v+=2)for(let u=0;u<m.w;u+=2){const ed=u<8||v<8||u>m.w-9||v>m.h-9;if(ed)en++;if(m.a[v*m.w+u]>.5){s++;sx+=u;sy+=v;if(ed)e++;}}const f=s/(m.w*m.h/4);if(f<.006||f>.62||e/en>.25)return null;return{x:x+sx/s/m.w*S,y:y+sy/s/m.h*S,A:s,m:{m,x,y,S}};};
+    const c=await at(mid,kx,ky);if(!c)throw bad('真ん中に、人も物も見つけられませんでした。\n人を真ん中に入れて、もう一度撮ってください。');ln=c.A;const put=(i,q)=>{P[i]={x:q.x/sh,y:q.y/sh,l:Math.log(Math.sqrt(q.A)/sh),a:0};wa[i]=1;R[i].om=q.m;};put(mid,c);
+    for(const s of[1,-1]){let q=c;for(let i=mid+s*3;i>=0&&i<n;i+=s*3){const r=await at(i,q.x,q.y);if(r&&r.A>q.A*.6&&r.A<q.A*1.6){put(i,r);q=r;}await step(.55+.1*Math.abs(i-mid)/n,i);}}}
+  if(wa.reduce((a,b)=>a+(b>0),0)<Math.max(4,n*.12))throw bad('真ん中の人を、続けて見つけられませんでした。\n体がはみ出さないようにして、もう一度撮ってください。');
+  // 3. となり同士の細かい動き（人の体の角だけで測る）
+  const nearPo=i=>{for(let s=0;s<n;s++){if(R[i-s]&&R[i-s].po)return i-s;if(R[i+s]&&R[i+s].po)return i+s;}return -1;};
+  const inM=i=>{const np=nearPo(i),r=R[np<0?i:np],m=r.po&&r.po.m;if(m)return(x,y)=>m.a[Math.min(m.h-1,y/gh*m.h|0)*m.w+Math.min(m.w-1,x/gw*m.w|0)]>.75;let k=i;for(let s=0;s<n;s++){if(R[i+s]&&R[i+s].om){k=i+s;break;}if(R[i-s]&&R[i-s].om){k=i-s;break;}}const o=R[k].om;return o?(x,y)=>{const u=(x*2-o.x)/o.S,v=(y*2-o.y)/o.S;return u>0&&v>0&&u<1&&v<1&&o.m.a[(v*o.m.h|0)*o.m.w+(u*o.m.w|0)]>.7;}:()=>false;};
+  const dx=[],dy=[],dl=[],da=[],wb=[];const pq=i=>{let a=i,b=i;while(a>=0&&!wa[a])a--;while(b<n&&!wa[b])b++;return P[a>=0?a:b<n?b:mid];};
+  for(let i=0;i<n-1;i++){const p=pq(i),q=pq(i+1),g=[1,0,(q.x-p.x)*gh,(q.y-p.y)*gh],m=stepSim(R[i].g,R[i+1].g,inM(i),g)||stepSim(R[i].g,R[i+1].g,inM(i),[1,0,0,0]);if(m){const c=apS(m,p.x*gh-.5,p.y*gh-.5),k=wa[i]&&wa[i+1]&&Math.hypot((c[0]+.5)/gh-q.x,(c[1]+.5)/gh-q.y)>.035;dx.push((c[0]+.5)/gh-p.x);dy.push((c[1]+.5)/gh-p.y);dl.push(Math.log(Math.hypot(m[0],m[1])));da.push(Math.atan2(m[1],m[0]));wb.push(k?0:1);}else{dx.push(0);dy.push(0);dl.push(0);da.push(0);wb.push(0);}if(i%4===3)await step(.65+.08*i/n,i);}
+  const g=k=>P.map(p=>p?p[k]:0),lkK=wb.map(w=>w?26:1.2),X=fuse(g('x'),wa,dx,lkK),Y=fuse(g('y'),wa,dy,lkK),Ln=fuse(g('l'),wa,dl,wb.map(w=>w?40:4)),An=fuse(g('a'),wa,da,wb.map(w=>w?40:6));
+  // 4. 仕上がりの絵での置き場所。はみ出しが少なく、人が真ん中に近いところを探す
+  const Lm=med(Ln),Am=med(An),mx=med(X),my=med(Y),z0=Math.max(1,OA/ra);let topY=0;{const r=R[mid].po?R[mid]:R.find(r=>r.po)||R.find(r=>r.om),m=r.po?r.po.m:r.om&&r.om.m;if(m){let y0=m.h;for(let v=0;v<m.h&&y0===m.h;v++)for(let u=0,c=0;u<m.w;u++)if(m.a[v*m.w+u]>.6&&++c>m.w*.02){y0=v;break;}topY=(r.po?y0/m.h:(r.om.y+y0/m.h*r.om.S)/sh)-my;}}
+  let best=null;const Ti=(i,o)=>{const k=Math.exp(Ln[i]-Lm)/o.z,a=An[i]-Am,c=Math.cos(a)*k,s=Math.sin(a)*k;return[c,s,X[i]-(c*o.x-s*o.y),Y[i]-(s*o.x+c*o.y)];};
+  for(const zz of[1,1.04,1.08,1.13,1.18,1.24,1.3])for(const cx of[0,.33,.67,1])for(const cy of[-.04,0,.04,.09,.15,.22]){const o={z:z0*zz,x:(OA/2+(mx-ra/2)*z0*zz)*(1-cx)+OA/2*cx,y:clamp((.5+(my-.5)*z0*zz)+cy,.15,.85)};let u=0,c=0;for(let i=0;i<n;i+=2){const T=Ti(i,o);for(let y=0;y<=6;y++)for(let x=0;x<=6;x++){const q=apS(T,x/6*OA,y/6);c++;if(q[0]<0||q[1]<0||q[0]>ra||q[1]>1)u+=1;}}const cost=u/c*7+(zz-1)*1.5+Math.abs(o.x-OA/2)/OA*1.1+Math.abs(cy)*2+Math.max(0,.06-(o.y+topY*o.z))*14;if(!best||cost<best.cost)best={...o,cost};}
+  if(best.cost>2.2)throw bad('真ん中の人が大きく動いてしまいました。\n人を真ん中に入れたまま、まわりこんで撮ってください。');
+  const T=[...Array(n)].map((_,i)=>Ti(i,best));
+  // 5. 人の写真を1枚えらぶ：真ん中あたりで、ぶれていないもの
+  const sharp=i=>{const G=R[i].g[0],ok=inM(i);let s=0,c=0;for(let y=2;y<gh-2;y+=2)for(let x=2;x<gw-2;x+=2)if(ok(x,y)){const j=y*gw+x;s+=(4*G.a[j]-G.a[j-1]-G.a[j+1]-G.a[j-gw]-G.a[j+gw])**2;c++;}return c?s/c:0;};
+  const cand=his.map(h=>({h,s:sharp(h.i)})),sm=Math.max(...cand.map(c=>c.s),1e-6);cand.sort((a,b)=>(b.s/sm-Math.abs(b.h.i-mid)/n*2.2)-(a.s/sm-Math.abs(a.h.i-mid)/n*2.2));const hi=cand[0].h,ref=hi.i;for(const h of his)if(h!==hi&&!h.shared)rmRT(h.rt);his=[hi];await step(.75,ref);
+  // 6. 切り抜き：体の点のまわりを大きく見て、持っている物ごと抜く
+  const cutM=cutout(R[ref],hi,sw,sh,ra);await step(.80,ref);
+  // 7. 人をのけた絵と、流れ
+  const fh=OA<1?240:Math.max(96,Math.round(240/OA/8)*8),fw=Math.max(40,Math.round(fh*OA/8)*8),rad=Math.max(2,Math.round(fh*.014)),al=[],hole=[],ref8=new Float32Array(fw*fh);
+  for(let y=0;y<fh;y++)for(let x=0;x<fw;x++){const q=apS(T[ref],(x+.5)/fw*OA,(y+.5)/fh),u=(q[0]-cutM.x)/cutM.S,v=(q[1]-cutM.y)/cutM.S;ref8[y*fw+x]=u>0&&v>0&&u<1&&v<1?bil(cutM.m,u*cutM.m.w-.5,v*cutM.m.h-.5):0;}
+  const nb=i=>{let a=i,b=i;while(a>=0&&!(R[a].po&&R[a].po.m))a--;while(b<n&&!(R[b].po&&R[b].po.m))b++;return[...new Set([a,b])].filter(k=>k>=0&&k<n&&Math.abs(k-i)<4);};
+  for(let i=0;i<n;i++){const ms=nb(i).map(k=>[R[k].po.m,T[k]]),om=R[i].om,G=R[i].g[0],a=new Float32Array(fw*fh),h=new Float32Array(fw*fh),io=new Float32Array(fw*fh);for(let y=0;y<fh;y++)for(let x=0;x<fw;x++){const q=apS(T[i],(x+.5)/fw*OA,(y+.5)/fh),j=y*fw+x,X=q[0]/ra,Y=q[1];a[j]=bil(G,q[0]*gh-.5,q[1]*gh-.5);io[j]=X>.004&&Y>.004&&X<.996&&Y<.996?1:0;let p=ref8[j];for(const[m,t]of ms){const k=apS(t,(x+.5)/fw*OA,(y+.5)/fh),u=k[0]/ra;if(u>0&&u<1&&k[1]>0&&k[1]<1)p=Math.max(p,bil(m,u*m.w-.5,k[1]*m.h-.5));}if(om){const u=(q[0]*sh-om.x)/om.S,v=(q[1]*sh-om.y)/om.S;if(u>0&&v>0&&u<1&&v<1)p=Math.max(p,bil(om.m,u*om.m.w-.5,v*om.m.h-.5));}h[j]=clamp((p-.35)*2.6,0,1);}
+    const b=box(h,fw,fh,rad);for(let j=0;j<b.length;j++)h[j]=clamp((b[j]-.03)*6,0,1);al.push(level({w:fw,h:fh,a}));hole.push(h);R[i].w={w:fw,h:fh,a:h.map((p,j)=>io[j]*(1-p))};}
+  let wide=0;{const c=Math.round(best.x/OA*fw);let s=0,k=0;for(let j=0;j<fw*fh;j++)if(ref8[j]>.5){s+=Math.abs(j%fw-c);k++;}wide=k?s/k/fh*1.1:.05;} // 人の幅の内側では、景色をたわませない
+  // 主役の前を何かが横切ったコマは使わない：主役の所の模様が、えらんだ1枚と似ていないコマ
+  const same=al.map((A,i)=>{const B=al[ref];let s=0,t=0,c=0,k=0;for(let j=0;j<fw*fh;j++)if(ref8[j]>.8&&(R[i].w.a[j]>=0)){s+=A.a[j]*A.a[j];t+=B.a[j]*B.a[j];c+=A.a[j]*B.a[j];k++;}return k?c/Math.sqrt(s*t+1e-3):1;});
+  const okF=same.map((v,i)=>{const a=same.slice(Math.max(0,i-9),i+10);return v>.12&&v>Math.max(...a)*.42;});let g0=ref,g1=ref;while(g0>0&&(okF[g0-1]||okF[g0-2]))g0--;while(g1<n-1&&(okF[g1+1]||okF[g1+2]))g1++;if(g1-g0<10){g0=0;g1=n-1;}
+  const fl=[];for(let i=0;i<n-1;i++){fl.push(flow(al[i],al[i+1],R[i].w,R[i+1].w));if(i%2)await step(.80+.12*i/n,i);}
+  // 8. 道のり：手の速さのむらをならし、行って戻る。はじめと終わりがつながるなら、ぐるりと回す
+  const s=travel(fl,R.map(r=>r.w)),abs=[0];for(let i=1;i<n;i++)abs.push(abs[i-1]+Math.abs(s[i]-s[i-1]));const sL=al.map(a=>half(half(a))),sW=R.map(r=>half(half(r.w))),diff=(i,j)=>{let e=0,c=0;for(let k=0;k<sL[i].a.length;k++){const w=sW[i].a[k]*sW[j].a[k];if(w>.5){e+=Math.abs(sL[i].a[k]-sL[j].a[k]);c++;}}return c>120?e/c:99;};
+  // つながるかどうか：終わりのコマから始めのコマへ、となりのコマと同じくらい素直に流れるか
+  let loop=null,near=9;if(g0<n*.1&&g1>n*.9&&abs[n-1]>.18){const left=(A,B,f,w)=>{let e=0,c=0;for(let y=0;y<fh;y+=2)for(let x=0;x<fw;x+=2){const j=y*fw+x,X=x+f.u[j],Y=y+f.v[j];if(w.a[j]>.5&&X>0&&Y>0&&X<fw-1&&Y<fh-1){e+=Math.abs(A.a[j]-bil(B,X,Y));c++;}}return c>200?e/c:99;};
+    const base=[],step1=[];for(let i=1;i<n-1;i+=3){base.push(left(al[i],al[i+1],fl[i],R[i].w));step1.push(mean(fl[i]));}const b0=med(base),s0=med(step1),cs=[];for(let i=0;i<=n*.14;i+=2)for(let j=n-1;j>=n*.8;j-=2)if(abs[j]-abs[i]>abs[n-1]*.7)cs.push([diff(i,j)+(i+n-1-j)*.12,i,j]);cs.sort((p,q)=>p[0]-q[0]);
+    for(const[,i,j]of cs.slice(0,4)){const f=flow(al[j],al[i],R[j].w,R[i].w),m=mean(f),q=Math.max(left(al[j],al[i],f,R[j].w)/b0/1.45,m/(s0*3.2+.004));if(q<near){near=q;if(q<1)loop={i,j,f};}await tick();}}
+  let i0=0,i1=n-1;if(loop){i0=loop.i;i1=loop.j;}else{let lo=0,hiI=0;lo=hiI=g0;for(let i=g0;i<=g1;i++){if(s[i]<s[lo])lo=i;if(s[i]>s[hiI])hiI=i;}i0=Math.min(lo,hiI);i1=Math.max(lo,hiI);}
+  const at=[0],idx=[i0];for(let i=i0+1;i<=i1;i++){at.push(at[at.length-1]+Math.max(loop?Math.abs(s[i]-s[i-1]):(s[i]-s[i-1])*Math.sign(s[i1]-s[i0]),abs[n-1]*.0004));idx.push(i);}
+  const flows=idx.slice(0,-1).map(i=>fl[i]);if(loop){flows.push(loop.f);at.push(at[at.length-1]+Math.max(at[at.length-1]/idx.length,mean(flows[flows.length-1])));}
+  // 9. 絵を仕上げる
+  const ft=flows.map(f=>{const t=mkTex(),d=new Float32Array(fw*fh*4);for(let j=0;j<fw*fh;j++){d[j*4]=f.u[j]/fw;d[j*4+1]=f.v[j]/fh;}gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA16F,fw,fh,0,gl.RGBA,gl.FLOAT,d);return t;});
+  const pk=Math.min(1,960/Math.max(W,H)),pw=Math.round(W*pk/2)*2,ph=Math.round(H*pk/2)*2,hw=pw>>1,hh=ph>>1,plates=[],G=[],N=idx.length,sp=[mkRT(hw,hh,false,HF,HT),mkRT(hw,hh,false,HF,HT)];
+  for(let k=0;k<N;k++){const i=idx[k],m=mask8(fw,fh,Uint8Array.from(hole[i],v=>v*255)),p=mkRT(pw,ph,true);pass(PW,p,{uS:R[i].rt.t,uM:m,uT:T[i],uOA:OA,uRA:ra});mips(p.t);plates.push(p);gl.deleteTexture(m);if(R[i].rt!==hi.rt){rmRT(R[i].rt);R[i].rt=null;}
+    const q=mkRT(hw,hh,false,HF,HT);pass(PK,q,{uS:p.t,uG:k?G[k-1].t:p.t,uF:ft[Math.max(0,k-1)],uD:-1,uK:k?1:0});G.push(q);if(k%4===3)await step(.92+.05*k/N);}
+  for(let k=N-1,c=0;k>=0;k--){const p=plates[k];pass(PK,sp[c],{uS:p.t,uG:sp[1-c].t,uF:ft[Math.min(k,N-2)],uD:1,uK:k<N-1?1:0});const o=mkRT(pw,ph);pass(PL,o,{uS:p.t,uG:G[k].t,uH:sp[c].t,uPx:[1/pw,1/ph]});rmRT(p);rmRT(G[k]);plates[k]=o;c=1-c;if(k%4===3)await step(.97+.03*(1-k/N));}sp.forEach(rmRT);
+  const mk=Uint8Array.from(cutM.fine,v=>v*255);const mt=mask8(cutM.m.w,cutM.m.h,mk),M=at[at.length-1];
+  let refK=idx.indexOf(ref);if(refK<0)refK=idx.length>>1;
+  dropShow();show={plates,ft,at,M,loop:!!loop,person:hi.rt,mt,T:T[ref],crop:[cutM.x,cutM.y,cutM.S,0],c:[best.x,best.y],wide,ra,OA,u0:at[refK],ph:0,amp:0,born:now,Ts:T,info:{n,man,use:use.length,z:best.z,cost:best.cost,M:M/1,i0,i1,g0,g1,ref,same:same.map(v=>+v.toFixed(2)).join(' '),lk:wb.reduce((a,b)=>a+b,0),loopD:+near.toFixed(3)}};
+  if(hi.shared)raws.splice(hi.i,1);his=[];raws.forEach(r=>rmRT(r.rt));raws=[];alive();
+  show.ph=phaseOf(show.u0);state='play';hintAt=now;ui();snd.swell();if(M<.10)note('動きが小さめでした。もっと大きくまわりこむと、よく揺れます。',6);}
+const mean=f=>{let s=0;for(let i=0;i<f.u.length;i+=3)s+=Math.hypot(f.u[i],f.v[i]);return s/(f.u.length/3)/f.h;};
+function dropShow(){if(!show)return;show.plates.forEach(rmRT);show.ft.forEach(t=>gl.deleteTexture(t));rmRT(show.person);gl.deleteTexture(show.mt);show=null;}
+/* 人の切り抜き。座標は生のコマ（高さ1） */
+function cutout(r,hi,sw,sh,ra){let bx=null,key=null;if(r.po){const L=r.po.L;let x0=9,x1=-9,y0=9,y1=-9;for(const p of L)if(p.v>.3){x0=Math.min(x0,p.x*ra);x1=Math.max(x1,p.x*ra);y0=Math.min(y0,p.y);y1=Math.max(y1,p.y);}const m=r.po.m;if(m)for(let v=0;v<m.h;v+=3)for(let u=0;u<m.w;u+=3)if(m.a[v*m.w+u]>.6){x0=Math.min(x0,u/m.w*ra);x1=Math.max(x1,u/m.w*ra);y0=Math.min(y0,v/m.h);y1=Math.max(y1,v/m.h);}
+    x0=clamp(x0,0,ra);x1=clamp(x1,0,ra);y0=clamp(y0,0,1);y1=clamp(y1,0,1);const S=Math.max(x1-x0,y1-y0)*1.28;bx={x:(x0+x1)/2-S/2,y:(y0+y1)/2-S/2,S};const sx=(L[11].x+L[12].x)/2*ra,sy=(L[11].y+L[12].y)/2,hx=(L[23].x+L[24].x)/2*ra,hy=(L[23].y+L[24].y)/2;key=[sx+(hx-sx)*.38,Math.min(sy+(hy-sy)*.38,(sy+1)/2,.97)];}
+  else{const o=r.om,m=o.m;let x0=9,x1=-9,y0=9,y1=-9,sx=0,sy=0,s=0;for(let v=0;v<m.h;v+=2)for(let u=0;u<m.w;u+=2)if(m.a[v*m.w+u]>.5){const X=(o.x+u/m.w*o.S)/sh,Y=(o.y+v/m.h*o.S)/sh;x0=Math.min(x0,X);x1=Math.max(x1,X);y0=Math.min(y0,Y);y1=Math.max(y1,Y);sx+=X;sy+=Y;s++;}const S=Math.max(x1-x0,y1-y0)*1.5;bx={x:(x0+x1)/2-S/2,y:(y0+y1)/2-S/2,S};key=[sx/s,sy/s];}
+  // 撮ったままの大きさの絵から切り出す（cut には、このあと切り出した絵が残っている）
+  const rt=hi.rt,w=rt.w,h=rt.h,px=new Uint8Array(w*h*4);gl.bindFramebuffer(gl.FRAMEBUFFER,rt.f);gl.readPixels(0,0,w,h,gl.RGBA,gl.UNSIGNED_BYTE,px);const c=document.createElement('canvas');c.width=w;c.height=h;const im=new ImageData(w,h);for(let y=0;y<h;y++)im.data.set(px.subarray((h-1-y)*w*4,(h-y)*w*4),y*w*4);c.getContext('2d').putImageData(im,0,0);
+  let m=segAt(c,ra,1,bx.x,bx.y,bx.S,key[0],key[1]);const m0=m;
+  if(m&&r.po){ // 持っている物や服の色で見落とさないように、腰と手もとからも聞いて平均する（人と重ならない答えは捨てる）
+    const L=r.po.L,q=(a,b)=>[(L[a].x+L[b].x)/2*ra,(L[a].y+L[b].y)/2,Math.min(L[a].v,L[b].v)],ex=[q(23,24),q(15,16),q(11,12)].filter(p=>p[2]>.5&&p[1]<.97&&p[0]>0&&p[0]<ra);const sum=Float32Array.from(m.a),top=Float32Array.from(m.a),n0=sum.reduce((a,b)=>a+(b>.5),0);let k=1;
+    for(const p of ex.slice(0,2)){const e=segAt(c,ra,1,bx.x,bx.y,bx.S,p[0],p[1]);if(!e||e.a.length!==sum.length)continue;let i=0,n=0;for(let j=0;j<sum.length;j++){if(e.a[j]>.5){n++;if(m0.a[j]>.5)i++;}}if(i<n0*.75||n>n0*1.6)continue;for(let j=0;j<sum.length;j++){sum[j]+=e.a[j];if(e.a[j]>top[j])top[j]=e.a[j];}k++;}
+    const pm=r.po.m;m={a:sum.map((v,j)=>{const a=clamp(v/k*1.25,0,1);if(a>.95||top[j]<.15||!pm)return a;const X=(bx.x+(j%m.w+.5)/m.w*bx.S)/ra,Y=bx.y+((j/m.w|0)+.5)/m.h*bx.S,p=X>0&&Y>0&&X<1&&Y<1?bil(pm,X*pm.w-.5,Y*pm.h-.5):0;return Math.max(a,clamp((p-.72)*5,0,1)*Math.min(1,top[j]*1.7));}),w:m.w,h:m.h};} /* 腕のように、どれか1つでも見つけていて体の点の側も人だと言う所は、人にする */
+ const pm=r.po&&r.po.m,asPose=()=>{const N=256,a=new Float32Array(N*N);for(let j=0;j<N;j++)for(let i=0;i<N;i++){const X=(bx.x+(i+.5)/N*bx.S)/ra,Y=bx.y+(j+.5)/N*bx.S;a[j*N+i]=X>0&&Y>0&&X<1&&Y<1?bil(pm,X*pm.w-.5,Y*pm.h-.5):0;}return{a,w:N,h:N};};
+  if(pm){const q=asPose();if(m){let i=0,p=0,k=0;for(let v=0;v<256;v+=2)for(let u=0;u<256;u+=2){const A=q.a[v*256+u]>.7,B=m.a[(v*m.h/256|0)*m.w+(u*m.w/256|0)]>.5;if(A)p++;if(B)k++;if(A&&B)i++;}if(i<p*.62||k>p*2.6)m=null;}if(!m)m=q;}
+  if(!m)throw bad('切り抜きができませんでした。もう一度撮ってください。');c.width=c.height=1;return{m:(m=biggest(m)),fine:edge(m,cg.getImageData(0,0,512,512).data),x:bx.x,y:bx.y,S:bx.S};}
+/* 輪郭を絵に合わせる：はっきり内・外と分かる所の色を近くから集め、あいだの点がどちらの色に近いかで決める */
+function edge(m,px){const w=m.w,h=m.h,n=w*h,F=new Float32Array(n),B=new Float32Array(n),fs=[0,1,2].map(()=>new Float32Array(n)),bs=[0,1,2].map(()=>new Float32Array(n)),t=new Float32Array(n),s=box(m.a,w,h,1),q=512/w,R=Math.max(3,Math.round(w/64));
+  for(let i=0;i<n;i++){const y=i/w|0,x=i%w,j=((y*q|0)*512+(x*q|0))*4;F[i]=s[i]>.93?1:0;B[i]=s[i]<.07?1:0;for(let c=0;c<3;c++){fs[c][i]=px[j+c]*F[i];bs[c][i]=px[j+c]*B[i];}}
+  box(F,w,h,R,F,t);box(B,w,h,R,B,t);for(let c=0;c<3;c++){box(fs[c],w,h,R,fs[c],t);box(bs[c],w,h,R,bs[c],t);}
+  const o=new Float32Array(n);for(let i=0;i<n;i++){const a=s[i];if(a>=.93||a<=.07||F[i]<.004||B[i]<.004){o[i]=a;continue;}const y=i/w|0,x=i%w,j=((y*q|0)*512+(x*q|0))*4;let d=0,e=0;for(let c=0;c<3;c++){const f=fs[c][i]/F[i],b=bs[c][i]/B[i];d+=(px[j+c]-b)*(f-b);e+=(f-b)*(f-b);}const k=clamp(d/(e+1),0,1),u=clamp((e-2500)/9000,0,1)*.4;o[i]=a*(1-u)+k*u;}
+  const z=box(o,w,h,1);for(let i=0;i<n;i++)z[i]=clamp((z[i]-.42)/.36,0,1);return z;}
+/* いちばん大きなかたまりだけ残す（離れた所に出た小さな抜け残りを消す） */
+function biggest(m){const w=m.w,h=m.h,id=new Int32Array(w*h),st=[];let n=0,best=0,bs=0;for(let i=0;i<w*h;i++){if(id[i]||m.a[i]<=.3)continue;n++;let c=0;st.push(i);id[i]=n;while(st.length){const j=st.pop();c++;const x=j%w;for(const k of[x?j-1:-1,x<w-1?j+1:-1,j-w,j+w])if(k>=0&&k<w*h&&!id[k]&&m.a[k]>.3){id[k]=n;st.push(k);}}if(c>bs){bs=c;best=n;}}const a=new Float32Array(w*h);for(let i=0;i<w*h;i++)a[i]=m.a[i]>.3&&id[i]!==best?0:m.a[i];return{w,h,a};}
+
+/* ── 揺れる ── */
+const span=()=>{const s=show,h=s.M/2*set.amp,mid=clamp(s.u0,h,Math.max(h,s.M-h));return[mid,h];};
+const phaseOf=u=>{if(show.loop)return u/show.M*Math.PI*2;const[m,h]=span();return Math.asin(clamp((u-m)/Math.max(h,1e-6),-1,1));};
+const posOf=(ph,amp)=>{const s=show;if(s.loop)return((ph/(Math.PI*2)*s.M)%s.M+s.M)%s.M;const[m,h]=span();return clamp(s.u0+(m+h*Math.sin(ph)-s.u0)*amp,0,s.M);};
+const period=()=>(show&&show.loop?CFG.loopSec:CFG.swingSec)/set.speed;
+let drag=null,vel=0;
+function playStep(dt){const s=show;let u;if(drag){u=drag.u;vel+=((u-(s.pu??u))/Math.max(dt,.008)-vel)*.35;}else{s.amp=Math.min(1,s.amp+dt/.9);s.ph+=dt*Math.PI*2/period();const v0=s.loop?ez(s.amp):1;if(s.loop&&s.amp<1)s.ph-=dt*Math.PI*2/period()*(1-v0);u=posOf(s.ph,ez(s.amp));let d=u-(s.pu??u);if(s.loop&&Math.abs(d)>s.M/2)d-=Math.sign(d)*s.M;vel=d/Math.max(dt,.004);}
+  s.pu=u;s.u=u;drawShow(u,vel);snd.sway(vel/s.M*period()/3,s.loop?Math.sin(s.ph):(u-s.M/2)/(s.M/2));}
+function drawShow(u,v){const s=show;let k=0;while(k<s.at.length-2&&s.at[k+1]<=u)k++;const L=s.at[k+1]-s.at[k],f=clamp((u-s.at[k])/L,0,1),n=s.plates.length,j=(k+1)%n;if(!rtMid)rtMid=mkRT(s.plates[0].w,s.plates[0].h,true);
+  pass(PM,rtMid,{uA:s.plates[k].t,uB:s.plates[j].t,uF:s.ft[k],uK:f});mips(rtMid.t);
+  pass(PY,null,{uP:rtMid.t,uF:s.ft[k],uS:s.person.t,uM:s.mt,uT:s.T,uCr:s.crop,uC:s.c,uR:(k=>k>1.35||k<.74?(k>1?[1,k]:[1/k,1]):k>1?[1/k,1]:[1,k])(s.OA/OA),uOA:s.OA,uRA:s.ra,uV:v/L*CFG.shutter*set.smear,uLens:CFG.lens,uW:s.wide,uFade:ez((now-s.born)/.8),uTm:now%64,uCut:1});}
+function drawCover(t,ia,mir,flip,dim){const q=ia>OA?[OA/ia,1]:[1,ia/OA];pass(PC,null,{uS:t,uQ:[q[0],q[1],mir?1:0,flip?1:0],uDim:dim,uTm:now%64});}
+/* はじめの画面。前のコマを少し残して、流れて見せる */
+let demoPh=0,demoOK=0;
+function drawDemo(dt){const k=Math.min(1,(OA<1?CFG.demo:CFG.demo*.8)/H),w=Math.max(2,Math.round(W*k)),h=Math.max(2,Math.round(H*k));if(!rtD[0]||rtD[0].w!==w){rmRT(rtD[0]);rmRT(rtD[1]);rtD=[0,1].map(()=>mkRT(w,h));rtN=0;rmRT(rtDr);rtDr=mkRT(w,h);}
+  demoPh+=dt*Math.PI*2/CFG.swingSec*.62;const a=.60*Math.sin(demoPh);pass(PD,rtDr,{uR:[w,h],uT:0,uA:a,uB:OA<1?-.085:-.02,uTm:now});const p=rtD[rtN&1],q=rtD[(rtN+1)&1];pass(PB,q,{uA:rtDr.t,uB:p.t,uK:rtN?.62:1});rtN++;pass(PB,null,{uA:q.t,uB:q.t,uK:1});demoOK++;}
+let rtDr=null;
+
+/* ── 音：うす暗い部屋の空気が、揺れに合わせて左右へ動くだけ ── */
+const snd={ac:null,init(){if(this.ac){this.ac.resume();return}const A=window.AudioContext||window.webkitAudioContext;if(!A)return;const ac=this.ac=new A();ac.resume();this.out=ac.createGain();this.out.gain.value=.9;const cp=ac.createDynamicsCompressor();this.out.connect(cp);cp.connect(ac.destination);if(ac.createMediaStreamDestination){this.rec=ac.createMediaStreamDestination();cp.connect(this.rec);}
+    const b=ac.createBuffer(1,ac.sampleRate*3,ac.sampleRate),d=b.getChannelData(0);let l=0;for(let i=0;i<d.length;i++){l=l*.985+(Math.random()*2-1)*.12;d[i]=l;}const s=ac.createBufferSource();s.buffer=b;s.loop=true;this.f=ac.createBiquadFilter();this.f.type='bandpass';this.f.Q.value=.7;this.f.frequency.value=260;this.g=ac.createGain();this.g.gain.value=0;this.p=ac.createStereoPanner?ac.createStereoPanner():null;s.connect(this.f);this.f.connect(this.g);if(this.p){this.g.connect(this.p);this.p.connect(this.out);}else this.g.connect(this.out);s.start();},
+  sway(v,p){if(!this.ac)return;const t=this.ac.currentTime,k=set.snd?Math.min(1,Math.abs(v)):0;this.g.gain.setTargetAtTime(k*.30,t,.09);this.f.frequency.setTargetAtTime(190+k*420,t,.10);if(this.p)this.p.pan.setTargetAtTime(clamp(p,-1,1)*.7,t,.08);},
+  hush(){if(this.ac)this.g.gain.setTargetAtTime(0,this.ac.currentTime,.12);},swell(){if(!this.ac||!set.snd)return;const ac=this.ac,t=ac.currentTime;[73.4,110].forEach((f,i)=>{const o=ac.createOscillator(),g=ac.createGain();o.type='sine';o.frequency.value=f;g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(.07/(1+i),t+.5);g.gain.exponentialRampToValueAtTime(.0004,t+2.6);o.connect(g);g.connect(this.out);o.start(t);o.stop(t+2.7);});}};
+
+/* ── 毎コマ ── */
+function frame(t){requestAnimationFrame(frame);const real=Math.min(.5,(t-last)/1000),dt=Math.min(.05,real);last=t;now+=dt;if(cv.width<4)return;
+  if((state==='live'||state==='cap')&&live&&vid.readyState>=2&&vid.videoWidth){gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,vtex);try{gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,vid);camVA=vid.videoWidth/vid.videoHeight;}catch(e){}}
+  if(state==='start')drawDemo(dt);else if(state==='live'||state==='cap'){if(state==='cap')capStep(Math.min(real,.2));if(state==='live'||state==='cap')drawCover(vtex,camVA,mirror&&!fileMode,true,0);}
+  if(state==='dev'){let r=raws[devI]||raws[0];if(r&&r.rt)devT=[r.rt.t,r.ra];else r=his[0];if(r&&r.rt)drawCover(r.rt.t,devT?devT[1]:.5625,false,false,1);}else if(state==='play'&&show)playStep(dt);
+  if(state!=='play')snd.hush();if(shotReq){shotReq=false;photo();}if(!fileMode)watch(real);hint();}
+let camVA=.75;
+function note(t,s=4){noteS=t;noteT=now+s;}let noteS='';
+function hint(){let t='';if(now<noteT)t=noteS;else if(state==='live')t=facing==='user'?'自分を真ん中に。ボタンを押したら\n腕をのばして、横へゆっくりまわす':'人を真ん中に。ボタンを押したら\nまわりを、横へゆっくり歩く';else if(state==='cap')t=fileMode?'動画を読んでいます…':'そのまま、ゆっくり横へ';
+  else if(state==='dev')t=devP<0?`準備をしています… ${Math.min(99,-devP-1)}%`:`現像しています… ${Math.round(devP*100)}%`;else if(state==='play'&&now-hintAt<5&&!recorder)t='横になぞると、自分で動かせます';
+  if($('hint').textContent!==t)$('hint').textContent=t;}
+function ui(){const l=state==='live',c=state==='cap',p=state==='play';$('start').hidden=state!=='start';$('hint').hidden=state==='start';$('bar').hidden=state==='start'||state==='dev';$('go').hidden=!(l||c);$('go').classList.toggle('on',c);$('go').setAttribute('aria-label',c?'ここで止める':'撮りはじめる');$('rec').hidden=!p;$('rec').style.visibility=canRec?'':'hidden';$('flip').hidden=!l||fileMode;$('retry').hidden=!p;$('gear').hidden=!p;$('shot').hidden=!p;$('quit').hidden=state!=='dev';if(!p)$('sheet').hidden=true;}
+function toLive(msg){job++;if(state==='cap')cap=null;freeRaws();dropShow();if(fileMode){fileMode=false;vid.removeAttribute('src');vid.load();if(cam){vid.srcObject=cam;vid.play().catch(()=>{});}}
+  if(!cam){state='start';live=false;ui();$('msg').textContent=msg||'';return;}live=true;state='live';ui();if(msg)note(msg,7);}
+/* ───────── カメラ・写真・動画 ───────── */
+const why=e=>e&&(e.message||e.name)||String(e), halt=s=>s&&s.getTracks().forEach(t=>t.stop());
+const lives=s=>!!s&&s.getVideoTracks().some(t=>t.readyState==='live'), flows=s=>lives(s)&&s.getVideoTracks().some(t=>t.readyState==='live'&&!t.muted);
+// 応答のない要求でボタンが押せないままにならないように。遅れて届いたものは late で片付ける
+const limit=(p,ms,late)=>new Promise((ok,ng)=>{let over=false;const t=setTimeout(()=>{over=true;ng(new Error('応答がありません'))},ms);
+  Promise.resolve(p).then(v=>{if(over){late&&late(v);return}clearTimeout(t);ok(v)},e=>{clearTimeout(t);ng(e)});});
+async function askCam(f,ms){
+  if(!navigator.mediaDevices?.getUserMedia)throw new Error('getUserMedia is unavailable');
+  const q=navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:f},width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30}}});
+  return ms?limit(q,ms,halt):q;}
+// 映像が本当に届くまで待つ（play() の成功だけでは映っているとは限らない）
+async function showCam(s,tries=3){let err=null;vid.srcObject=s;
+  for(let i=0;i<tries;i++){if(i)await new Promise(r=>setTimeout(r,300));
+    err=null;try{await limit(vid.play(),4000)}catch(e){err=e}
+    for(let t0=performance.now(),c0=-1;performance.now()-t0<(err?400:2500);){
+      if(!vid.paused&&vid.readyState>=2&&vid.videoWidth){if(c0<0)c0=vid.currentTime;if(flows(s)||(lives(s)&&vid.currentTime>c0+.04))return;}
+      await new Promise(r=>setTimeout(r,50));}}
+  throw Object.assign(new Error(err?why(err):'映像が届きません'),{noPicture:true});}
+let cam=null,pics=0,picAt=0;
+if(vid.requestVideoFrameCallback){const f=()=>{pics++;picAt=performance.now();vid.requestVideoFrameCallback(f)};vid.requestVideoFrameCallback(f);}
+function adopt(s,f){cam=s;facing=f;mirror=f==='user';live=true;stall=pics=0;$('re').hidden=true;}
+async function openCam(f){const s=await askCam(f);try{await showCam(s)}catch(e){halt(s);vid.srcObject=null;throw e}adopt(s,f);}
+/* 切り替え、またはつなぎ直し（f が今と同じとき）。新しいカメラが映るまで元のカメラを離さない。だめなら元に戻す */
+async function changeCam(f){
+  if(switching||fileMode)return;switching=true;$('flip').disabled=$('re').disabled=$('go').disabled=true;const old=cam,was=facing;vid.srcObject=null;
+  try{
+    let s;try{s=await askCam(f,15000)}catch(e){if(!old||!/^(NotReadable|Abort|TrackStart)/.test(e&&e.name))throw e;halt(old);s=await askCam(f,15000);} // 一度に一台しか開けない機種
+    try{await showCam(s)}catch(e){halt(s);throw e}
+    halt(old);adopt(s,f);
+  }catch(e){
+    let back=null;if(flows(old))try{await showCam(old,1);back=old}catch(_){}
+    if(!back){halt(old);try{const s=await askCam(was,15000);try{await showCam(s);back=s}catch(_){halt(s)}}catch(_){}}
+    if(back)adopt(back,was);else{cam=null;vid.srcObject=null;$('re').hidden=false;}
+    note(f!==was?'カメラを切り替えられませんでした：'+why(e)+(back?'\n元のカメラのまま続けます。':''):'カメラにつなげませんでした：'+why(e),6);
+  }finally{switching=false;$('flip').disabled=$('re').disabled=$('go').disabled=false;}
+}
+// 使っている途中で映像が止まったら知らせる（コマの通知が来ない機種では、カメラが切れたときだけ）
+function watch(real){if((state!=='live'&&state!=='cap')||!live||switching||!cam)return;const off=!lives(cam)||(pics>20&&performance.now()-picAt>2000);
+  if(!off){if(stall>5)$('re').hidden=true;stall=0;return}const s0=stall;stall+=real;if(s0<=5&&stall>5){$('re').hidden=false;note('カメラの映像が止まっています。');}}
+async function go(f){const all=[$('goF'),$('goB'),$('pick')];all.forEach(b=>b.disabled=true);try{snd.init()}catch(e){console.warn(e)}$('msg').textContent='カメラを開いています…';
+  try{await openCam(f);state='live';ui();load().catch(()=>{});}
+  catch(e){console.warn(e);live=false;$('msg').textContent=e.noPicture?'カメラの映像を再生できませんでした：'+why(e)+'\nもう一度ボタンを押してください。':
+    'カメラを起動できませんでした：'+why(e)+'\nHTTPS または localhost で開き、カメラの使用を許可してください。';}
+  all.forEach(b=>b.disabled=false);}
+let file=null,url='';
+const canRec=!!(window.MediaRecorder&&cv.captureStream);
+function showOut(blob,ext,type){file=new File([blob],'mawari_'+Date.now()+'.'+ext,{type});url=URL.createObjectURL(file);const v=ext!=='png';$('play').hidden=!v;$('pic').hidden=v;
+  if(v){$('play').src=url;$('play').play().catch(()=>{});}else $('pic').src=url;$('out').hidden=false;}
+/* 写真：描いた直後の絵を画像にして、できてから見せる */
+let shooting=0;
+$('shot').onclick=()=>{if(!shooting&&$('out').hidden){shooting=performance.now();shotReq=true;}};
+function photo(){const id=shooting,end=t=>{if(shooting!==id)return false;clearTimeout(slow);shooting=0;t&&note(t);return true;},bad='画像を作れませんでした。もう一度押してください。',slow=setTimeout(()=>end(bad),10000);
+  try{cv.toBlob(b=>{if(!b||!b.size){end(bad);return}if(end())showOut(b,'png','image/png');},'image/png')}catch(e){end(bad)}}
+/* 録画：止めた・途中で切れた・返事がない、どの終わり方でも finish を一度だけ通る */
+$('rec').onclick=()=>{ if(recorder){recorder.end();return}
+  let st=null,mr=null,err=null,done=false,timer=0;const chunks=[],b=$('rec');
+  const mime=['video/mp4;codecs=avc1.42E01E,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm'].find(m=>MediaRecorder.isTypeSupported(m));
+  const finish=()=>{if(done)return;done=true;clearTimeout(timer);const ty=(mr.mimeType||mime||'video/mp4').split(';')[0];recorder=null;b.disabled=false;b.classList.remove('on');b.setAttribute('aria-label','録画');st.getTracks().forEach(t=>t.stop());resize();
+    const blob=new Blob(chunks,{type:ty});if(blob.size){showOut(blob,ty.includes('mp4')?'mp4':'webm',ty);if(err)note('録画が途中で止まりました。そこまでの動画です。',8);}
+    else note('録画できませんでした'+(err?'：'+why(err):'')+'\nもう一度ためしてください。',6);};
+  const stop=ms=>{b.disabled=true;clearTimeout(timer);timer=setTimeout(finish,ms);try{if(mr.state!=='inactive')mr.stop()}catch(e){err=err||e;finish()}};
+  try{st=cv.captureStream(30);if(snd.rec)snd.rec.stream.getAudioTracks().forEach(t=>st.addTrack(t.clone()));
+    mr=new MediaRecorder(st,mime?{mimeType:mime,videoBitsPerSecond:9e6}:{videoBitsPerSecond:9e6});
+    mr.ondataavailable=e=>{if(e.data&&e.data.size&&!done)chunks.push(e.data)};mr.onstop=finish;mr.onerror=e=>{err=e&&e.error||new Error('録画が止まりました');stop(2500)};mr.start(500);
+  }catch(e){done=true;if(st)st.getTracks().forEach(t=>t.stop());note('録画を開始できませんでした：'+why(e)+'\nもう一度ためしてください。',5);return}
+  const secs=period()*Math.max(1,Math.ceil(4.6/period()));recorder={end:()=>stop(8000)};b.classList.add('on');b.setAttribute('aria-label','録画を止める');note('くり返しの切れ目がきれいにつながる長さで、自動で止まります。',3);setTimeout(()=>{if(recorder&&mr.state!=='inactive')recorder.end();},secs*1000+60);};
+$('again').onclick=()=>{$('play').pause();const u=url;setTimeout(()=>URL.revokeObjectURL(u),60000);$('play').removeAttribute('src');$('pic').removeAttribute('src');$('out').hidden=true;};
+$('save').onclick=async()=>{ if(navigator.canShare?.({files:[file]})){try{await navigator.share({files:[file]});return}catch(e){if(e.name==='AbortError')return}}
+  const a=document.createElement('a');a.href=url;a.download=file.name;document.body.append(a);a.click();setTimeout(()=>a.remove(),4000);};
+
+
+$('goF').onclick=()=>go('user');$('goB').onclick=()=>go('environment');$('flip').onclick=()=>changeCam(facing==='user'?'environment':'user');$('re').onclick=()=>changeCam(facing);
+$('go').onclick=()=>{snd.ac?.resume();if(state==='cap')endCap();else startCap();};
+$('retry').onclick=()=>{if(!recorder)toLive('');};$('quit').onclick=()=>toLive('');
+/* とってあった動画から作る */
+$('pick').onclick=()=>{try{snd.init()}catch(e){}$('file').value='';$('file').click();};
+$('file').onchange=async()=>{const f=$('file').files[0];if(!f)return;const u=URL.createObjectURL(f);$('pick').disabled=true;$('msg').textContent='動画を開いています…';load().catch(()=>{});
+  try{fileMode=true;vid.srcObject=null;vid.src=u;vid.loop=false;await limit(new Promise((ok,ng)=>{vid.onloadeddata=ok;vid.onerror=()=>ng(new Error('この動画は読めません'));vid.load();}),12000);vid.currentTime=0;await limit(vid.play(),6000);
+    freeRaws();job++;live=true;pics=0;cap={t:0,n:0,vt:-1,pic:-1,dur:clamp(vid.duration||3,1,6)};state='cap';$('msg').textContent='';ui();}
+  catch(e){console.warn(e);fileMode=false;live=false;vid.removeAttribute('src');vid.load();$('msg').textContent='動画を開けませんでした：'+why(e);}
+  vid.onerror=null;$('pick').disabled=false;setTimeout(()=>URL.revokeObjectURL(u),120000);};
+/* 調整 */
+$('gear').onclick=()=>{const h=$('sheet').hidden=!$('sheet').hidden;$('gear').setAttribute('aria-expanded',!h);};
+for(const[id,k]of[['sp','speed'],['am','amp'],['sm','smear']])$(id).oninput=()=>{const u=show&&show.u;set[k]=+$(id).value;if(show&&k==='amp'&&u!=null)show.ph=phaseOf(u);};
+$('au').onchange=()=>{set.snd=$('au').checked;};
+/* 横になぞって、自分で動かす */
+cv.addEventListener('pointerdown',e=>{if(state!=='play'||!show)return;$('sheet').hidden=true;snd.ac?.resume();drag={x:e.clientX,u0:show.u||0,u:show.u||0};vel=0;hintAt=-99;try{cv.setPointerCapture(e.pointerId)}catch(_){}});
+cv.addEventListener('pointermove',e=>{if(!drag||!show)return;const u=drag.u0-(e.clientX-drag.x)/innerWidth*show.M*1.15;drag.u=show.loop?((u%show.M)+show.M)%show.M:clamp(u,0,show.M);});
+const drop=()=>{if(!drag||!show){drag=null;return;}const u=drag.u;drag=null;show.amp=1;show.ph=phaseOf(u);if(!show.loop&&vel<0)show.ph=Math.PI-show.ph;};
+cv.addEventListener('pointerup',drop);cv.addEventListener('pointercancel',drop);
+
+addEventListener('resize',resize);
+document.addEventListener('visibilitychange',()=>{if(document.hidden){if(recorder)recorder.end();if(state==='cap'&&!fileMode)toLive('');}else{snd.ac?.resume();if(live&&!fileMode)vid.play().catch(()=>{});last=performance.now();}});
+cv.addEventListener('webglcontextlost',e=>e.preventDefault());cv.addEventListener('webglcontextrestored',()=>location.reload()); // アプリの裏で画面の中身が捨てられたら、最初からやり直す
+resize();ui();requestAnimationFrame(frame);
+if(location.hash==='#test')window.__m={get state(){return state},get show(){return show},get raws(){return raws.length},set,get demo(){return demoOK},get pct(){return loadPct},get rec(){return !!recorder},cam:()=>({switching,facing,re:!$('re').hidden,flipOff:$('flip').disabled}),
+  plate(k){state='hold';pass(PB,null,{uA:show.plates[k].t,uB:show.plates[k].t,uK:1});},
+  async feed(cs,mir){freeRaws();live=true;for(const c of cs)grab(c,c.width,c.height,mir,0);state='dev';return develop();},at(ph,v=0){show.amp=1;show.born=-9;state='hold';const u=show.loop?ph*show.M:posOf(ph*Math.PI*2,1);drawShow(u,v*show.M/period()*3);return u;}};
+</script>
+</body>
+</html>
