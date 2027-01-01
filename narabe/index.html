@@ -13,7 +13,7 @@
 
   親機：作品を「2 台ぶんの広さの iframe」で動かし、自分の側だけを見せる。相手の側は切り出して WebRTC で送る。
   子機：届いた映像を表示するだけ（カメラもマイクも使わない）。
-  合図：PeerServer（0.peerjs.com）は接続相手の情報を渡すだけ。映像は必ず 2 台の直接通信（TURN は使わない）。
+  合図：公開の中継 3 つ（PeerServer と MQTT 2 つ）へ、QR の鍵で暗号化した接続情報だけを流す。映像は必ず 2 台の直接通信（TURN は使わない）。
   遅れ：送る絵の下端に通し番号を白黒の升目で焼き込み、子機が読み返す。親機はその遅れぶん自分の表示も遅らせて継ぎ目を合わせる。
 -->
 <style>
@@ -45,6 +45,7 @@ p{margin:0;max-width:21em}.sub{color:var(--dim);font-size:12px}
 #join{background:rgba(0,0,0,.72)}
 #qr{background:#fff;padding:14px;border-radius:6px;width:232px;height:232px}
 #qr svg{display:block;width:100%;height:100%}
+.diag{font:10px/1.6 ui-monospace,Menlo,monospace;color:#8d887d;max-width:none}
 .line{border:1px solid #6b665a;border-radius:99px;padding:9px 22px;font-size:13px}
 #ui{position:fixed;z-index:8;left:0;right:0;bottom:0;padding:14px 14px calc(env(safe-area-inset-bottom) + 14px);
   display:flex;flex-direction:column;gap:12px;background:rgba(0,0,0,.66)}
@@ -80,6 +81,7 @@ input[type=range]{width:100%;accent-color:var(--amber);height:28px;margin:0}
   <p>もう1台のカメラで読みとって、<br><span id="sideText"></span>に置いてください。</p>
   <div id="qr"></div>
   <p class="sub" id="jst"></p>
+  <p class="diag" id="diag"></p>
   <button class="line" id="solo">1台のまま見る</button>
 </div>
 
@@ -97,7 +99,9 @@ input[type=range]{width:100%;accent-color:var(--amber);height:28px;margin:0}
   <div class="sign"><i></i><i></i></div>
   <p id="wtext">つないでいます…</p>
   <p class="sub" id="wsub"></p>
-  <button class="line" id="wretry" hidden>もう一度つなぐ</button>
+  <button class="line" id="wcam" hidden>カメラを許可してつなぐ</button>
+  <button class="line" id="wretry" hidden>最初からやり直す</button>
+  <p class="diag" id="wdiag"></p>
 </div>
 
 <div id="meter" hidden></div>
@@ -119,7 +123,8 @@ const DPR = 1.5, FPS = 30, STRIP = 16, CELLS = 14;
 const rid = n => Array.from(crypto.getRandomValues(new Uint8Array(n)), b => 'abcdefghjkmnpqrstuvwxyz23456789'[b % 31]).join('');
 const even = x => Math.max(2, Math.round(x / 2) * 2);
 const wsz = () => ({ w:innerWidth, h:innerHeight });
-const joinId = new URLSearchParams(location.search).get('j');
+const joinId = new URLSearchParams(location.search).get('j'), joinKey = location.hash.slice(1);
+const esc = e => (e && (e.message || e.name)) || String(e);
 
 /* ---------- 画面を眠らせない ---------- */
 let lock = null;
@@ -127,31 +132,90 @@ async function awake(){ try{ if (navigator.wakeLock && (!lock || lock.released))
 document.addEventListener('visibilitychange', () => { if (!document.hidden) awake(); });
 addEventListener('click', awake, true);
 
-/* ---------- 合図（PeerServer の中継だけを使う） ---------- */
-function signal(id, onmsg, onstate){
-  const token = rid(10); let ws = null, dead = false, beat = 0;
-  const open = () => {
-    if (dead) return;
-    ws = new WebSocket('wss://0.peerjs.com/peerjs?key=peerjs&id=' + id + '&token=' + token + '&version=1.5.5');
-    ws.onmessage = e => {
-      let m; try{ m = JSON.parse(e.data); }catch(_){ return; }
-      if (m.type === 'OPEN') onstate(true);
-      else if (m.src && m.payload && typeof m.payload === 'object') onmsg(m.src, m.payload);
+/* ---------- 合図：3 つの公開中継へ同時に流し、先に届いたものを使う。中身は QR の中の鍵で暗号化する ---------- */
+const RELAYS = [
+  ['P', null],
+  ['E', 'wss://broker.emqx.io:8084/mqtt'],
+  ['H', 'wss://broker.hivemq.com:8884/mqtt'],
+];
+const b64 = { enc:u => btoa(Array.from(u, c => String.fromCharCode(c)).join('')), dec:t => Uint8Array.from(atob(t), c => c.charCodeAt(0)) };
+const TE = new TextEncoder(), TD = new TextDecoder();
+function signal(me, secret, onmsg, onstate){
+  const up = {}, outs = [], seen = new Set();
+  const key = crypto.subtle.digest('SHA-256', TE.encode(secret)).then(h => crypto.subtle.importKey('raw', h, 'AES-GCM', false, ['encrypt', 'decrypt']));
+  const set = (n, v) => { if (up[n] !== v){ up[n] = v; onstate(RELAYS.some(r => up[r[0]]), RELAYS.map(r => r[0] + (up[r[0]] ? '○' : '×')).join(' ')); } };
+  async function take(t){
+    try{
+      const u = b64.dec(t), p = await crypto.subtle.decrypt({ name:'AES-GCM', iv:u.slice(0, 12) }, await key, u.slice(12));
+      const m = JSON.parse(TD.decode(p));
+      if (m.to !== me || seen.has(m.id)) return;
+      seen.add(m.id); onmsg(m.from, m.p);
+    }catch(e){}
+  }
+  RELAYS.forEach(([name, url]) => {
+    const token = rid(10); let ws = null, beat = 0, wait = 1500;
+    const open = () => {
+      const q = url ? mqtt(url, me, take, v => set(name, v)) : peer(me, token, take, v => set(name, v));
+      ws = q.ws; outs[name] = q.send;
+      const slow = setTimeout(() => { if (ws.readyState !== 1) ws.close(); }, 12000);
+      q.ws.addEventListener('open', () => { clearTimeout(slow); beat = setInterval(q.beat, 5000); wait = 1500; });
+      q.ws.addEventListener('close', () => { clearTimeout(slow); clearInterval(beat); set(name, false); setTimeout(open, wait); wait = Math.min(wait * 1.6, 15000); });
     };
-    ws.onclose = () => { clearInterval(beat); onstate(false); if (!dead) setTimeout(open, 2000); };
-    ws.onopen = () => { beat = setInterval(() => raw({ type:'HEARTBEAT' }), 5000); };
+    try{ open(); }catch(e){ set(name, false); }
+  });
+  return { send:async (to, p) => {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const c = new Uint8Array(await crypto.subtle.encrypt({ name:'AES-GCM', iv }, await key, TE.encode(JSON.stringify({ to, from:me, id:rid(12), p }))));
+    const u = new Uint8Array(12 + c.length); u.set(iv); u.set(c, 12);
+    const t = b64.enc(u); for (const r of RELAYS) if (up[r[0]]) try{ outs[r[0]](to, t); }catch(e){}
+  } };
+}
+function peer(me, token, take, set){
+  const ws = new WebSocket('wss://0.peerjs.com/peerjs?key=peerjs&id=' + me + '&token=' + token + '&version=1.5.5');
+  const raw = o => { if (ws.readyState === 1) ws.send(JSON.stringify(o)); };
+  ws.onmessage = e => { let m; try{ m = JSON.parse(e.data); }catch(_){ return; } if (m.type === 'OPEN') set(true); else if (m.payload && typeof m.payload.x === 'string') take(m.payload.x); };
+  return { ws, beat:() => raw({ type:'HEARTBEAT' }), send:(dst, x) => raw({ type:'CANDIDATE', dst, payload:{ x } }) };
+}
+/* MQTT 3.1.1 のうち、つなぐ・受け取る・送る（QoS 0）だけ */
+function mqtt(url, me, take, set){
+  const ws = new WebSocket(url, 'mqtt'); ws.binaryType = 'arraybuffer';
+  const str = t => { const b = TE.encode(t); return [b.length >> 8, b.length & 255, ...b]; };
+  const pkt = (h, body) => { const l = []; let n = body.length; do{ let d = n % 128; n = n / 128 | 0; if (n) d |= 128; l.push(d); }while (n); if (ws.readyState === 1) ws.send(new Uint8Array([h, ...l, ...body])); };
+  const topic = id => 'narabe/v1/' + id;
+  let buf = new Uint8Array(0);
+  ws.onopen = () => pkt(0x10, [...str('MQTT'), 4, 2, 0, 60, ...str('n' + rid(16))]);
+  ws.onmessage = e => {
+    const a = new Uint8Array(e.data), j = new Uint8Array(buf.length + a.length); j.set(buf); j.set(a, buf.length); buf = j;
+    for (;;){
+      let n = 0, k = 1, mul = 1, d;
+      do{ if (k >= buf.length) return; d = buf[k++]; n += (d & 127) * mul; mul *= 128; }while (d & 128);
+      if (buf.length < k + n) return;
+      const h = buf[0] >> 4, b = buf.slice(k, k + n); buf = buf.slice(k + n);
+      if (h === 2){ if (b[1] === 0) pkt(0x82, [0, 1, ...str(topic(me)), 0]); else ws.close(); }
+      else if (h === 9) set(b[2] !== 128);
+      else if (h === 3) take(TD.decode(b.slice(2 + (b[0] << 8 | b[1]))));
+    }
   };
-  const raw = o => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); };
-  open();
-  return { send:(dst, payload) => raw({ type:payload.k === 'offer' ? 'OFFER' : payload.k === 'answer' ? 'ANSWER' : 'CANDIDATE', dst, payload }) };
+  return { ws, beat:() => pkt(0xC0, []), send:(to, x) => pkt(0x30, [...str(topic(to)), ...TE.encode(x)]) };
 }
-const RTC = { iceServers:[{ urls:'stun:stun.l.google.com:19302' }] };   // TURN は入れない＝映像は必ず直接
-/* ICE の候補は remoteDescription より先に届くことがあるので溜める */
-function iceIn(pc){
-  const q = [];
-  return { add:c => { if (pc.remoteDescription) pc.addIceCandidate(c).catch(() => {}); else q.push(c); },
-           flush:() => { q.splice(0).forEach(c => pc.addIceCandidate(c).catch(() => {})); } };
+
+/* ---------- 2 台の直接通信（TURN は入れない＝映像はどこにも中継されない） ---------- */
+const RTC = { iceServers:[{ urls:['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }] };
+const ctype = c => { const m = / typ (\w+)/.exec(c.candidate || ''), a = (c.candidate || '').split(' ')[4] || ''; return { t:m ? m[1] : '', a, k:/\.local$/.test(a) ? 'm' : m ? m[1][0] : '' }; };
+/* 候補は SDP より先に届くことも、二度届くこともある */
+function newLink(peerId, sid, send){
+  const pc = new RTCPeerConnection(RTC), L = { peer:peerId, sid, pc, born:performance.now(), seen:0, mine:[], theirs:[], keys:new Set(), q:[] };
+  pc.onicecandidate = e => { if (e.candidate && e.candidate.candidate){ const c = e.candidate.toJSON(); L.mine.push(c); send({ k:'ice', sid, c:[c] }); } };
+  L.add = list => { for (const c of list || []){ if (!c || typeof c.candidate !== 'string' || L.keys.has(c.candidate)) continue; L.keys.add(c.candidate); L.theirs.push(c); L.q.push(c); } L.flush(); };
+  L.flush = () => { if (pc.remoteDescription) L.q.splice(0).forEach(c => pc.addIceCandidate(c).catch(() => {})); };
+  const sum = l => { const o = {}; l.forEach(c => { const k = ctype(c).k; if (k) o[k] = (o[k] || 0) + 1; }); return Object.keys(o).sort().map(k => k + o[k]).join('') || '-'; };
+  L.text = () => sum(L.mine) + '→' + sum(L.theirs) + ' ' + pc.iceConnectionState;
+  /* 外から見た IPv4 が違えば、たぶん別々の回線にいる */
+  const ext = l => l.map(ctype).filter(c => c.t === 'srflx' && /^\d+\./.test(c.a)).map(c => c.a);
+  L.apart = () => { const a = ext(L.mine), b = ext(L.theirs); return a.length > 0 && b.length > 0 && !a.some(x => b.includes(x)); };
+  return L;
 }
+const APART = '2台が別々の回線につながっているようです。片方のテザリング（または同じWi‑Fi）に入れて、やり直してください。';
 
 /* ======================= 親機 ======================= */
 function host(){
@@ -161,7 +225,7 @@ function host(){
   const save = () => { try{ localStorage.setItem(KEY, JSON.stringify(S)); }catch(e){} };
   let work = null, frame = null, fw = null, fd = null, src = null, G = null;
   let link = null, on = false, solo = false, sig = null, sigUp = false, kid = { w:innerWidth, h:innerHeight };
-  const id = 'narabe-' + rid(18);
+  const id = 'narabe-' + rid(18), secret = rid(24); let codes = '';
 
   $('pick').hidden = false;
   for (const w of WORKS){
@@ -199,7 +263,7 @@ function host(){
     fd.getElementById('mode').click();
     $('pick').hidden = true; $('cover').hidden = false;
     buildUI(); layout(); awake();
-    sig = signal(id, onSig, up => { sigUp = up; joinText(); });
+    sig = signal(id, secret, onSig, (up, c) => { sigUp = up; codes = c; joinText(); });
     makeQR(); showJoin(true);
     requestAnimationFrame(loop);
   }
@@ -266,21 +330,25 @@ function host(){
 
   /* ---------- つなぐ ---------- */
   function onSig(from, m){
+    if (!m) return;
     if (m.k === 'hello'){
-      if (link && link.peer === from && performance.now() - link.born < 9000) return;
-      if (link && link.peer !== from && on && performance.now() - link.seen < 4000) { sig.send(from, { k:'busy' }); return; }
+      const now = performance.now();
+      if (link && link.peer === from && link.try === m.try){ if (!on && link.offer) offer(link); return; }   // 届いていないかもしれないので送り直す
+      if (link && link.peer !== from && on && now - link.seen < 4000){ sig.send(from, { k:'busy' }); return; }
       if (m.w > 0 && m.h > 0) kid = { w:Math.min(m.w, 1400), h:Math.min(m.h, 1400) };
-      call(from);
+      call(from, m.try);
     }
-    else if (link && from === link.peer){
-      if (m.k === 'answer') link.pc.setRemoteDescription(m.sdp).then(link.ice.flush).catch(fail);
-      else if (m.k === 'ice' && m.c) link.ice.add(m.c);
+    else if (link && from === link.peer && m.sid === link.sid){
+      const L = link;
+      if (m.k === 'answer' && L.pc.signalingState === 'have-local-offer' && !L.got){ L.got = true; L.pc.setRemoteDescription(m.sdp).then(L.flush).catch(fail); }
+      L.add(m.ice || m.c);
     }
   }
-  function fail(e){ $('jst').textContent = 'つなげませんでした：' + ((e && e.message) || e); }
-  async function call(peer){
+  const offer = L => sig.send(L.peer, { k:'offer', sid:L.sid, sdp:L.offer, ice:L.mine });
+  function fail(e){ $('jst').textContent = 'つなげませんでした：' + esc(e); }
+  async function call(peer, attempt){
     drop();
-    const pc = new RTCPeerConnection(RTC), L = link = { peer, pc, ice:iceIn(pc), born:performance.now(), seen:0 };
+    const L = link = newLink(peer, rid(8), p => sig.send(peer, p)), pc = L.pc; L.try = attempt;
     on = true; layout(); on = false;                      // 先に切り出しの大きさを決めてから流す
     cx.fillStyle = '#000'; cx.fillRect(0, 0, crop.width, crop.height);
     const ms = L.ms = crop.captureStream(FPS), tr = ms.getVideoTracks()[0];
@@ -297,17 +365,16 @@ function host(){
     };
     dc.onclose = () => { if (link === L) lost(); };
     pc.onconnectionstatechange = () => { if (link === L && pc.connectionState === 'failed') lost(); };
-    pc.onicecandidate = e => { if (e.candidate) sig.send(peer, { k:'ice', c:e.candidate.toJSON() }); };
-    $('jst').textContent = '見つけました。つないでいます…';
+    joinText();
     try{
       await pc.setLocalDescription(await pc.createOffer());
-      sig.send(peer, { k:'offer', sdp:{ type:pc.localDescription.type, sdp:pc.localDescription.sdp } });
+      L.offer = { type:pc.localDescription.type, sdp:pc.localDescription.sdp }; offer(L);
       const P = snd.getParameters();
       if (P.encodings && P.encodings[0]){ P.encodings[0].maxBitrate = 8e6; P.encodings[0].maxFramerate = FPS; P.degradationPreference = 'balanced'; await snd.setParameters(P).catch(() => {}); }
     }catch(e){ fail(e); }
   }
   function drop(){ const L = link; link = null; on = false; if (L){ L.ms && L.ms.getTracks().forEach(t => t.stop()); try{ L.pc.close(); }catch(e){} } layout(); }
-  function lost(){ drop(); $('bQR').hidden = false; showUI(false); showJoin(true); $('jst').textContent = '接続が切れました。もう1台は自動でつなぎ直します。'; }
+  function lost(){ drop(); $('bQR').hidden = false; showUI(false); showJoin(true);  }
   const say = o => { if (link && link.dc && link.dc.readyState === 'open') link.dc.send(JSON.stringify(o)); };
   const tell = () => say({ k:'set', strip:STRIP / (kid.h + STRIP), meter:S.meter, text:meterText() });
   setInterval(async () => {
@@ -341,11 +408,18 @@ function host(){
 
   /* ---------- 画面 ---------- */
   function makeQR(){
-    const q = qrcode(0, 'M'); q.addData(location.origin + location.pathname + '?j=' + id); q.make();
+    const q = qrcode(0, 'M'); q.addData(location.origin + location.pathname + '?j=' + id + '#' + secret); q.make();
     $('qr').innerHTML = q.createSvgTag({ cellSize:4, margin:0, scalable:true });
   }
   const other = () => S.side === 'left' ? 'この画面の右' : 'この画面の左';
-  function joinText(){ if (!on) $('jst').textContent = sigUp ? 'QRを読むと自動でつながります。' : '中継サービスにつないでいます…（電波が必要です）'; }
+  function joinText(){
+    if (on) return;
+    const old = link && performance.now() - link.born > 12000;
+    $('jst').textContent = !sigUp ? '① 中継サービスにつないでいます…（電波が必要です）' : !link ? '① 中継OK。② QRを読むと自動でつながります。' :
+      link.apart() ? '③ ' + APART : old ? '③ 2台のあいだが通りません。もう1台の画面の案内を見てください。' : '② もう1台を見つけました。③ 直接つないでいます…';
+    $('diag').textContent = '親機 ' + codes + (link ? '  ' + link.text() : '');
+  }
+  setInterval(joinText, 1000);
   function showJoin(v){ $('join').hidden = !v || solo; $('sideText').textContent = other(); if (v) joinText(); }
   let hideT = 0;
   function showUI(v){ $('ui').hidden = !v; clearTimeout(hideT); if (v) hideT = setTimeout(() => showUI(false), 8000); }
@@ -375,28 +449,51 @@ function host(){
 /* ======================= 子機 ======================= */
 function child(){
   const v = $('v'), me = 'narabe-c-' + rid(14), target = joinId;
-  let pc = null, dc = null, ice = null, live = false, strip = 0, t0 = performance.now(), lastRead = 0;
+  let L = null, pc = null, dc = null, live = false, strip = 0, t0 = performance.now(), lastRead = 0, attempt = 1, codes = '', up = false, busy = false, cam = null;
+  const early = {};                                       // offer より先に届いた候補
   $('wait').hidden = false; $('vbox').hidden = false; awake();
   const probe = document.createElement('canvas'); probe.width = CELLS * 4; probe.height = 1;
   const px = probe.getContext('2d', { willReadFrequently:true, alpha:false });
-  const sig = signal(me, onSig, up => { if (!live) $('wsub').textContent = up ? '' : '中継サービスにつないでいます…（電波が必要です）'; if (up) hello(); });
-  const hello = () => { if (!live) sig.send(target, { k:'hello', ...wsz() }); };
+  const sig = signal(me, joinKey, onSig, (u, c) => { codes = c; if (u && !up) hello(); up = u; show(); });
+  function hello(){ if (!live) sig.send(target, { k:'hello', try:attempt, ...wsz() }); }
+  function show(){
+    if (live) return;
+    const t = performance.now() - t0, stuck = L && performance.now() - L.born > 7000;
+    $('wtext').textContent = !up ? '① 中継サービスにつないでいます…' : !L ? '② 親機をさがしています…' : '③ 2台を直接つないでいます…';
+    $('wsub').textContent = busy ? '親機は別の1台とつながっています。' :
+      !up ? (t > 12000 ? '電波が弱いか、中継サービスが止まっています。' : '') :
+      !L ? (t > 12000 ? '親機の画面がQRのままか確かめて、QRを読み直してください。' : '') :
+      L.apart() ? APART : stuck ? (cam === 'done' ? '同じWi‑Fiでも機器どうしの通信を止めている場合があります。テザリングを試してください。' : 'iPhoneは、カメラを許可したページでないと同じWi‑Fiの相手とつながりにくいことがあります。映像は使わず、許可だけ使います。') : '';
+    $('wcam').hidden = !(stuck && cam !== 'done'); $('wretry').hidden = t < 15000;
+    $('wdiag').textContent = '子機 ' + codes + (L ? '  ' + L.text() : '') + (cam ? ' c' : '');
+  }
+  setInterval(show, 1000);
   setInterval(() => {
     if (live) return;
-    if (!pc || performance.now() - pc.born > 9000) hello();
-    if (performance.now() - t0 > 15000){ $('wtext').textContent = 'まだつながりません。'; $('wsub').textContent = '2台が同じWi‑Fi（またはテザリング）に入っているか、親機の画面がQRのままか確かめてください。'; $('wretry').hidden = false; }
+    if (L && performance.now() - L.born > 25000){ L.pc.close(); L = pc = null; attempt++; }
+    hello();
   }, 3000);
+  /* カメラを許可すると Safari が本当のローカルアドレスを相手に渡せるようになる */
+  $('wcam').onclick = async () => {
+    try{
+      const s = await navigator.mediaDevices.getUserMedia({ video:true, audio:false });
+      cam = 'done'; attempt++; if (L) L.pc.close(); L = pc = null; t0 = performance.now(); hello(); show();
+      const h = setInterval(() => { if (live || performance.now() - t0 > 30000){ clearInterval(h); s.getTracks().forEach(t => t.stop()); } }, 500);
+    }catch(e){ $('wsub').textContent = 'カメラを使えませんでした：' + esc(e); }
+  };
   $('wretry').onclick = () => location.reload();
   const say = o => { if (dc && dc.readyState === 'open') dc.send(JSON.stringify(o)); };
 
   async function onSig(from, m){
-    if (from !== target) return;
-    if (m.k === 'busy'){ $('wsub').textContent = '親機は別の1台とつながっています。'; return; }
-    if (m.k === 'ice'){ if (ice && m.c) ice.add(m.c); return; }
+    if (from !== target || !m) return;
+    if (m.k === 'busy'){ busy = true; show(); return; }
+    if (m.k === 'ice'){ if (L && L.sid === m.sid) L.add(m.c); else (early[m.sid] = early[m.sid] || []).push(...(m.c || [])); return; }
     if (m.k !== 'offer') return;
-    if (pc) pc.close();
-    const P = pc = new RTCPeerConnection(RTC); P.born = performance.now(); ice = iceIn(P);
-    P.onicecandidate = e => { if (e.candidate) sig.send(target, { k:'ice', c:e.candidate.toJSON() }); };
+    busy = false;
+    const answer = l => sig.send(target, { k:'answer', sid:l.sid, sdp:l.answer, ice:l.mine });
+    if (L && L.sid === m.sid){ L.add(m.ice); if (L.answer && !live) answer(L); return; }
+    if (L) L.pc.close();
+    const l = L = newLink(target, m.sid, p => sig.send(target, p)), P = pc = l.pc; l.add(m.ice); l.add(early[m.sid]); show();
     P.ontrack = e => {
       try{ e.receiver.jitterBufferTarget = 0; }catch(_){} try{ e.receiver.playoutDelayHint = 0; }catch(_){}
       v.srcObject = e.streams[0] || new MediaStream([e.track]); v.play().catch(() => {});
@@ -413,12 +510,12 @@ function child(){
     };
     P.onconnectionstatechange = () => { if (pc === P && P.connectionState === 'failed') lost(); };
     try{
-      await P.setRemoteDescription(m.sdp); ice.flush();
+      await P.setRemoteDescription(m.sdp); l.flush();
       await P.setLocalDescription(await P.createAnswer());
-      sig.send(target, { k:'answer', sdp:{ type:P.localDescription.type, sdp:P.localDescription.sdp } });
-    }catch(e){ $('wsub').textContent = 'つなげませんでした：' + (e.message || e); }
+      l.answer = { type:P.localDescription.type, sdp:P.localDescription.sdp }; answer(l);
+    }catch(e){ $('wsub').textContent = 'つなげませんでした：' + esc(e); }
   }
-  function lost(){ live = false; t0 = performance.now(); if (pc) pc.close(); pc = null; $('meter').hidden = true; $('wait').hidden = false; $('wtext').textContent = '接続が切れました。つなぎ直しています…'; hello(); }
+  function lost(){ live = false; t0 = performance.now(); if (pc) pc.close(); pc = L = null; attempt++; $('meter').hidden = true; $('wait').hidden = false; show(); hello(); }
   const fit = () => { v.style.height = innerHeight / (1 - strip) + 'px'; };      // 通し番号の帯は画面の下へ追い出す
   addEventListener('resize', () => { fit(); say({ k:'size', ...wsz() }); });
   addEventListener('click', () => v.play().catch(() => {}));
@@ -440,7 +537,7 @@ function child(){
   else (function r(){ read(); requestAnimationFrame(r); })();
 }
 
-joinId && /^narabe-[a-z0-9]{18}$/.test(joinId) ? child() : host();
+joinId && /^narabe-[a-z0-9]{18}$/.test(joinId) && joinKey ? child() : host();
 </script>
 </body>
 </html>
