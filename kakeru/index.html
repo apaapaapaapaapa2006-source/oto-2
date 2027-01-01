@@ -114,6 +114,10 @@ GC.getContext=function(type){
           3 陽炎・氷ごしの歪み・落ちる影・下へ流れる冷気・煙
           4 重さで落ち、跳ね、枝分かれする火花。舞う花びら。漂う氷の粒
           5 レンズのにじみと、わずかな粒子
+
+  2027-01-01 つかみやすく ── オーナーの「指でつかむやつ、もう少し感度を上げて。つかめない」
+  人差し指と中指をとじる（元の動き）に加えて、親指と人差し指でつまむ・手をにぎる、でもつかめる。指がカメラの方や奥を向いていても読めるように、
+  立体の点も使う。つかんでから光がひとつになるまでを半分にし、手を一瞬見失っても消さない。
   TECH    WebGL2（HDR で描いてからにじませる）。手は HandLandmarker、物の形は InteractiveSegmenter、貼りつきは自前の追跡。
 -->
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
@@ -196,9 +200,8 @@ button:disabled{opacity:.45}
 /* ───────── 調整しやすい値 ───────── */
 const CFG = {
   height: 1280,       // 描画の縦解像度の上限（重いときは 960 に）
-  mergeSec: 0.9,      // 指を閉じてから光がひとつになるまで
-  closeGap: 0.42,     // 人差し指と中指が「閉じた」とみなす間隔（手の大きさ比）
-  openGap: 0.55,      // 「開いた」とみなす間隔
+  mergeSec: 0.45,     // つかんでから光がひとつになるまで
+  grip: {openIM:.40, closeIM:.52, openTI:.42, closeTI:.36}, // つかみやすさ（手の大きさ比）。open＝ひらいたとみなす間隔、close＝とじたとみなす間隔の上限。IM 人差し指と中指 / TI 親指と人差し指
   magicSec: 11,       // 魔法が残る秒数
   reach: 0.42,        // 手から放った光が飛ぶ距離（画面の高さ比）
 };
@@ -479,8 +482,8 @@ async function paintStill(){const w=540,h=960,p=prog(QV,STILL),mk=(i,t)=>{const 
 /* ───────── 灯り・魔法・飛ぶもの ───────── */
 let spell=0,now=0,mirror=true,live=false,demoTour=true;
 const parts=[],petals=[],zones=[],shots=[];
-const hand={ok:false,seen:-9,tip:[[.3,.4],[.4,.4]],size:.2,dir:[0,-1],peace:false,palm:false,gap:1,T:null};
-const mg={state:'idle',t:0,lit:0,pos:[[.3,.5],[.4,.5]],old:[[.3,.5],[.4,.5]],orb:[.3,.5],charge:0,palmT:0,lostT:0};
+const hand={ok:false,seen:-9,tip:[[.3,.4],[.4,.4]],tips:{im:[[.3,.4],[.4,.4]],ti:[[.3,.4],[.4,.4]]},core:[.35,.5],mid:[.35,.4],size:.2,big:0,dir:[0,-1],v:[0,0,0,0],curl:0,im:{o:0,c:1},ti:{o:0,c:1},peace:false,palm:false,T:null};
+const mg={state:'idle',t:0,lit:0,pos:[[.3,.5],[.4,.5]],old:[[.3,.5],[.4,.5]],orb:[.3,.5],charge:0,palmT:0,lostT:0,pair:'im',by:'',pk:{im:0,ti:0,cu:0},gT:0,inT:0,swT:0,opT:0,mn:9,rest:0};
 let shake=0,dark=0,casts=0,hinted='',flash=0;
 const heat=h=>{h=clamp(h,0,1.25);const s=clamp((h-.02)/.48,0,1),k=Math.pow(h,1.9)*7.5;return[s*s*(3-2*s)*k,Math.pow(h,2.7)*.62*k,Math.pow(h,6.5)*.46*k];};
 const add=o=>{if(parts.length>=MAXP-40)parts.splice(0,60);parts.push(o);return o;};
@@ -634,60 +637,84 @@ async function loadHands(){
   try{
     const {HandLandmarker,FilesetResolver,InteractiveSegmenter}=await import(TV+'/vision_bundle.mjs');
     const fs=await FilesetResolver.forVisionTasks(TV+'/wasm');
-    const mk=d=>HandLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath:MODEL,delegate:d},runningMode:'VIDEO',numHands:1,minHandDetectionConfidence:.5,minTrackingConfidence:.5});
+    const mk=d=>HandLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath:MODEL,delegate:d},runningMode:'VIDEO',numHands:1,minHandDetectionConfidence:.35,minHandPresenceConfidence:.35,minTrackingConfidence:.35});
     let hl;try{hl=await mk('GPU')}catch(e){hl=await mk('CPU')}
-    let ts=0;detector=()=>{ts=Math.max(ts+1,performance.now());const r=hl.detectForVideo(vid,ts);onHand(r.landmarks&&r.landmarks[0]);};
+    let ts=0;detector=()=>{ts=Math.max(ts+1,performance.now());const r=hl.detectForVideo(vid,ts);onHand(r.landmarks&&r.landmarks[0],r.worldLandmarks&&r.worldLandmarks[0]);};
     detState='ready';if(InteractiveSegmenter)loadShapes({InteractiveSegmenter},fs).catch(e=>console.warn(e)); // 物の形。読めないあいだは当たった所だけにかかる
   }catch(e){ console.warn('tasks-vision を読めないため旧版を使います',e);
     try{
       await new Promise((ok,ng)=>{const s=document.createElement('script');s.src=LEGACY+'/hands.js';s.crossOrigin='anonymous';s.onload=ok;s.onerror=ng;document.head.append(s);});
-      const h=new window.Hands({locateFile:f=>LEGACY+'/'+f});h.setOptions({maxNumHands:1,modelComplexity:1,minDetectionConfidence:.5,minTrackingConfidence:.5});
-      h.onResults(r=>onHand(r.multiHandLandmarks&&r.multiHandLandmarks[0]));await h.initialize();
+      const h=new window.Hands({locateFile:f=>LEGACY+'/'+f});h.setOptions({maxNumHands:1,modelComplexity:1,minDetectionConfidence:.35,minTrackingConfidence:.35});
+      h.onResults(r=>onHand(r.multiHandLandmarks&&r.multiHandLandmarks[0],r.multiHandWorldLandmarks&&r.multiHandWorldLandmarks[0]));await h.initialize();
       let busy=false;detector=()=>{if(busy)return;busy=true;h.send({image:vid}).catch(()=>{}).finally(()=>busy=false);};detState='ready';
     }catch(e2){console.error(e2);detState='fail';}
   }
 }
 function toP(l){const va=vid.videoWidth/vid.videoHeight,m=mirror?-1:1;
   return va>ASP?[(.5+(l.x-.5)*m*va/ASP)*ASP,l.y]:[(.5+(l.x-.5)*m)*ASP,.5+(l.y-.5)*ASP/va];}
-const D=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
-function onHand(lm){
+const D=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]), D3=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2]);
+/* 手の形を読む。平面の点だけだと、指がカメラの方や奥を向いたときに短く写って読み違えるので、立体の点（world）も合わせて見る。
+   ここでは決めつけない：指ごとの立ち具合 v（0 まげた … 1 のびた）と、2組の指先の間隔だけを出す。
+   im＝人差し指と中指、ti＝親指と人差し指。o は「ひらき」、c は「とじ」を見るための間隔（手の大きさ比） */
+const FG=[[5,6,7,8],[9,10,11,12],[13,14,15,16],[17,18,19,20]];
+function onHand(lm,wl){
   if(!Array.isArray(lm)||lm.length<21||!vid.videoWidth||!lm.every(p=>p&&Number.isFinite(p.x)&&Number.isFinite(p.y))){hand.ok=false;return}
-  const p=lm.map(toP), w=p[0], s=Math.max(.03,D(p[0],p[9]),D(p[5],p[17])*1.1);
-  const up=(t,j)=>D(p[t],w)>D(p[j],w)*1.12;
-  const I=up(8,6),M=up(12,10),R=up(16,14),K=up(20,18);
-  hand.T=lm.map(q=>[q.x*tw,q.y*th]);hand.ok=true;hand.seen=now;hand.size=s;hand.gap=D(p[8],p[12])/s;
-  hand.peace=I&&M&&!R&&!K; hand.palm=I&&M&&R&&K;
-  hand.tip=[p[8],p[12]];const dx=(p[8][0]+p[12][0])/2-w[0],dy=(p[8][1]+p[12][1])/2-w[1],l=Math.hypot(dx,dy)||1;hand.dir=[dx/l,dy/l];
-  hand.mid=hand.palm?[(p[0][0]+p[9][0]*2)/3,(p[0][1]+p[9][1]*2)/3]:[(p[8][0]+p[12][0])/2,(p[8][1]+p[12][1])/2];
+  const p=lm.map(toP), w=p[0], gone=now-hand.seen, va=vid.videoWidth/vid.videoHeight, fine=o=>o&&Number.isFinite(o.x)&&Number.isFinite(o.y)&&Number.isFinite(o.z);
+  const q=Array.isArray(wl)&&wl.length>=21&&wl.every(fine)?wl.map(o=>[o.x,o.y,o.z]):lm.map(o=>[o.x*va,o.y,(Number.isFinite(o.z)?o.z:0)*va]);
+  let s=Math.max(.03,D(p[0],p[9]),D(p[5],p[17])*1.1);hand.big=gone<.6?Math.max(s,hand.big*Math.exp(-gone*.5)):s;s=Math.max(s,hand.big*.8); // 手首をかえして短く写っても、手が急に小さくなったことにはしない
+  const S3=Math.max(1e-4,(D3(q[0],q[9])+D3(q[5],q[17])*1.15)/2), f=gone<.3?.62:1, mix=(a,b)=>a+(b-a)*f;
+  hand.v=FG.map(([a,b,c,d],i)=>{const e=D3(q[a],q[d])/(D3(q[a],q[b])+D3(q[b],q[c])+D3(q[c],q[d])+1e-6),r=D3(q[d],q[0])/(D3(q[b],q[0])+1e-6),u=D(p[d],w)/(D(p[b],w)+1e-6);
+    return mix(hand.v[i],clamp((e-.60)/.32,0,1)*.5+clamp((r-.80)/.50,0,1)*.3+clamp((u-.90)/.40,0,1)*.2);});
+  const gapOf=(k,a,b)=>{const g=D(p[a],p[b])/s,h=D3(q[a],q[b])/S3;hand[k].o=mix(hand[k].o,Math.max(g,h*.85));hand[k].c=mix(hand[k].c,Math.max(g,h*.62));};
+  gapOf('im',8,12);gapOf('ti',4,8);
+  const v=hand.v;hand.curl=(v[0]+v[1]+v[2]+v[3])/4;hand.palm=Math.min(...v)>.76;hand.peace=v[0]>.45&&v[1]>.45&&(v[2]+v[3])<(v[0]+v[1])*.84; // 薬指と小指は、ゆるく曲げただけでもいい
+  hand.T=lm.map(q=>[q.x*tw,q.y*th]);hand.ok=true;hand.seen=now;hand.size=s;hand.tips={im:[p[8],p[12]],ti:[p[4],p[8]]};hand.core=[(p[0][0]+p[9][0]*2)/3,(p[0][1]+p[9][1]*2)/3];
+  const t=hand.tips[mg.pair],m=mg.by==='fist'?p[9]:[(t[0][0]+t[1][0])/2,(t[0][1]+t[1][1])/2],dx=m[0]-w[0],dy=m[1]-w[1],l=Math.hypot(dx,dy)||1;hand.tip=t;hand.dir=[dx/l,dy/l];hand.mid=hand.palm&&mg.state==='orb'?hand.core:m;
 }
 
-/* ───────── 術の流れ：灯す → かける → 放つ（動きは元のまま） ───────── */
+/* ───────── 術の流れ：灯す → つかむ → 放つ ─────────
+   つかみ方は3通り。どれでもいい：人差し指と中指をとじる／親指と人差し指でつまむ／手をぎゅっと握る。
+   「ひらいていた所から、どれだけとじたか」で決めるので、手の大きさや指の開き方の癖に左右されにくい。 */
 function setS(s){mg.state=s;mg.t=0;}
 function tipFx(x,y,vx,vy,k,I,dt){ // 指先の灯りからこぼれるもの
   if(k===0){for(let i=0;i<2;i++)if(Math.random()<dt*34*I){const a=rnd(-2.9,-.25),v=rnd(.12,.55);spark(x+rnd(-.006,.006),y-rnd(.0,.03),Math.cos(a)*v+vx*.3,Math.sin(a)*v+vy*.3,{max:.62,s:.85,h:.95,sp:.55,d:1.9});}if(Math.random()<dt*3*I)smoke(x,y-.01,{s:.006,gs:.03,a:.10,max:.7});}
   else if(k===1){if(Math.random()<dt*44*I)mote(x+rnd(-.012,.012),y+rnd(-.012,.012),[1,.80,.58],{vx:vx*.25+rnd(-.05,.05),vy:vy*.25+rnd(-.06,.03),a:rnd(.6,2.4),s:rnd(.0007,.0016),max:.9,w:.10});if(Math.random()<dt*2.2*I)petal(x,y,vx*.3+rnd(-.10,.10),vy*.3-rnd(.02,.10),rnd(.012,.020),{max:.7});}
   else{if(Math.random()<dt*20*I)smoke(x+rnd(-.010,.010),y+.006,{s:.010,gs:.05,a:.17,c:[.42,.50,.58],vx:vx*.12+rnd(-.01,.01),vy:rnd(.02,.06),max:.55});if(Math.random()<dt*22*I)mote(x+rnd(-.02,.02),y+rnd(-.02,.02),[.76,.90,1],{vy:rnd(.01,.06),a:rnd(.5,2.6),s:rnd(.0006,.0013),max:.7,tw:1});}}
-function update(dt){
-  const S=SPELLS[spell],seen=now-hand.seen<.35;mg.t+=dt;mg.old=mg.pos.map(p=>[...p]);const oOrb=[...mg.orb];
+function gesture(dt,S){
+  const ago=now-hand.seen,seen=ago<.5,fresh=ago<.12,v=hand.v,im=hand.im,ti=hand.ti,k0=mg.pk,G=CFG.grip;
   const fol=(o,t,k)=>{const f=1-Math.exp(-k*dt);o[0]+=(t[0]-o[0])*f;o[1]+=(t[1]-o[1])*f;};
-  if(mg.state==='idle'){mg.lit=Math.max(0,mg.lit-dt*4);
-    if(seen&&hand.peace&&hand.gap>CFG.openGap){mg.pos=hand.tip.map(t=>[...t]);mg.old=mg.pos.map(p=>[...p]);setS('lit');snd.light(0);setTimeout(()=>snd.light(1),150);}}
-  else if(mg.state==='lit'){mg.lit=Math.min(1,mg.lit+dt*2.4);mg.charge=0;
-    if(seen){hand.tip.forEach((t,i)=>{const u=hand.size*.17;fol(mg.pos[i],[t[0]+hand.dir[0]*u,t[1]+hand.dir[1]*u],26);});
-      if(hand.peace&&hand.gap<CFG.closeGap&&mg.t>.35)setS('merge');
-      else if(!hand.peace&&!hand.palm){mg.lostT+=dt;if(mg.lostT>.7)setS('idle');}else mg.lostT=0;
-    }else setS('idle');}
-  else if(mg.state==='merge'){const k=clamp(mg.t/CFG.mergeSec,0,1);mg.charge=k*.35;
-    if(seen){const u=hand.size*.42,c=[hand.mid[0]+hand.dir[0]*u,hand.mid[1]+hand.dir[1]*u],r=hand.size*.40*(1-k*k),a=mg.t*(4+k*15);
+  // 少し前まで、どれだけひらいていたか
+  k0.im=Math.max(fresh&&v[0]>.35&&v[1]>.35?im.o:0,k0.im-dt*.22);k0.ti=Math.max(fresh?ti.o:0,k0.ti-dt*.22);k0.cu=Math.max(fresh?hand.curl:0,k0.cu-dt*.25);
+  const two=mg.state==='lit'&&mg.pair==='im'&&k0.im>G.openIM&&(v[2]+v[3])<(v[0]+v[1])*.90&&v[0]>.32&&v[1]>.32&&!hand.palm&&im.c<clamp(k0.im*.72,.32,G.closeIM);
+  const by=!fresh?'':k0.ti>G.openTI&&ti.c<clamp(k0.ti*.60,.20,G.closeTI)?'ti':two?'im':k0.cu>.60&&hand.curl<.24?'fist':'';
+  mg.gT=by?mg.gT+dt:0;const grab=mg.gT>.05?by:'';
+  const take=b=>{mg.by=b;if(b!=='fist')mg.pair=b;mg.opT=0;mg.mn=9;setS('merge');};
+  if(mg.state==='idle'){mg.lit=Math.max(0,mg.lit-dt*4);mg.rest=Math.max(0,mg.rest-dt);
+    const P=!fresh||mg.rest>0?'':hand.peace&&im.o>G.openIM?'im':!hand.palm&&v[0]>.3&&ti.o>G.openTI?'ti':'';mg.inT=P?mg.inT+dt:0;
+    if(mg.rest<=0&&grab){mg.pair=grab==='im'?'im':'ti';mg.pos=hand.tips[mg.pair].map(t=>[...t]);mg.old=mg.pos.map(p=>[...p]);snd.light(0);take(grab);}
+    else if(P&&mg.inT>.05){mg.pair=P;mg.by='';mg.pos=hand.tips[P].map(t=>[...t]);mg.old=mg.pos.map(p=>[...p]);setS('lit');snd.light(0);setTimeout(()=>snd.light(1),150);}}
+  else if(mg.state==='lit'){mg.lit=Math.min(1,mg.lit+dt*3.2);mg.charge=0;
+    if(seen){const other=hand.peace&&im.o>G.openIM?'im':hand.peace?mg.pair:ti.o>G.openTI?'ti':mg.pair;mg.swT=other!==mg.pair?mg.swT+dt:0;if(mg.swT>.22){mg.pair=other;mg.swT=0;}
+      hand.tips[mg.pair].forEach((t,i)=>{const u=hand.size*.17;fol(mg.pos[i],[t[0]+hand.dir[0]*u,t[1]+hand.dir[1]*u],26);});
+      if(grab)take(grab);else if(v[0]<.3&&ti.o<G.openTI){mg.lostT+=dt;if(mg.lostT>1)setS('idle');}else mg.lostT=0;
+    }else if(ago>.9)setS('idle');}
+  else if(mg.state==='merge'){const k=clamp(mg.t/CFG.mergeSec,0,1);mg.charge=k*.35;mg.lit=Math.min(1,mg.lit+dt*6);
+    if(seen){const u=hand.size*(mg.by==='im'?.42:mg.by==='ti'?.16:.50),c=[hand.mid[0]+hand.dir[0]*u,hand.mid[1]+hand.dir[1]*u],r=hand.size*.40*(1-k*k),a=mg.t*(4+k*15);
       [0,1].forEach(i=>{fol(mg.pos[i],[c[0]+Math.cos(a+i*Math.PI)*r,c[1]+Math.sin(a+i*Math.PI)*r*.62],30);});mg.orb=c;
-      if(k<.7&&hand.peace&&hand.gap>CFG.openGap+.12)setS('lit');}
-    else if(now-hand.seen>.8)setS('idle');
-    if(k>=1){setS('orb');snd.merge();flash=Math.max(flash,.5);const[x,y]=mg.orb;for(let i=0;i<46;i++){const a=rnd(6.283),v=rnd(.05,.5);if(S.kind===0)spark(x,y,Math.cos(a)*v,Math.sin(a)*v,{max:.6,sp:.5});else mote(x,y,S.kind===1?[1,.80,.60]:[.76,.90,1],{vx:Math.cos(a)*v,vy:Math.sin(a)*v,a:rnd(.5,2.5),d:2.4,tw:S.kind===2?1:0});}}}
+      if(fresh){mg.mn=Math.min(mg.mn,ti.c);if(opened()){mg.opT+=dt;if(mg.opT>.06){if(mg.by==='im'&&k<.25){mg.by='';setS('lit');}else mg.t=CFG.mergeSec;}}else mg.opT=0;}} // 一瞬だけつまんでも、そのまま放てる
+    else if(ago>1.2)setS('idle');
+    if(mg.state==='merge'&&mg.t>=CFG.mergeSec){setS('orb');snd.merge();flash=Math.max(flash,.5);const[x,y]=mg.orb;for(let i=0;i<46;i++){const a=rnd(6.283),v=rnd(.05,.5);if(S.kind===0)spark(x,y,Math.cos(a)*v,Math.sin(a)*v,{max:.6,sp:.5});else mote(x,y,S.kind===1?[1,.80,.60]:[.76,.90,1],{vx:Math.cos(a)*v,vy:Math.sin(a)*v,a:rnd(.5,2.5),d:2.4,tw:S.kind===2?1:0});}}}
   else if(mg.state==='orb'){mg.lit=Math.max(0,mg.lit-dt*6);mg.charge=Math.min(1,.35+mg.t*.4);
-    if(seen){const u=hand.palm?0:hand.size*.42;fol(mg.orb,[hand.mid[0]+hand.dir[0]*u,hand.mid[1]+hand.dir[1]*u],18);}
-    if(seen&&hand.palm){mg.palmT+=dt;if(mg.palmT>.09){casts++;release();}}else mg.palmT=0;
-    if(now-hand.seen>2.5&&live)setS('idle');}
+    if(seen){const u=hand.palm?0:hand.size*(mg.by==='im'?.42:mg.by==='ti'?.16:.50);fol(mg.orb,[hand.mid[0]+hand.dir[0]*u,hand.mid[1]+hand.dir[1]*u],18);}
+    if(fresh)mg.mn=Math.min(mg.mn,ti.c);if(fresh&&opened()){mg.palmT+=dt;if(mg.palmT>.06){casts++;release();}}else mg.palmT=Math.max(0,mg.palmT-dt);
+    if(ago>2.5&&live)setS('idle');}
   if(mg.state!=='orb'&&mg.state!=='merge')mg.charge=Math.max(0,mg.charge-dt*5);
+}
+/* ひらいた（＝放つ）：つかんだのと同じ所がひらくか、手のひら全体がひらくか */
+function opened(){const G=CFG.grip;return mg.by==='ti'?hand.ti.o>clamp(mg.mn+.20,.41,.52):mg.by==='fist'?hand.curl>.56:hand.palm||(hand.im.o>G.openIM+.16&&hand.ti.c>.34);}
+function update(dt){
+  const S=SPELLS[spell];mg.t+=dt;mg.old=mg.pos.map(p=>[...p]);const oOrb=[...mg.orb];
+  gesture(dt,S);
   if(mg.lit>.2)for(let i=0;i<2;i++)tipFx(...mg.pos[i],(mg.pos[i][0]-mg.old[i][0])/dt,(mg.pos[i][1]-mg.old[i][1])/dt,S.kind,mg.lit*(mg.state==='merge'?1.8:1),dt);
   if(mg.state==='orb'){const v=[(mg.orb[0]-oOrb[0])/dt,(mg.orb[1]-oOrb[1])/dt];for(let i=0;i<2;i++)tipFx(...mg.orb,...v,S.kind,1.2+1.8*mg.charge,dt);}
 
@@ -712,7 +739,7 @@ function update(dt){
   dark+=(td-dark)*(1-Math.exp(-(td>dark?9:1.4)*dt));
   snd.drone(Math.max(mg.lit,mg.charge>.05?.9:0),mg.state==='merge'?clamp(mg.t/CFG.mergeSec,0,1):mg.state==='orb'?1:0,S);
 }
-function release(tx,ty){const o=mg.orb,p=mg.charge;if(tx===undefined){tx=o[0]+hand.dir[0]*CFG.reach;ty=o[1]+hand.dir[1]*CFG.reach;}cast(tx,ty,o[0],o[1],p);mg.charge=0;mg.palmT=0;setS('idle');mg.lit=0;}
+function release(tx,ty){const o=mg.orb,p=mg.charge;if(tx===undefined){tx=o[0]+hand.dir[0]*CFG.reach;ty=o[1]+hand.dir[1]*CFG.reach;}cast(tx,ty,o[0],o[1],p);mg.charge=0;mg.palmT=0;mg.rest=.5;mg.by='';setS('idle');mg.lit=0;}
 
 /* ───────── 描く ───────── */
 const LK=new Float32Array(20),L=new Float32Array(28),LC=new Float32Array(21),ZA=new Float32Array(27),ZP=new Float32Array(12),ZH=new Float32Array(12);
@@ -780,8 +807,8 @@ function hint(){let t='';
   if(!live)t=casts<2?'魔法をかけたい物をタップ':'';
   else if(detState==='loading')t='手の見つけ方を準備中…\n（タップなら今すぐ使えます）';
   else if(detState==='fail')t='手の認識を読み込めませんでした。\nタップで魔法をかけられます';
-  else if(mg.state==='idle'&&!shots.length&&!zones.length)t=casts<3?'指2本を立てて、ひらく':'';
-  else if(mg.state==='lit'&&casts<4)t='指をとじて、かけ合わせる';
+  else if(mg.state==='idle'&&!shots.length&&!zones.length)t=casts<3?'指を2本ひらく\n（親指と人差し指でもOK）':'';
+  else if(mg.state==='lit'&&casts<4)t='指をとじて、つかむ';
   else if(mg.state==='orb'&&casts<4)t='手をひらいて放つ\n（物をタップしてもOK）';
   if(recorder)t=''; if(now<noteT)t=noteS; if(t!==hinted){hinted=t;$('hint').textContent=t;}}
 
