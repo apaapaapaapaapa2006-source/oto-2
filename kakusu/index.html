@@ -1,0 +1,1099 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<script>/* REC-FIX (2026-10-12) — iPhone Safari で録画が途中で止まる・壊れる対策。どの作品でも同じ内容。
+   ・mp4 は映像と音声の両方のコーデックを宣言する（avc1 だけだと音声付きで止まることがある）
+   ・1 秒ごとにデータを受け取る（最後に一括で書き出さない）／ビットレートに上限
+   ・保存が終わる前に次の録画を始めない（前のファイルが消えるのを防ぐ）
+   ・録画中は AudioContext を止めない（音声トラックが止まると mp4 ごと止まる） */
+(()=>{const MR=window.MediaRecorder;if(!MR||MR.__recfix)return;let busy=0,active=0;
+class R extends MR{
+  constructor(s,o){if(busy)throw new Error('前の録画を保存しています');o=Object.assign({},o||{});
+    const au=s&&s.getAudioTracks&&s.getAudioTracks().length>0;
+    if(!o.mimeType||/^video\/mp4/.test(o.mimeType)){
+      const c=[au?'video/mp4;codecs="avc1.42E01E,mp4a.40.2"':'video/mp4;codecs="avc1.42E01E"','video/mp4'].find(m=>MR.isTypeSupported(m));
+      if(c)o.mimeType=c;else if(o.mimeType&&!MR.isTypeSupported(o.mimeType))delete o.mimeType;}
+    if(!o.videoBitsPerSecond&&!o.bitsPerSecond)o.videoBitsPerSecond=6e6;
+    super(s,o);this.addEventListener('stop',()=>{active=Math.max(0,active-1);setTimeout(()=>{busy=0;},0);});}
+  start(t){const r=super.start(t==null?1000:t);active++;return r;}
+  stop(){if(this.state!=='inactive'){busy=1;setTimeout(()=>{busy=0;},15000);}return super.stop();}}
+R.__recfix=1;window.MediaRecorder=R;
+const AC=window.AudioContext||window.webkitAudioContext;
+if(AC&&AC.prototype.suspend){const sus=AC.prototype.suspend;AC.prototype.suspend=function(){return active?Promise.resolve():sus.call(this);};}
+/* 録音用の出口には常に無音を流しておく（何も鳴っていないと音声トラックにデータが来ず、録画全体が止まる） */
+if(AC&&AC.prototype.createMediaStreamDestination){const cmd=AC.prototype.createMediaStreamDestination;AC.prototype.createMediaStreamDestination=function(){const d=cmd.apply(this,arguments);
+  try{const c=this.createConstantSource();c.offset.value=0;c.connect(d);c.start();}catch(e){}return d;};}})();</script>
+<script>/* RESUME-FIX (2026-10-17) — iPhone で写真や動画を保存しに行ったり、別のアプリへ行ったりして戻ると、
+   カメラが消える・映像が固まる・画面が壊れる対策。どの作品でも同じ内容。
+   ・ページが裏に回ると、iPhone はカメラを止め、動画を一時停止し、音を止め、ときに WebGL の描画を捨てる
+   ・戻ったら：止められたカメラを同じ条件で取り直して同じ MediaStream に差し込み、止まった動画を再生し、音を再開する
+   ・WebGL の描画が捨てられ、作品が自分で立て直せないときは「タップして再開」を出して読み込み直す */
+(()=>{if(window.__resumefix)return;window.__resumefix=1;
+const md=navigator.mediaDevices,streams=new Map(),vids=new Set(),ctxs=new Set(),lost=new WeakSet(),mutedAt=new Map();
+const watch=t=>{try{t.addEventListener('ended',()=>lost.add(t));t.addEventListener('mute',()=>mutedAt.set(t,performance.now()));
+  t.addEventListener('unmute',()=>mutedAt.delete(t));if(t.muted)mutedAt.set(t,performance.now());}catch(e){}};
+let gum=null;
+if(md&&md.getUserMedia){gum=md.getUserMedia.bind(md);
+  md.getUserMedia=async function(c){const s=await gum(c);try{streams.set(s,c);s.getTracks().forEach(watch);}catch(e){}return s;};}
+/* every <video> that is given a camera stream, also ones never put in the page */
+const MP=HTMLMediaElement.prototype,play=MP.play,so=Object.getOwnPropertyDescriptor(MP,'srcObject');
+MP.play=function(){try{if(this.srcObject)vids.add(this);}catch(e){}return play.apply(this,arguments);};
+if(so&&so.set)Object.defineProperty(MP,'srcObject',{configurable:true,enumerable:so.enumerable,
+  get(){return so.get.call(this);},set(v){if(v)vids.add(this);so.set.call(this,v);}});
+for(const k of['AudioContext','webkitAudioContext']){const C=window[k];if(!C||C.__resumefix)continue;
+  const W=function(...a){const c=new C(...a);ctxs.add(c);return c;};W.prototype=C.prototype;W.__resumefix=1;
+  try{Object.setPrototypeOf(W,C);}catch(e){}window[k]=W;}
+const shown=s=>{for(const v of vids){try{if(so.get.call(v)===s)return true;}catch(e){}}return false;};
+let busy=0;
+async function revive(){
+  if(busy||document.hidden)return;busy=1;
+  try{
+    for(const[s,c]of[...streams]){
+      const tr=s.getTracks();
+      if(!shown(s)){if(tr.every(t=>t.readyState==='ended'))streams.delete(s);continue;}
+      const now=performance.now();
+      const dead=tr.filter(t=>(t.readyState==='ended'&&lost.has(t))||(t.kind==='video'&&mutedAt.has(t)&&now-mutedAt.get(t)>1500));
+      if(!dead.length||!gum)continue;
+      let ns=null;try{ns=await gum(c);}catch(e){continue;}
+      const kinds=new Set(dead.map(t=>t.kind));
+      for(const t of dead){try{t.stop();}catch(e){}s.removeTrack(t);mutedAt.delete(t);}
+      for(const t of ns.getTracks()){if(kinds.has(t.kind)){s.addTrack(t);watch(t);}else t.stop();}
+      for(const v of vids){try{if(so.get.call(v)===s){so.set.call(v,null);so.set.call(v,s);}}catch(e){}}
+    }
+  }finally{busy=0;}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}
+  for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+}
+const soon=()=>{if(document.hidden)return;const n=performance.now();for(const t of mutedAt.keys())mutedAt.set(t,n);
+  setTimeout(revive,250);setTimeout(revive,1900);};
+document.addEventListener('visibilitychange',soon);
+addEventListener('pageshow',soon);addEventListener('focus',soon);
+/* iPhone sometimes only lets sound and video restart from a tap */
+const tap=()=>{for(const c of ctxs){try{if(c.state!=='running'&&c.state!=='closed')c.resume().catch(()=>{});}catch(e){}}
+  for(const v of vids){try{if(so.get.call(v)&&v.paused)play.call(v).catch(()=>{});}catch(e){}}};
+addEventListener('pointerdown',tap,true);addEventListener('touchend',tap,true);
+/* WebGL: if the drawing is thrown away and the piece does not rebuild it, offer a clean restart */
+const ET=EventTarget.prototype,ael=ET.addEventListener,rebuilds=new WeakSet(),gls=new WeakMap();
+ET.addEventListener=function(t){if(t==='webglcontextrestored'&&this instanceof HTMLCanvasElement)rebuilds.add(this);return ael.apply(this,arguments);};
+let box=null;
+function offer(){
+  if(box)return;box=document.createElement('div');
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;'+
+    'background:rgba(0,0,0,.82);color:#fff;font:14px/1.8 system-ui,sans-serif;text-align:center;padding:24px';
+  box.innerHTML='<div>画面の表示が止まりました。<br>（別のアプリから戻ったとき、iPhone が描画を止めることがあります）</div>'+
+    '<button style="font:inherit;font-size:16px;padding:12px 28px;border-radius:999px;border:0;background:#fff;color:#000">タップして再開</button>';
+  box.querySelector('button').onclick=()=>location.reload();
+  (document.body||document.documentElement).appendChild(box);
+}
+const GC=HTMLCanvasElement.prototype,getCtx=GC.getContext;
+GC.getContext=function(type){
+  const g=getCtx.apply(this,arguments);
+  if(g&&/webgl/i.test(String(type))&&!gls.has(this)){gls.set(this,g);const cv=this;
+    ael.call(cv,'webglcontextlost',e=>{e.preventDefault();let vis=0;
+      const iv=setInterval(()=>{vis=document.hidden?0:vis+500;let still=false;try{still=g.isContextLost();}catch(_){}
+        if(!still){clearInterval(iv);return;}                     /* came back: the 'restored' handler below decides */
+        if(vis>=4000){clearInterval(iv);if(cv.isConnected)offer();}},500);},false);
+    ael.call(cv,'webglcontextrestored',()=>{const f=()=>{if(document.hidden){setTimeout(f,500);return;}
+      if(cv.isConnected&&!rebuilds.has(cv))offer();};f();},false);}
+  return g;
+};
+})();</script>
+
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#1b1d20">
+<title>KAKUSU ─ 見えているものが隠しているもの</title>
+<meta name="description" content="カメラに映ったあなたがマグリットの絵の中の人になる。山高帽をかぶり顔の前には青林檎が浮かぶ。動くと林檎がずれて顔がのぞき、体のあいだから昼の空がのぞき、動いた姿は空に掛かって雨のように降りていく。">
+<!--
+  KAKUSU 隠す ─ 見えているものが隠しているもの（エフェクト）
+
+  REFERENCE  ルネ・マグリット。主に「人の子 Le Fils de l'homme」（1964）：山高帽に黒い外套と赤いネクタイの男、低い石垣、灰緑の海、
+             曇った空、顔の前に浮かぶ葉つきの青林檎、林檎の縁から片目がのぞく。ほかに「ゴルコンダ」（1953、山高帽の男たちが格子に並んで
+             空に浮かぶ）、「光の帝国」（1954、昼の空の下で夜の街灯がともる）、「大家族」（1963、夜の海の上に昼の空でできた形）。
+             追いかけた細部：影のない平らな光、輪郭のにじまない切り抜き、筆跡の残らない艶消しの油彩、丸くふくらむマグリットの雲、
+             「これはパイプではない」の手書きの題字、そして「ゴルコンダ」の男たちが同じ向き・同じ間隔で並ぶ規則正しさ。
+  ONE LINE   「曇った海を背に、山高帽のあなたの顔の前に青林檎が浮かび、外套の破れ目から昼の空がのぞいている」
+  LAYERS     1 主役：あなたがマグリットの人物になる。艶消しの油彩（Kuwahara で筆跡を消した平らな面）、肌は桃色の二、三段の面、
+               服は黒い外套、白いシャツは白のまま。光は左上から一灯、輪郭の内側だけをわずかに丸める
+             2 山高帽と青林檎（と赤いネクタイ）。帽子は頭に合わせて傾き、首をすばやく上げると浮いて落ちてくる。
+               林檎はばねで顔についてくるので、止まれば顔を隠し、動くとずれて顔がのぞく
+             3 空がのぞく。動いたところの体に穴があき、その向こうに昼の空が見える。止まると穴はゆっくりふさがる
+             4 ゴルコンダ。動いているあいだ、その瞬間のあなたが体から抜け出して空の格子に掛かり、三つの奥行きの列のまま雨のように降りていく。タップでも一人
+             5 四枚の絵：人の子（曇り空と海と石垣）・ゴルコンダ（淡い空と赤い屋根）・光の帝国（昼の空の下の夜の街と街灯、あなたは街灯に照らされる）・
+               大家族（夜の海、あなたの形そのものが昼の空。動けば雲が流れる）
+             6 仕上げ：キャンバスの目、粒子、手書きの題字「Ceci n'est pas …」、海・風・虫の音
+  SWITCH     素のカメラ → 絵：「人間の条件」（1933）のように、画面の真ん中にイーゼルに載ったキャンバスが立ち、そこには窓の景色の続きが
+             絵として描かれている。キャンバスが広がって画面を満たすと、あなたは絵の中にいる。戻すときは逆にキャンバスが縮んで消える
+  PALETTE    人の子  空 #8fa5b4→#cfd4d2 ／ 海 #384a4a ／ 石垣 #9a8f79 ／ 外套 #191c21 ／ 林檎 #7f9d38 ／ ネクタイ #a3222b
+             ゴルコンダ 空 #9fbad0→#dde4e4 ／ 屋根 #a5473a ／ 壁 #d9cbad      光の帝国 空 #5b8ec6 ／ 夜 #0d100e ／ 灯 #ffd58a
+             大家族  夜空 #1a2426 ／ 海 #0f1617 ／ 昼の空 #6f9fd0
+  TYPE       Cormorant Garamond（題字）・La Belle Aurore（絵の中の手書き）・Spline Sans Mono（小さな英字）・Klee One（日本語）
+  MOTION     絵は静か。林檎と帽子はばねでゆっくり、空の穴は 2 秒ほどでふさがる。ゴルコンダの人は 1 秒で空へ上がり、あとは一定の速さで降りる
+  TECH       WebGL2。人物は全画面シェーダー（7×7 の Kuwahara＋肌の判定＋輪郭の法線で陰影）。動きは低解像度の状態テクスチャに
+             ためて拡散・減衰させる。ゴルコンダの人は 1536² のアトラスに一人ずつ描き込む。ImageSegmenter（selfie_segmenter）と FaceLandmarker。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;1,300;1,400&family=La+Belle+Aurore&family=Spline+Sans+Mono:wght@300;400&family=Klee+One:wght@400;600&display=swap">
+<style>
+  :root{--bg:#1b1d20;--ink:#eeebe3;--dim:rgba(238,235,227,.6);--line:rgba(238,235,227,.24);--pill:rgba(20,22,25,.5);--acc:#a3222b;--apple:#8fae44}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);overflow:hidden;font-family:"Klee One","Hiragino Mincho ProN",serif;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #cv{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block}
+  #vid{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  #brand{position:fixed;left:calc(env(safe-area-inset-left) + 18px);top:calc(env(safe-area-inset-top) + 13px);pointer-events:none;z-index:2;
+    font-family:"Cormorant Garamond",serif;font-weight:400;font-size:21px;letter-spacing:.3em;line-height:1;color:var(--ink);text-shadow:0 0 14px rgba(0,0,0,.45),0 0 3px rgba(0,0,0,.5)}
+  #brand small{display:block;margin-top:7px;font-family:"Cormorant Garamond",serif;font-style:italic;font-weight:300;font-size:13px;letter-spacing:.04em;color:var(--ink);opacity:.82}
+  #status{position:fixed;left:calc(env(safe-area-inset-left) + 18px);top:calc(env(safe-area-inset-top) + 64px);font-size:12px;letter-spacing:.04em;
+    pointer-events:none;white-space:pre-line;line-height:1.9;max-width:calc(100vw - 130px);z-index:2;color:var(--ink)}
+  #status:not(:empty){background:var(--pill);padding:4px 10px;border-radius:2px}
+  .btn{appearance:none;font:inherit;font-size:12px;letter-spacing:.06em;color:var(--ink);background:var(--pill);border:1px solid var(--line);
+    border-radius:999px;height:36px;min-width:36px;padding:0 15px;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);white-space:nowrap}
+  .btn:active{border-color:var(--ink)}
+  .mono{font-family:"Spline Sans Mono",monospace;font-weight:400;font-size:10px;letter-spacing:.16em}
+  #rec.on{border-color:var(--acc);color:#fff;background:var(--acc)}
+  #fx.on{background:var(--ink);color:#1b1d20;border-color:transparent}
+  .tb{position:fixed;right:calc(env(safe-area-inset-right) + 14px);z-index:3;display:none}
+  .live .tb{display:block}
+  #gear{top:calc(env(safe-area-inset-top) + 12px);padding:0;font-size:15px}
+  #flip{top:calc(env(safe-area-inset-top) + 56px)}
+  #bar{position:fixed;right:0;bottom:0;left:0;display:none;justify-content:center;gap:7px;align-items:center;z-index:3;
+    padding:14px 10px calc(env(safe-area-inset-bottom) + 18px);pointer-events:none;flex-wrap:wrap}
+  .live #bar{display:flex}
+  #bar .btn{pointer-events:auto}
+  #shot{width:42px;height:42px;padding:0;position:relative}
+  #shot::after{content:"";position:absolute;inset:13px;border-radius:50%;border:1px solid var(--ink)}
+  #scene{min-width:112px}
+  #panel{position:fixed;right:calc(env(safe-area-inset-right) + 14px);top:calc(env(safe-area-inset-top) + 100px);z-index:3;width:min(292px,calc(100vw - 28px));
+    padding:14px 16px;border:1px solid var(--line);border-radius:4px;background:rgba(22,24,27,.9);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+    display:flex;flex-direction:column;gap:10px;transition:opacity .25s;max-height:calc(100dvh - 190px);overflow:auto}
+  #panel.hide{opacity:0;pointer-events:none}
+  .sl{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11.5px;color:var(--dim)}
+  .sl input{width:136px;accent-color:var(--apple)}
+  .row{display:flex;flex-wrap:wrap;gap:7px}
+  .row .btn{height:30px;font-size:11px;padding:0 12px}
+  .row .btn.sel{border-color:var(--ink);background:rgba(238,235,227,.14)}
+  #panel .note{font-size:11px;line-height:1.9;color:var(--dim)}
+  #start{position:fixed;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;text-align:center;
+    background:radial-gradient(120% 90% at 50% 30%,#a9b8c1 0%,#8a9ca8 46%,#56656c 100%)}
+  #start canvas{width:clamp(140px,40vw,210px);height:auto;aspect-ratio:1}
+  #start h1{margin:2px 0 0;font-family:"Cormorant Garamond",serif;font-weight:300;font-size:clamp(34px,9.6vw,56px);letter-spacing:.34em;padding-left:.34em;line-height:1;color:#15171a}
+  #start .jp{font-size:13px;letter-spacing:.3em;padding-left:.3em;color:rgba(21,23,26,.72)}
+  #start .ceci{font-family:"La Belle Aurore",cursive;font-size:22px;color:#15171a;margin-top:2px}
+  #start p{margin:6px 0 0;max-width:330px;font-size:13.5px;line-height:2.05;color:rgba(21,23,26,.86)}
+  #go{appearance:none;font:inherit;font-family:"Spline Sans Mono",monospace;font-size:12px;letter-spacing:.42em;padding:13px 32px 13px 38px;border-radius:999px;
+    border:1px solid rgba(21,23,26,.6);background:transparent;color:#15171a;margin-top:8px}
+  #go:active{background:#15171a;color:#cfd4d2}
+  #err{color:#7a1016;font-size:12.5px;line-height:1.8;max-width:340px;white-space:pre-line;min-height:1em}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<video id="vid" playsinline muted autoplay></video>
+<div id="brand">KAKUSU<small id="sub">Le Fils de l'homme, 1964 ─ 人の子</small></div>
+<div id="status"></div>
+
+<button class="btn tb" id="gear" aria-label="調整">⚙</button>
+<button class="btn tb" id="flip">⟲ カメラ</button>
+<div id="bar">
+  <button class="btn" id="scene">人の子</button>
+  <button class="btn" id="fx">絵の中へ</button>
+  <button class="btn mono" id="rec">● REC</button>
+  <button class="btn" id="shot" aria-label="いまの画面を保存"></button>
+</div>
+<div id="panel" class="hide">
+  <div class="row" id="props">
+    <button class="btn" id="pApple">林檎</button><button class="btn" id="pHat">山高帽</button><button class="btn" id="pTie">ネクタイ</button>
+  </div>
+  <label class="sl">空がのぞく量<input id="holes" type="range" min="0" max="2" step="0.05" value="1"></label>
+  <label class="sl">空に掛かる人<input id="crowd" type="range" min="0" max="1.6" step="0.05" value="1"></label>
+  <label class="sl">絵の具の平らさ<input id="paint" type="range" min="0.5" max="2.2" step="0.05" value="1"></label>
+  <div class="row">
+    <button class="btn" id="pCap">題字：あり</button>
+    <button class="btn" id="snd">音：あり</button>
+    <button class="btn" id="clear">空を片づける</button>
+  </div>
+  <div class="note">止まれば林檎が顔を隠し、動けば顔がのぞく。<br>動いたところは体に昼の空が開き、その瞬間のあなたが空に掛かる。<br>画面をタップしても一人掛かる。</div>
+</div>
+
+<div id="start">
+  <canvas id="logo" width="420" height="420"></canvas>
+  <h1>KAKUSU</h1>
+  <div class="jp">見えているものが隠しているもの</div>
+  <div class="ceci">Ceci n'est pas un visage.</div>
+  <p>あなたはマグリットの絵の中の人になる。<br>止まれば青林檎が顔を隠し、動けば顔がのぞき、<br>体のあいだから昼の空がのぞく。</p>
+  <button id="go">START</button>
+  <div id="err"></div>
+</div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const cv = $('cv'), vid = $('vid');
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+const smooth = (a, b, x) => { const t = clamp((x - a)/(b - a), 0, 1); return t*t*(3 - 2*t); };
+const lerp = (a, b, t) => a + (b - a)*t;
+const fin = v => typeof v === 'number' && isFinite(v);
+function srand(seed){ let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) >>> 0; let t = a; t = Math.imul(t ^ t >>> 15, t | 1); t ^= t + Math.imul(t ^ t >>> 7, t | 61); return ((t ^ t >>> 14) >>> 0)/4294967296; }; }
+let rnd = Math.random;
+const nowS = () => performance.now()/1000;
+
+let sayT = 0;
+function say(m, ms){ $('status').textContent = m || ''; clearTimeout(sayT); if (m && ms) sayT = setTimeout(() => { $('status').textContent = ''; }, ms); }
+
+/* ================= the four paintings ================= */
+const SCENES = [
+  { id: 'FILS', jp: '人の子', title: "Le Fils de l'homme, 1964", cap: "Ceci n'est pas un visage.", apple: 1, hat: 1, tie: 1, crowd: .35, holes: 1, full: 0, night: 0,
+    coat: [[.055,.06,.072],[.2,.215,.24]], skin: [[.50,.33,.29],[.93,.79,.68]], shirt: [.9,.89,.86], key: [-.55, .6, .58], tint: [1,1,1], capCol: '#1b1d1f', theme: '#8fa5b4' },
+  { id: 'GOLCONDE', jp: 'ゴルコンダ', title: 'Golconde, 1953', cap: "Ceci n'est pas moi.", apple: 0, hat: 1, tie: 0, crowd: 1.1, holes: .55, full: 0, night: 0,
+    coat: [[.05,.055,.065],[.19,.2,.23]], skin: [[.55,.38,.32],[.95,.82,.71]], shirt: [.92,.9,.86], key: [-.6, .55, .58], tint: [1,1,1], capCol: '#2a2420', theme: '#9fbad0' },
+  { id: 'EMPIRE', jp: '光の帝国', title: "L'Empire des lumières, 1954", cap: "Ceci n'est pas la nuit.", apple: 0, hat: 1, tie: 0, crowd: 0, holes: 1.15, full: 0, night: 1,
+    coat: [[.05,.055,.06],[.22,.21,.2]], skin: [[.45,.3,.24],[.96,.8,.62]], shirt: [.88,.84,.76], key: [-.5, .3, .8], tint: [.5,.45,.4], capCol: '#e9dcc0', theme: '#0d100e' },
+  { id: 'FAMILLE', jp: '大家族', title: 'La Grande Famille, 1963', cap: "Ceci n'est pas le ciel.", apple: 0, hat: 1, tie: 0, crowd: 0, holes: 1, full: 1, night: 0,
+    coat: [[.05,.06,.07],[.2,.21,.24]], skin: [[.5,.33,.29],[.93,.79,.68]], shirt: [.9,.89,.86], key: [-.55, .6, .58], tint: [1,1,1], capCol: '#d9dedd', theme: '#1a2426' },
+];
+let sceneI = 0, SC = SCENES[0];
+let useApple = 1, useHat = 1, useTie = 1, HOLES = 1, CROWD = .35, PAINT = 1, capOn = true, sndOn = true;
+
+/* ================= camera ================= */
+let facing = 'user', stream = null, camOK = false;
+const camErr = e => 'カメラを起動できませんでした：' + (e && (e.message || e.name) || String(e)) + '\nHTTPS または localhost で開き、カメラの使用を許可してください。';
+async function startCam(){
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw new Error('getUserMedia is unavailable');
+  const s = await md.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = s; vid.srcObject = s; await vid.play().catch(() => {}); camOK = true;
+}
+const mirrored = () => facing === 'user';
+
+/* ================= geometry (device px; GL screen uv is y-up) ================= */
+let W = 2, H = 2, A = 1, SHORT = 2;
+let crop = [0, 0, 1, 1];
+function computeCrop(){ const vw = vid.videoWidth || 16, vh = vid.videoHeight || 9, va = vw/vh;
+  crop = va > A ? [(1 - A/va)/2, 0, A/va, 1] : [0, (1 - va/A)/2, 1, va/A]; }
+// video normalised (x right, y down, unmirrored) -> screen px, y up
+function v2s(x, y, out){ let sx = (x - crop[0])/crop[2]; if (mirrored()) sx = 1 - sx; out[0] = sx*W; out[1] = (1 - (y - crop[1])/crop[3])*H; return out; }
+
+/* ================= WebGL ================= */
+const gl = cv.getContext('webgl2', { alpha: false, antialias: false, premultipliedAlpha: true, preserveDrawingBuffer: false });
+const glOK = !!gl;
+const VS = `#version 300 es
+in vec2 p; out vec2 vUV; void main(){ vUV = p*.5 + .5; gl_Position = vec4(p, 0., 1.); }`;
+const VS_SPR = `#version 300 es
+in vec2 p; uniform vec2 uC, uX, uY; uniform vec4 uView; out vec2 vUV;
+void main(){ vec2 s = uC + p.x*uX + p.y*uY; vec2 c = (s - uView.xy)/uView.zw; vUV = p*.5 + .5; gl_Position = vec4(c*2. - 1., 0., 1.); }`;
+const COMMON = `#version 300 es
+precision highp float;
+in vec2 vUV; out vec4 o;
+uniform vec4 uCrop; uniform float uMir;
+vec2 cam(vec2 s){ float x = uMir > .5 ? 1. - s.x : s.x; return vec2(uCrop.x + x*uCrop.z, uCrop.y + (1. - s.y)*uCrop.w); }
+float h12(vec2 p){ vec3 q = fract(vec3(p.xyx)*.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y)*q.z); }
+float vn(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3. - 2.*f);
+  return mix(mix(h12(i), h12(i + vec2(1,0)), f.x), mix(h12(i + vec2(0,1)), h12(i + vec2(1,1)), f.x), f.y); }
+float fbm(vec2 p){ float a = .5, s = 0.; for (int i = 0; i < 4; i++){ s += a*vn(p); p = p*2.03 + 17.1; a *= .5; } return s; }
+`;
+const FS_COPY = COMMON + `uniform sampler2D uT; void main(){ o = texture(uT, vec2(vUV.x, 1. - vUV.y)); }`;
+const FS_STATE = COMMON + `
+uniform sampler2D uPrev, uVid, uMask; uniform float uDecay, uFirst, uSeg, uDiff, uSkinK; uniform vec2 uTexel;
+float skinOf(vec3 c){ float Y = dot(c, vec3(.299, .587, .114)); float cb = .564*(c.b - Y), cr = .713*(c.r - Y);
+  return smoothstep(.012, .045, cr)*(1. - smoothstep(.17, .24, cr))*smoothstep(-.19, -.12, cb)*(1. - smoothstep(.015, .07, cb))*smoothstep(.13, .26, Y); }
+void main(){
+  vec2 s = vUV; vec4 p = texture(uPrev, s);
+  float b = (texture(uPrev, s + vec2(uTexel.x, 0.)).r + texture(uPrev, s - vec2(uTexel.x, 0.)).r
+           + texture(uPrev, s + vec2(0., uTexel.y)).r + texture(uPrev, s - vec2(0., uTexel.y)).r)/4.;
+  b = mix(p.r, max(b, p.r*.8), uDiff);
+  vec2 q = uTexel*.3;
+  vec3 c = (texture(uVid, cam(s + q)).rgb + texture(uVid, cam(s - q)).rgb + texture(uVid, cam(s + vec2(q.x, -q.y))).rgb + texture(uVid, cam(s + vec2(-q.x, q.y))).rgb)*.25;
+  float l = dot(c, vec3(.299, .587, .114));
+  float m = uSeg > .5 ? texture(uMask, cam(s)).r : 1.;
+  float mot = max(smoothstep(.06, .17, abs(l - p.g)), smoothstep(.18, .5, abs(m - p.b)))*smoothstep(.2, .6, m);
+  float O = max(mot, b*uDecay)*smoothstep(.05, .35, m);
+  float sk = mix(p.a, skinOf(c), uSkinK);
+  if (uFirst > .5) { O = 0.; sk = skinOf(c); }
+  o = vec4(O, l, m, sk);
+}`;
+const FS_PERSON = COMMON + `
+uniform sampler2D uVid, uMask, uState, uSky;
+uniform vec4 uView; uniform vec2 uRes; uniform float uStep, uSeg, uFull, uHoles, uNight, uTime, uFaceOK;
+uniform vec2 uSkyOff, uLamp; uniform vec3 uKey; uniform vec4 uFace;
+uniform vec3 uCoatA, uCoatB, uSkinA, uSkinB, uShirt;
+float mk(vec2 s){ return uSeg > .5 ? texture(uMask, cam(s)).r : 1.; }
+void main(){
+  vec2 s = uView.xy + vUV*uView.zw;
+  vec2 px = 1./uRes; float sh = min(uRes.x, uRes.y);
+  float mb = (mk(s)*2. + mk(s + vec2(1.5, 0.)*px) + mk(s - vec2(1.5, 0.)*px) + mk(s + vec2(0., 1.5)*px) + mk(s - vec2(0., 1.5)*px))/6.;
+  float a = uSeg > .5 ? smoothstep(.36, .64, mb) : 1.;
+  if (a < .003) { o = vec4(0.); return; }
+  // --- a flat, brushless oil surface: 7x7 Kuwahara ---
+  vec2 st = px*uStep;
+  vec3 m0 = vec3(0), m1 = vec3(0), m2 = vec3(0), m3 = vec3(0), q0 = vec3(0), q1 = vec3(0), q2 = vec3(0), q3 = vec3(0);
+  for (int j = -3; j <= 3; j++) for (int i = -3; i <= 3; i++) {
+    vec3 c = texture(uVid, cam(s + vec2(float(i), float(j))*st)).rgb; vec3 c2 = c*c;
+    if (i <= 0 && j <= 0) { m0 += c; q0 += c2; } if (i >= 0 && j <= 0) { m1 += c; q1 += c2; }
+    if (i <= 0 && j >= 0) { m2 += c; q2 += c2; } if (i >= 0 && j >= 0) { m3 += c; q3 += c2; }
+  }
+  m0 /= 16.; m1 /= 16.; m2 /= 16.; m3 /= 16.;
+  vec3 v0 = q0/16. - m0*m0, v1 = q1/16. - m1*m1, v2 = q2/16. - m2*m2, v3 = q3/16. - m3*m3;
+  float s0 = v0.r + v0.g + v0.b, s1 = v1.r + v1.g + v1.b, s2 = v2.r + v2.g + v2.b, s3 = v3.r + v3.g + v3.b;
+  vec3 c = m0; float bs = s0; if (s1 < bs) { bs = s1; c = m1; } if (s2 < bs) { bs = s2; c = m2; } if (s3 < bs) { bs = s3; c = m3; }
+  float Y = dot(c, vec3(.299, .587, .114));
+  float cb = .564*(c.b - Y), cr = .713*(c.r - Y);
+  float sat = max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b);
+  vec4 S = texture(uState, s);
+  float skin = smoothstep(.32, .6, S.a)*smoothstep(.08, .2, Y);
+  vec2 fd = (s - uFace.xy)*vec2(uRes.x/uRes.y, 1.); float fe = uFaceOK*(1. - smoothstep(.85, 1.08, length(vec2(fd.x/uFace.z, fd.y/uFace.w))));
+  skin = max(skin, fe*smoothstep(.07, .17, Y)*smoothstep(-.005, .03, cr)*.95);
+  // flesh: two or three soft planes, warm
+  float q = floor(Y*5.)/5.; float band = mix(Y, q + .1, .42);
+  vec3 flesh = mix(uSkinA, uSkinB, smoothstep(.12, .86, band));
+  flesh = mix(flesh, c*vec3(1.06, 1., .95), .22);
+  // clothes: a black overcoat; a white shirt stays white
+  vec3 coat = mix(uCoatA, uCoatB, smoothstep(.02, .78, Y));
+  float white = smoothstep(.6, .8, Y)*(1. - smoothstep(.1, .22, sat));
+  vec3 cloth = mix(coat, uShirt*(.8 + .2*smoothstep(.6, .95, Y)), white);
+  vec3 col = mix(cloth, flesh, skin);
+  // one light from the upper left: normals from the outline at two scales
+  float d1 = sh*.012, d2 = sh*.04;
+  vec2 g1 = vec2(mk(s + vec2(d1, 0.)*px) - mk(s - vec2(d1, 0.)*px), mk(s + vec2(0., d1)*px) - mk(s - vec2(0., d1)*px));
+  vec2 g2 = vec2(mk(s + vec2(d2, 0.)*px) - mk(s - vec2(d2, 0.)*px), mk(s + vec2(0., d2)*px) - mk(s - vec2(0., d2)*px));
+  vec3 N = normalize(vec3(-(g1*.7 + g2*.9), .55));
+  float lam = dot(N, normalize(uKey));
+  col *= mix(1., .7 + .5*lam/max(normalize(uKey).z, .2)*.62, .75);
+  // paint: a faint drag of the brush, never a visible stroke
+  vec2 bp = s*uRes/(sh*.005); float br = vn(vec2(bp.x*.35 + bp.y*.12, bp.y*1.6));
+  col *= .975 + .05*br;
+  // the night of the Empire: lit only by the street lamp
+  if (uNight > .0) {
+    vec2 L2 = (uLamp - s)*vec2(uRes.x/uRes.y, 1.); float dist = length(L2);
+    vec3 L = normalize(vec3(L2, .28)); float lb = max(dot(N, L), 0.);
+    float fall = 1./(1. + dist*dist*5.5);
+    vec3 lit = col*(.16 + (lb*1.35 + .18)*fall*vec3(1.3, 1.0, .62)) + vec3(.06, .04, .01)*fall*smoothstep(.0, .6, 1. - N.z);
+    float rimTop = max(N.y, 0.)*(1. - N.z);
+    lit += vec3(.2, .3, .46)*rimTop*.9 + vec3(.012, .016, .024);
+    col = mix(col, lit, uNight);
+  }
+  // the sky behind: where you moved, the body opens onto a daylight sky
+  float n = fbm(s*vec2(uRes.x/uRes.y, 1.)*6. + vec2(uTime*.02, 0.));
+  float hole = smoothstep(.5, .53, S.r*uHoles*1.25 + (n - .5)*.38);
+  hole *= 1. - smoothstep(.2, .7, fe)*.94;   // the face stays yours; the body opens
+  hole = max(hole, uFull);
+  vec2 su = s*vec2(uRes.x/uRes.y, 1.)*.62 + uSkyOff + (uFull > .5 ? (vec2(n, fbm(s*5. + 3.)) - .5)*S.r*.08 : vec2(0.));
+  vec3 sky = texture(uSky, su).rgb;
+  sky *= mix(vec3(.86, .9, .97), vec3(1.07, 1.06, 1.03), 1. - s.y);
+  col = mix(col, sky, hole);
+  o = vec4(col*a, a);
+}`;
+const FS_SPR = COMMON + `
+uniform sampler2D uT, uSky; uniform int uMode; uniform float uA; uniform vec4 uSub; uniform vec3 uTint; uniform vec2 uRes, uSkyOff; uniform vec4 uView;
+void main(){
+  vec2 t = vUV;
+  if (uMode == 1) { float d = length((t - .5)*2.); float a = (1. - smoothstep(.2, 1., d))*uA; o = vec4(0., 0., 0., a); return; }
+  if (uMode == 3) { vec4 c = texture(uT, uSub.xy + t*uSub.zw); float f = smoothstep(0., .34, t.y); o = c*uA*f; return; }
+  vec4 c = texture(uT, vec2(t.x, 1. - t.y));
+  if (uMode == 2) { vec2 s = uView.xy + gl_FragCoord.xy/uRes*uView.zw; vec3 sky = texture(uSky, s*vec2(uRes.x/uRes.y, 1.)*.62 + uSkyOff).rgb;
+    sky *= mix(vec3(.86, .9, .97), vec3(1.07, 1.06, 1.03), 1. - s.y); o = vec4(sky*c.a, c.a)*uA; return; }
+  o = vec4(c.rgb*uTint, c.a)*uA;
+}`;
+const FS_PRESENT = COMMON + `
+uniform sampler2D uComp, uVid, uEasel; uniform float uT, uTime, uPaint; uniform vec2 uRes; uniform vec4 uRect; uniform float uRectA;
+void main(){
+  vec2 s = vUV; vec2 px = 1./uRes;
+  vec3 camc = texture(uVid, cam(s)).rgb;
+  vec3 col = camc;
+  if (uPaint > .5) {
+    vec2 r0 = uRect.xy, r1 = uRect.zw, rs = r1 - r0;
+    vec2 q = (s - r0)/rs;
+    float edge = 7.*px.y/rs.y*min(1., rs.y*2.2);
+    // shadow the canvas throws on the room
+    vec2 dd = max(max(r0 - s, s - r1), 0.)*vec2(uRes.x/uRes.y, 1.);
+    col *= 1. - .42*uRectA*exp(-length(dd + vec2(0., .0))*28.)*step(.0001, length(dd));
+    // the easel: canvas sits on [.1875,.8125] x [.414,.922] of its picture
+    vec2 eu = vec2(mix(.1875, .8125, q.x), mix(.4140625, .921875, q.y));
+    if (eu.x > 0. && eu.x < 1. && eu.y > 0. && eu.y < 1.) { vec4 e = texture(uEasel, vec2(eu.x, 1. - eu.y))*uRectA; col = e.rgb + col*(1. - e.a); }
+    if (q.x >= 0. && q.x <= 1. && q.y >= 0. && q.y <= 1.) {
+      vec3 p = texture(uComp, s).rgb;
+      // canvas weave and film grain, on the painting only
+      vec2 g = s*uRes; float w = sin(g.x*1.55)*sin(g.y*1.55);
+      p *= .987 + .026*w;
+      float gr = h12(floor(g/1.5) + floor(uTime*24.)*vec2(7.1, 3.7)) - .5; p += gr*.035;
+      vec2 vq = s - .5; p *= 1. - .22*dot(vq, vq)*uT;
+      // the turned edge of the stretched canvas
+      float ex = min(min(q.x, 1. - q.x)*rs.x/rs.y, min(q.y, 1. - q.y));
+      float side = 1. - smoothstep(edge*.6, edge, ex);
+      vec3 linen = vec3(.86, .82, .74)*(.9 + .1*sin(g.y*2.));
+      p = mix(p, linen, side*step(uT, .999));
+      col = mix(col, p, uRectA);
+    }
+  }
+  o = vec4(col, 1.);
+}`;
+function sh(type, src){ const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) { const e = gl.getShaderInfoLog(s); console.error(e, src.split('\n').map((l, i) => (i + 1) + ' ' + l).join('\n')); throw new Error('shader: ' + e); } return s; }
+function prog(vs, fs){ const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'p'); gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error('link: ' + gl.getProgramInfoLog(p));
+  const u = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); for (let i = 0; i < n; i++) { const a = gl.getActiveUniform(p, i); u[a.name] = gl.getUniformLocation(p, a.name); }
+  return { p, u }; }
+let P = {}, vboTri, vboQuad, texVid, texMask, texBg, texSky, texHat, texApple, texTie, texEasel, texCap, comp, atlas, stA, stB, glReady = false;
+const SW = 200; let SH = 112;
+function mkTex(filter = gl.LINEAR, wrap = gl.CLAMP_TO_EDGE){ const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0])); return t; }
+function mkFbo(w, h){ const t = mkTex(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); return { t, f, w, h }; }
+function freeFbo(o){ if (!o) return; gl.deleteTexture(o.t); gl.deleteFramebuffer(o.f); }
+function upCanvas(t, c, premul){ gl.bindTexture(gl.TEXTURE_2D, t); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, !!premul);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false); }
+const AT = 1536, CW = 192, CH = 288, ACOLS = AT/CW | 0, AROWS = AT/CH | 0, NSLOT = ACOLS*AROWS;
+function initGL(){
+  P.copy = prog(VS, FS_COPY); P.state = prog(VS, FS_STATE); P.person = prog(VS, FS_PERSON); P.spr = prog(VS_SPR, FS_SPR); P.present = prog(VS, FS_PRESENT);
+  vboTri = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vboTri); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  vboQuad = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vboQuad); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  texVid = mkTex(); texMask = mkTex(); texBg = mkTex(); texSky = mkTex(gl.LINEAR, gl.REPEAT);
+  texHat = mkTex(); texApple = mkTex(); texTie = mkTex(); texEasel = mkTex(); texCap = mkTex();
+  gl.bindTexture(gl.TEXTURE_2D, texMask); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([0]));
+  upCanvas(texHat, HAT, true); upCanvas(texApple, APPLE, true); upCanvas(texTie, TIE, true); upCanvas(texEasel, EASEL, true); upCanvas(texSky, SKY, false);
+  atlas = mkFbo(AT, AT); gl.bindFramebuffer(gl.FRAMEBUFFER, atlas.f); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  glReady = true;
+}
+function bindTri(){ gl.bindBuffer(gl.ARRAY_BUFFER, vboTri); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0); }
+function bindQuad(){ gl.bindBuffer(gl.ARRAY_BUFFER, vboQuad); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0); }
+function tex(unit, t, prg, name){ gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); if (prg.u[name]) gl.uniform1i(prg.u[name], unit); }
+function camU(prg){ gl.uniform4f(prg.u.uCrop, crop[0], crop[1], crop[2], crop[3]); gl.uniform1f(prg.u.uMir, mirrored() ? 1 : 0); }
+
+/* ================= painted things (2D, once) ================= */
+const mkC = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+const HAT = (() => { const c = mkC(512, 512), x = c.getContext('2d');
+  // brim, curling up at both sides
+  x.beginPath(); x.moveTo(26, 336); x.bezierCurveTo(70, 380, 170, 372, 256, 372); x.bezierCurveTo(342, 372, 442, 380, 486, 336);
+  x.bezierCurveTo(500, 360, 470, 404, 400, 414); x.bezierCurveTo(330, 424, 182, 424, 112, 414); x.bezierCurveTo(42, 404, 12, 360, 26, 336); x.closePath();
+  let g = x.createLinearGradient(0, 336, 0, 424); g.addColorStop(0, '#34343a'); g.addColorStop(.45, '#151518'); g.addColorStop(1, '#060607'); x.fillStyle = g; x.fill();
+  // crown
+  x.beginPath(); x.moveTo(114, 380); x.bezierCurveTo(100, 252, 146, 116, 256, 110); x.bezierCurveTo(366, 116, 412, 252, 398, 380); x.closePath();
+  g = x.createRadialGradient(192, 178, 6, 240, 262, 236); g.addColorStop(0, '#6b6b72'); g.addColorStop(.16, '#3a3a3f'); g.addColorStop(.55, '#17171a'); g.addColorStop(1, '#070708');
+  x.fillStyle = g; x.fill();
+  x.save(); x.clip();
+  x.fillStyle = '#101012'; x.fillRect(0, 320, 512, 62);                             // the ribbon
+  g = x.createLinearGradient(0, 320, 0, 382); g.addColorStop(0, 'rgba(255,255,255,.1)'); g.addColorStop(.12, 'rgba(255,255,255,0)'); g.addColorStop(1, 'rgba(0,0,0,.35)');
+  x.fillStyle = g; x.fillRect(0, 320, 512, 62);
+  x.strokeStyle = 'rgba(210,210,220,.16)'; x.lineWidth = 10; x.beginPath(); x.moveTo(150, 300); x.bezierCurveTo(140, 230, 170, 160, 224, 132); x.stroke();   // the sheen of felt
+  x.restore();
+  x.fillStyle = '#0b0b0d'; x.beginPath(); x.moveTo(150, 350); x.lineTo(124, 334); x.lineTo(126, 368); x.closePath(); x.moveTo(150, 350); x.lineTo(176, 334); x.lineTo(174, 368); x.closePath(); x.fill();   // the bow
+  x.fillStyle = '#18181b'; x.fillRect(144, 340, 12, 20);
+  // the front lip of the brim over the crown's foot
+  x.beginPath(); x.moveTo(60, 370); x.bezierCurveTo(140, 394, 372, 394, 452, 370); x.bezierCurveTo(430, 396, 330, 404, 256, 404); x.bezierCurveTo(182, 404, 82, 396, 60, 370);
+  x.fillStyle = '#0d0d0f'; x.fill();
+  x.strokeStyle = 'rgba(200,200,210,.22)'; x.lineWidth = 2.5; x.beginPath(); x.moveTo(70, 372); x.bezierCurveTo(150, 396, 362, 396, 442, 372); x.stroke();
+  return c; })();
+const APPLE = (() => { const c = mkC(512, 512), x = c.getContext('2d');
+  // the stem and leaves first (behind the fruit's shoulder)
+  x.strokeStyle = '#4b3420'; x.lineWidth = 11; x.lineCap = 'round'; x.beginPath(); x.moveTo(258, 162); x.bezierCurveTo(262, 122, 270, 98, 286, 70); x.stroke();
+  const leaf = (cx, cy, L, a, c1, c2) => { x.save(); x.translate(cx, cy); x.rotate(a);
+    x.beginPath(); x.moveTo(0, 0); x.bezierCurveTo(L*.3, -L*.32, L*.8, -L*.26, L, 0); x.bezierCurveTo(L*.8, L*.26, L*.3, L*.3, 0, 0);
+    const g = x.createLinearGradient(0, -L*.3, 0, L*.3); g.addColorStop(0, c1); g.addColorStop(1, c2); x.fillStyle = g; x.fill();
+    x.strokeStyle = 'rgba(20,35,10,.55)'; x.lineWidth = 2; x.beginPath(); x.moveTo(L*.06, 0); x.quadraticCurveTo(L*.5, -L*.04, L*.94, 0); x.stroke(); x.restore(); };
+  leaf(280, 92, 120, -.5, '#5f7f2a', '#2f4716'); leaf(276, 96, 104, -2.5, '#4f6f22', '#263d12'); leaf(284, 84, 86, -1.35, '#6d8d31', '#35501a');
+  // the fruit
+  x.beginPath(); x.moveTo(256, 164); x.bezierCurveTo(304, 128, 428, 130, 446, 250); x.bezierCurveTo(462, 360, 394, 468, 304, 470);
+  x.bezierCurveTo(284, 470, 270, 460, 256, 460); x.bezierCurveTo(242, 460, 228, 470, 208, 470); x.bezierCurveTo(118, 468, 50, 360, 66, 250);
+  x.bezierCurveTo(84, 130, 208, 128, 256, 164); x.closePath();
+  let g = x.createRadialGradient(196, 236, 10, 250, 300, 250); g.addColorStop(0, '#d9e59a'); g.addColorStop(.2, '#a9c155'); g.addColorStop(.62, '#6f8f2e'); g.addColorStop(1, '#344d16');
+  x.fillStyle = g; x.fill();
+  x.save(); x.clip();
+  g = x.createRadialGradient(360, 210, 4, 360, 210, 120); g.addColorStop(0, 'rgba(206,170,60,.32)'); g.addColorStop(1, 'rgba(206,170,60,0)'); x.fillStyle = g; x.fillRect(0, 0, 512, 512);
+  g = x.createLinearGradient(0, 300, 0, 480); g.addColorStop(0, 'rgba(20,30,8,0)'); g.addColorStop(1, 'rgba(20,30,8,.45)'); x.fillStyle = g; x.fillRect(0, 0, 512, 512);
+  // a few paler specks in the skin
+  const r = srand(7); x.fillStyle = 'rgba(230,240,180,.18)';
+  for (let i = 0; i < 70; i++) { const a = r()*6.28, d = r()*170; x.beginPath(); x.arc(256 + Math.cos(a)*d, 310 + Math.sin(a)*d*.9, 1.4 + r()*1.6, 0, 7); x.fill(); }
+  x.restore();
+  g = x.createRadialGradient(256, 170, 2, 256, 172, 34); g.addColorStop(0, 'rgba(40,50,14,.75)'); g.addColorStop(1, 'rgba(40,50,14,0)'); x.fillStyle = g; x.beginPath(); x.arc(256, 172, 34, 0, 7); x.fill();
+  g = x.createRadialGradient(176, 236, 2, 176, 236, 46); g.addColorStop(0, 'rgba(255,255,235,.32)'); g.addColorStop(1, 'rgba(255,255,235,0)'); x.fillStyle = g; x.beginPath(); x.arc(176, 236, 46, 0, 7); x.fill();
+  return c; })();
+const TIE = (() => { const c = mkC(256, 512), x = c.getContext('2d');
+  let g = x.createLinearGradient(60, 0, 196, 0); g.addColorStop(0, '#6e1218'); g.addColorStop(.42, '#b3262e'); g.addColorStop(1, '#5c0f14');
+  x.fillStyle = g;
+  x.beginPath(); x.moveTo(92, 6); x.lineTo(164, 6); x.lineTo(150, 74); x.lineTo(106, 74); x.closePath(); x.fill();              // the knot
+  x.beginPath(); x.moveTo(108, 78); x.lineTo(148, 78); x.lineTo(196, 420); x.lineTo(128, 504); x.lineTo(60, 420); x.closePath(); x.fill();
+  x.fillStyle = 'rgba(0,0,0,.28)'; x.fillRect(104, 70, 48, 10);
+  x.strokeStyle = 'rgba(255,220,220,.12)'; x.lineWidth = 4; x.beginPath(); x.moveTo(120, 90); x.lineTo(100, 400); x.stroke();
+  return c; })();
+const EASEL = (() => { const c = mkC(512, 512), x = c.getContext('2d');
+  const wood = (x0, y0, x1, y1, w) => { const g = x.createLinearGradient(x0 - w, 0, x0 + w, 0); g.addColorStop(0, '#5b4128'); g.addColorStop(.5, '#9a7548'); g.addColorStop(1, '#4a3420');
+    x.strokeStyle = g; x.lineWidth = w; x.lineCap = 'butt'; x.beginPath(); x.moveTo(x0, y0); x.lineTo(x1, y1); x.stroke(); };
+  wood(256, 4, 256, 512, 20); wood(170, 250, 70, 512, 18); wood(342, 250, 442, 512, 18);
+  x.fillStyle = '#7b5b36'; x.fillRect(236, 16, 40, 30); x.fillStyle = 'rgba(0,0,0,.25)'; x.fillRect(236, 40, 40, 6);
+  const g = x.createLinearGradient(0, 298, 0, 322); g.addColorStop(0, '#a17a4c'); g.addColorStop(1, '#5a3f25'); x.fillStyle = g; x.fillRect(84, 298, 344, 22);
+  x.fillStyle = 'rgba(0,0,0,.2)'; x.fillRect(84, 318, 344, 4);
+  return c; })();
+
+/* ================= backgrounds (painted per size and scene) ================= */
+const CLB = mkC(2, 2);
+function cloud(x, cx, cy, s, pal, r, flat = .5){
+  // a cluster of billows: big ones on top, smaller ones along a flat base
+  const puffs = [], n = 9 + (r()*7 | 0), wide = 1.5 + r()*1.1;
+  for (let i = 0; i < n; i++) { const u = (i/(n - 1) - .5)*wide; const rad = s*(.22 + .3*Math.exp(-u*u*1.6)*(.7 + r()*.6));
+    const py = -Math.exp(-u*u*1.4)*s*(.3 + r()*.35) + rad*.15; puffs.push([u*s + (r() - .5)*s*.14, Math.min(py, -rad*flat + s*.08), rad]); }
+  for (let i = 0; i < 4; i++) { const u = (r() - .5)*wide*.7, rad = s*(.26 + r()*.22); puffs.push([u*s, -s*(.38 + r()*.3) - rad*.2, rad]); }
+  const pad = s*.9, cw = Math.ceil(s*wide + pad*2 + s), chh = Math.ceil(s*2.4 + pad);
+  CLB.width = cw; CLB.height = chh; const o = CLB.getContext('2d'); o.clearRect(0, 0, cw, chh);
+  const ox = cw/2, oy = chh - pad*.7;
+  const blob = (dx, dy, k) => { o.beginPath(); for (const [px, py, rad] of puffs) { o.moveTo(ox + px + dx + rad*k, oy + py + dy); o.arc(ox + px + dx, oy + py + dy, rad*k, 0, 7); } o.fill(); };
+  o.filter = `blur(${Math.max(.6, s*.018)}px)`; o.fillStyle = pal[2]; blob(0, 0, 1);
+  o.globalCompositeOperation = 'source-atop';
+  o.filter = `blur(${s*.16}px)`; o.fillStyle = pal[1]; blob(-s*.08, -s*.12, .92);
+  o.filter = `blur(${s*.1}px)`; o.fillStyle = pal[0]; blob(-s*.14, -s*.2, .78);
+  o.filter = 'none'; o.globalCompositeOperation = 'source-over';
+  x.drawImage(CLB, cx - ox, cy - oy);
+}
+function skyGrad(x, y0, y1, c0, c1){ const g = x.createLinearGradient(0, y0, 0, y1); g.addColorStop(0, c0); g.addColorStop(1, c1); x.fillStyle = g; }
+function brushHaze(x, w, h, y0, y1, col, n, r){ x.fillStyle = col; for (let i = 0; i < n; i++) { const y = y0 + r()*(y1 - y0); x.globalAlpha = .04 + r()*.06;
+  x.fillRect(r()*w - w*.2, y, w*(.2 + r()*.5), 1 + r()*3); } x.globalAlpha = 1; }
+const BG = mkC(2, 2);
+let LAMP = [.2, .4];
+function paintBg(){
+  const w = W, h = H, s = SHORT; BG.width = w; BG.height = h; const x = BG.getContext('2d'); const r = srand(1234 + sceneI*77);
+  if (SC.id === 'FILS') {
+    const hz = h*.6, wall = h*.8;
+    skyGrad(x, 0, hz, '#8598a6', '#cdd2cf'); x.fillRect(0, 0, w, hz);
+    brushHaze(x, w, h, 0, hz, '#f2f1ea', 60, r);
+    const pal = ['#f4f3ee', '#c9cdcf', '#8d9aa3'];
+    for (let i = 0; i < 7; i++) cloud(x, w*(i/6)*1.1 - w*.05 + (r() - .5)*s*.2, hz*(.2 + r()*.55), s*(.1 + r()*.09), pal, r);
+    // the sea: dark grey-green, the horizon ruled
+    skyGrad(x, hz, wall, '#4a5d5c', '#2c3b3b'); x.fillRect(0, hz, w, wall - hz);
+    x.fillStyle = 'rgba(210,222,218,.5)'; x.fillRect(0, hz - 1, w, 2);
+    for (let i = 0; i < 260; i++) { const yy = hz + Math.pow(r(), 1.6)*(wall - hz), k = (yy - hz)/(wall - hz);
+      x.fillStyle = `rgba(215,225,220,${.12 + k*.3})`; const L = s*(.006 + k*.03); x.fillRect(r()*w, yy, L, Math.max(1, s*.0018*(.4 + k))); }
+    // the low wall of weathered stone
+    skyGrad(x, wall, h, '#a69a82', '#6f6654'); x.fillRect(0, wall, w, h - wall);
+    x.fillStyle = '#b9ae96'; x.fillRect(0, wall, w, s*.018); x.fillStyle = 'rgba(0,0,0,.22)'; x.fillRect(0, wall + s*.018, w, s*.008);
+    for (let i = 0; i < 900; i++) { x.fillStyle = r() < .5 ? 'rgba(60,52,40,.08)' : 'rgba(230,220,200,.07)'; x.fillRect(r()*w, wall + s*.026 + r()*(h - wall), 2 + r()*6, 1 + r()*3); }
+  } else if (SC.id === 'GOLCONDE') {
+    skyGrad(x, 0, h, '#93b1c9', '#dfe6e6'); x.fillRect(0, 0, w, h);
+    brushHaze(x, w, h, 0, h*.8, '#ffffff', 40, r);
+    const base = h*.84;
+    // back row: paler, bigger blocks
+    let xx = -s*.05; while (xx < w) { const bw = s*(.22 + r()*.2), bh = s*(.06 + r()*.08); x.fillStyle = '#cdbfa5'; x.fillRect(xx, base - bh, bw, bh + h);
+      x.fillStyle = '#b8aa90'; x.fillRect(xx, base - bh, s*.012, bh + h);
+      for (let yy = base - bh + s*.03; yy < h; yy += s*.06) for (let wx = xx + s*.03; wx < xx + bw - s*.04; wx += s*.055) { x.fillStyle = '#e9e3d4'; x.fillRect(wx - 2, yy - 2, s*.026 + 4, s*.036 + 4); x.fillStyle = '#4f4a43'; x.fillRect(wx, yy, s*.026, s*.036); }
+      xx += bw; }
+    // front row: red roofs
+    xx = -s*.03; while (xx < w) { const bw = s*(.2 + r()*.14), bh = s*(.09 + r()*.06), top = base + s*.02;
+      x.fillStyle = '#d8caac'; x.fillRect(xx, top, bw, h);
+      x.fillStyle = '#a5473a'; x.beginPath(); x.moveTo(xx - s*.01, top); x.lineTo(xx + bw*.5, top - bh); x.lineTo(xx + bw + s*.01, top); x.closePath(); x.fill();
+      x.fillStyle = 'rgba(0,0,0,.18)'; x.beginPath(); x.moveTo(xx + bw*.5, top - bh); x.lineTo(xx + bw + s*.01, top); x.lineTo(xx + bw*.5, top); x.closePath(); x.fill();
+      x.fillStyle = '#8c3b30'; x.fillRect(xx + bw*.7, top - bh*.9, s*.02, bh*.5);
+      for (let yy = top + s*.03; yy < h; yy += s*.065) for (let wx = xx + s*.028; wx < xx + bw - s*.04; wx += s*.06) { x.fillStyle = '#f1ece0'; x.fillRect(wx - 2, yy - 2, s*.03 + 4, s*.04 + 4); x.fillStyle = '#3c3935'; x.fillRect(wx, yy, s*.03, s*.04); }
+      xx += bw + s*.01; }
+  } else if (SC.id === 'EMPIRE') {
+    const tl = h*.5;
+    skyGrad(x, 0, tl, '#4f86c2', '#bcd4e8'); x.fillRect(0, 0, w, h);
+    const pal = ['#ffffff', '#eef2f6', '#b5c6d8'];
+    for (let i = 0; i < 6; i++) cloud(x, w*(i/5)*1.1 - w*.05 + (r() - .5)*s*.2, tl*(.18 + r()*.45), s*(.08 + r()*.08), pal, r);
+    // the night below: trees, a house, one street lamp, a pond
+    x.fillStyle = '#0b0e0c';
+    for (let i = 0; i < 46; i++) { const tx = r()*w, ty = tl*(.78 + r()*.4) + (Math.abs(tx/w - .5) < .22 ? s*.06 : -s*.02), rr = s*(.05 + r()*.08); x.beginPath(); x.arc(tx, ty, rr, 0, 7); x.fill(); }
+    x.fillRect(0, tl*1.05, w, h);
+    const hx0 = w*.56, hx1 = w*.56 + s*.42, hy = h*.56; x.fillStyle = '#16181a'; x.fillRect(hx0, hy, hx1 - hx0, h);
+    x.fillStyle = '#121413'; x.beginPath(); x.moveTo(hx0 - s*.02, hy); x.lineTo((hx0 + hx1)/2, hy - s*.1); x.lineTo(hx1 + s*.02, hy); x.closePath(); x.fill();
+    const win = (wx, wy) => { const g = x.createRadialGradient(wx + s*.018, wy + s*.028, 1, wx + s*.018, wy + s*.028, s*.07); g.addColorStop(0, 'rgba(255,200,110,.35)'); g.addColorStop(1, 'rgba(255,200,110,0)');
+      x.fillStyle = g; x.fillRect(wx - s*.06, wy - s*.05, s*.16, s*.16); x.fillStyle = '#f2c46c'; x.fillRect(wx, wy, s*.036, s*.056); x.fillStyle = '#5c4320'; x.fillRect(wx + s*.017, wy, 1.5, s*.056); };
+    win(hx0 + s*.07, hy + s*.08); win(hx0 + s*.3, hy + s*.08); win(hx0 + s*.3, hy + s*.22);
+    const lx = w*.2, ly = h*.6; LAMP = [lx/w, 1 - ly/h];
+    x.fillStyle = '#060706'; x.fillRect(lx - s*.006, ly, s*.012, h - ly);
+    let g = x.createRadialGradient(lx, ly, 1, lx, ly, s*.28); g.addColorStop(0, 'rgba(255,214,140,.55)'); g.addColorStop(.25, 'rgba(255,190,100,.16)'); g.addColorStop(1, 'rgba(255,190,100,0)');
+    x.fillStyle = g; x.fillRect(lx - s*.3, ly - s*.3, s*.6, s*.6);
+    x.fillStyle = '#fff2cf'; x.beginPath(); x.ellipse(lx, ly - s*.004, s*.014, s*.02, 0, 0, 7); x.fill();
+    x.fillStyle = '#0a0b0a'; x.fillRect(lx - s*.02, ly - s*.034, s*.04, s*.01);
+    // the pond gives back the lamp and the windows
+    const py = h*.86; x.fillStyle = '#0e1413'; x.fillRect(0, py, w, h - py);
+    g = x.createLinearGradient(0, py, 0, h); g.addColorStop(0, 'rgba(255,205,120,.3)'); g.addColorStop(1, 'rgba(255,205,120,0)');
+    x.fillStyle = g; for (let i = 0; i < 18; i++) x.fillRect(lx - s*.02 + (r() - .5)*s*.03, py + i*(h - py)/18, s*(.02 + r()*.03), 1.5);
+    x.fillStyle = 'rgba(180,200,220,.06)'; x.fillRect(0, py, w, 1.5);
+  } else {
+    const hz = h*.6;
+    skyGrad(x, 0, hz, '#141c1e', '#3a4a4b'); x.fillRect(0, 0, w, hz);
+    const pal = ['#56605f', '#333d3e', '#1a2123'];
+    for (let i = 0; i < 9; i++) cloud(x, w*(i/8)*1.1 - w*.05 + (r() - .5)*s*.2, hz*(.15 + r()*.7), s*(.1 + r()*.1), pal, r);
+    skyGrad(x, hz, h, '#1d2a2b', '#0b1112'); x.fillRect(0, hz, w, h - hz);
+    x.fillStyle = 'rgba(160,175,170,.35)'; x.fillRect(0, hz - 1, w, 1.5);
+    for (let i = 0; i < 340; i++) { const yy = hz + Math.pow(r(), 1.3)*(h - hz), k = (yy - hz)/(h - hz);
+      x.strokeStyle = `rgba(225,232,228,${.1 + k*.5})`; x.lineWidth = Math.max(1, s*.002*(.5 + k*2)); const L = s*(.01 + k*.07), x0 = r()*w;
+      x.beginPath(); x.moveTo(x0, yy); x.quadraticCurveTo(x0 + L*.5, yy - s*.006*k, x0 + L, yy); x.stroke(); }
+  }
+  // oil on canvas: a thin varnish of noise over everything
+  const r2 = srand(99); for (let i = 0; i < w*h/260; i++) { x.fillStyle = r2() < .5 ? 'rgba(0,0,0,.035)' : 'rgba(255,255,255,.03)'; x.fillRect(r2()*w, r2()*h, 1 + r2()*2, 1 + r2()*2); }
+  if (gl) upCanvas(texBg, BG, false);
+}
+const SKY = (() => { const c = mkC(1024, 1024), x = c.getContext('2d'); const r = srand(31);
+  x.fillStyle = '#6f9fd0'; x.fillRect(0, 0, 1024, 1024);
+  for (let i = 0; i < 90; i++) { x.fillStyle = `rgba(255,255,255,${.02 + r()*.04})`; x.fillRect(r()*1024, r()*1024, 80 + r()*300, 2 + r()*4); }
+  const pal = ['#ffffff', '#f0f3f7', '#a9bfd6'];
+  for (let i = 0; i < 16; i++) { const cx = r()*1024, cy = r()*1024, s = 60 + r()*70;
+    for (const ox of [-1024, 0, 1024]) for (const oy of [-1024, 0, 1024]) { const rr = srand(i*13 + 5); cloud(x, cx + ox, cy + oy, s, pal, rr); } }
+  return c; })();
+function paintCap(){
+  const c = mkC(1024, 160), x = c.getContext('2d'); x.clearRect(0, 0, 1024, 160);
+  x.fillStyle = SC.capCol; x.font = '76px "La Belle Aurore", cursive'; x.textAlign = 'left'; x.textBaseline = 'middle'; x.fillText(SC.cap, 20, 84);
+  if (gl) upCanvas(texCap, c, true);
+}
+
+/* ================= person mask (MediaPipe or the test hook) ================= */
+let hasSeg = false, lastSegAt = -1e9, MW = 0, MH = 0, MU8 = null;
+const GW = 48; let GH = 48; let G0 = null, G1 = null;     // a coarse screen-space copy of the mask for the box and the motion
+let bbox = null, maskMot = 0, bodyV = [0, 0], bodyC = null, bodyAt = 0;
+function ingestSeg(data, w, h, t){
+  if (!(w > 0) || !(h > 0) || !Number.isInteger(w) || !Number.isInteger(h) || w*h > 4e6) return false;
+  if (!data || typeof data.length !== 'number' || data.length < w*h) return false;
+  if (!MU8 || MU8.length !== w*h) MU8 = new Uint8Array(w*h);
+  MW = w; MH = h;
+  for (let i = 0; i < w*h; i++) { const v = +data[i]; MU8[i] = v > 0 ? (v < 1 ? v*255 | 0 : 255) : 0; }
+  hasSeg = true; lastSegAt = t;
+  if (gl) { gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texMask); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, MU8); }
+  coarse(t); return true;
+}
+function coarse(t){
+  GH = Math.max(8, Math.round(GW*H/W)); if (!G0 || G0.length !== GW*GH) { G0 = new Float32Array(GW*GH); G1 = new Float32Array(GW*GH); }
+  const tmp = G1; G1 = G0; G0 = tmp;  // G1 = previous
+  let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9, n = 0, sx = 0, sy = 0, d = 0, m = 0;
+  for (let j = 0; j < GH; j++) for (let i = 0; i < GW; i++) {
+    let su = (i + .5)/GW; if (mirrored()) su = 1 - su; const sv = (j + .5)/GH;          // sv from the top
+    const u = crop[0] + su*crop[2], v = crop[1] + sv*crop[3];
+    const mv = MU8[clamp(v*MH | 0, 0, MH - 1)*MW + clamp(u*MW | 0, 0, MW - 1)]/255, k = j*GW + i;
+    G0[k] = mv; d += Math.abs(mv - G1[k]); m += mv;
+    if (mv > .5) { n++; const X = (i + .5)/GW*W, Y = (1 - (j + .5)/GH)*H; sx += X; sy += Y; if (X < x0) x0 = X; if (X > x1) x1 = X; if (Y < y0) y0 = Y; if (Y > y1) y1 = Y; }
+  }
+  if (n > 6) {
+    bbox = { x0: x0 - W/GW, x1: x1 + W/GW, y0: Math.max(0, y0 - H/GH), y1: y1 + H/GH };
+    const c = [sx/n, sy/n];
+    if (bodyC && t > bodyAt) { const k = clamp((t - bodyAt)*8, 0, 1), dtb = Math.max(t - bodyAt, 1/60);
+      bodyV[0] += ((c[0] - bodyC[0])/dtb/SHORT - bodyV[0])*k; bodyV[1] += ((c[1] - bodyC[1])/dtb/SHORT - bodyV[1])*k; }
+    bodyC = c; bodyAt = t;
+    const inst = m > 3 ? clamp(d/m*6, 0, 2) : 0; maskMot += (inst - maskMot)*.35;
+  } else { bbox = null; bodyC = null; bodyV[0] = bodyV[1] = 0; maskMot *= .6; }
+}
+
+/* ================= the face: hat, apple, tie ================= */
+const F = { ok: false, lostAt: -1e9, seenAt: -1e9, w: 0, h: 0, up: [0, 1], ang: 0, top: [0, 0], nose: [0, 0], chin: [0, 0], c: [0, 0], vel: [0, 0], ell: [0, 0, 1, 1], fade: 0 };
+const AP = { p: [0, 0], v: [0, 0], rot: 0, vr: 0, init: false };
+const HT = { p: [0, 0], v: [0, 0], lift: 0, vl: 0, ang: 0, drop: 0, init: false };
+const TMP = [0, 0], TP = [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0]];
+const IDX = [10, 152, 234, 454, 1, 33, 263];
+let faceMove = 0;
+function okPt(p){ return p && fin(p.x) && fin(p.y) && Math.abs(p.x) < 4 && Math.abs(p.y) < 4; }
+function ingestFace(lm, t){
+  if (!lm || !Array.isArray(lm) && typeof lm.length !== 'number') return lostFace(t);
+  if (lm.length < 468) return lostFace(t);
+  for (let k = 0; k < IDX.length; k++) { const p = lm[IDX[k]]; if (!okPt(p)) return lostFace(t); v2s(p.x, p.y, TP[k]); }
+  const [top, chin, cl, cr, nose] = TP;
+  const w = Math.hypot(cr[0] - cl[0], cr[1] - cl[1]), h = Math.hypot(top[0] - chin[0], top[1] - chin[1]);
+  if (!(w > SHORT*.02) || !(h > SHORT*.02) || w > SHORT*3 || h > SHORT*3) return lostFace(t);
+  const ux = (top[0] - chin[0])/h, uy = (top[1] - chin[1])/h;
+  const c = [(cl[0] + cr[0])/2, (top[1] + chin[1])/2*.5 + (cl[1] + cr[1])/4];
+  const wasLost = !F.ok || t - F.seenAt > 1;
+  const dt = clamp(t - F.seenAt, 1/120, .5);
+  if (!wasLost) { const k = clamp(dt*10, 0, 1); F.vel[0] += (((nose[0] - F.nose[0])/dt)/w - F.vel[0])*k; F.vel[1] += (((nose[1] - F.nose[1])/dt)/w - F.vel[1])*k; }
+  else { F.vel[0] = F.vel[1] = 0; }
+  const sm = wasLost ? 1 : clamp(dt*22, .3, 1);
+  const mix2 = (a, b) => { a[0] += (b[0] - a[0])*sm; a[1] += (b[1] - a[1])*sm; };
+  if (wasLost) { F.top = [...top]; F.chin = [...chin]; F.nose = [...nose]; F.c = c; F.w = w; F.h = h; F.up = [ux, uy]; }
+  else { mix2(F.top, top); mix2(F.chin, chin); mix2(F.nose, nose); mix2(F.c, c); F.w += (w - F.w)*sm; F.h += (h - F.h)*sm; F.up[0] += (ux - F.up[0])*sm; F.up[1] += (uy - F.up[1])*sm; }
+  const ul = Math.hypot(F.up[0], F.up[1]) || 1; F.up[0] /= ul; F.up[1] /= ul;
+  F.ang = Math.atan2(-F.up[0], F.up[1]);
+  F.ell = [(cl[0] + cr[0])/2/W, (top[1]*.45 + chin[1]*.55)/H, w*.56/H, h*.6/H];
+  if (wasLost) { AP.init = false; HT.init = false; HT.drop = 1; }
+  F.ok = true; F.seenAt = t;
+  faceMove = Math.hypot(F.vel[0], F.vel[1]);
+  return true;
+}
+function lostFace(t){ if (F.ok) { F.ok = false; F.lostAt = t; } F.vel[0] = F.vel[1] = 0; faceMove = 0; AP.v[0] = AP.v[1] = 0; HT.v[0] = HT.v[1] = 0; HT.vl = 0; return false; }
+function appleTarget(out){ const w = F.w, ex = F.up[1], ey = -F.up[0];   // the eye line, pointing to screen right
+  out[0] = F.nose[0] + (F.chin[0] - F.nose[0])*.3 - ex*w*.09; out[1] = F.nose[1] + (F.chin[1] - F.nose[1])*.3 - ey*w*.09; return out; }
+function hatTarget(out){ out[0] = F.top[0] - F.up[0]*F.h*.02; out[1] = F.top[1] - F.up[1]*F.h*.02; return out; }
+const AT_ = [0, 0], HT_ = [0, 0];
+function stepFace(t, dt){
+  F.fade = clamp(F.fade + (F.ok && t - F.seenAt < .45 ? dt*4 : -dt*3.2), 0, 1);
+  if (F.ok && t - F.seenAt > .45) lostFace(t);
+  if (!F.ok) return;
+  appleTarget(AT_); hatTarget(HT_);
+  if (!AP.init) { AP.p = [...AT_]; AP.v = [0, 0]; AP.rot = 0; AP.vr = 0; AP.init = true; }
+  if (!HT.init) { HT.p = [...HT_]; HT.v = [0, 0]; HT.ang = F.ang; HT.lift = HT.drop ? F.h*1.6 + H*.35 : 0; HT.vl = 0; HT.drop = 0; HT.init = true; }
+  const n = Math.max(1, Math.ceil(dt/.008)), h = dt/n, w = F.w;
+  for (let i = 0; i < n; i++) {
+    // the apple hangs on a slow spring in front of the face
+    const k = 24, c = 2*Math.sqrt(k)*.4;
+    for (let a = 0; a < 2; a++) { const acc = k*(AT_[a] - AP.p[a]) - c*AP.v[a]; AP.v[a] += acc*h; AP.p[a] += AP.v[a]*h; }
+    const tr = clamp(-AP.v[0]/w*.08, -.7, .7); AP.vr += (40*(tr - AP.rot) - 6*AP.vr)*h; AP.rot += AP.vr*h;
+    // the hat sits firmly, but a quick upward toss of the head lifts it
+    const kh = 380, ch = 2*Math.sqrt(kh)*.8;
+    for (let a = 0; a < 2; a++) { const acc = kh*(HT_[a] - HT.p[a]) - ch*HT.v[a]; HT.v[a] += acc*h; HT.p[a] += HT.v[a]*h; }
+    HT.ang += (F.ang - HT.ang)*clamp(h*16, 0, 1);
+    HT.vl -= w*11*h; HT.lift += HT.vl*h;
+    if (HT.lift <= 0) { HT.lift = 0; if (HT.vl < -w*.9) HT.vl = -HT.vl*.22; else HT.vl = 0; }
+  }
+  if (F.vel[1] > 1.3 && HT.lift < w*.05 && HT.vl <= 0) HT.vl = w*(2.4 + clamp(F.vel[1] - 1.3, 0, 3)*.9);
+}
+
+/* ================= Golconda: the ones who hang in the sky ================= */
+const CL = []; let slotUse = new Int8Array(NSLOT), lastSpawn = -1e9, spawned = 0;
+const LAYERS = [{ h: .16, v: .026, a: .85 }, { h: .24, v: .034, a: .93 }, { h: .34, v: .045, a: 1 }];
+function layerGeom(l){ const hp = SHORT*LAYERS[l].h; return { hp, wp: hp*CW/CH, dx: hp*.78, dy: hp*.92, v: LAYERS[l].v*SHORT }; }
+function chooseSpot(l, t){
+  const g = layerGeom(l);
+  for (let k = 0; k < 24; k++) {
+    const j = Math.floor(rnd()*Math.max(1, (H*.72)/g.dy));
+    // rows of a layer descend together, so the lattice stays a lattice
+    const phase = (t*g.v) % g.dy, y = H - (j + .5)*g.dy + phase - g.dy*.15;             // y up
+    const x = ((Math.floor(rnd()*(W/g.dx + 1)) + (j % 2 ? .5 : 0))*g.dx) + (W % g.dx)*.5 - g.dx*.25;
+    if (y < H*.25 || y > H - g.hp*.3) continue;
+    let free = true;
+    for (const c of CL) { if (c.l !== l || c.dead) continue; const cy = c.y0 - (t - c.t0)*g.v; if (Math.abs(c.x - x) < g.dx*.5 && Math.abs(cy - y) < g.dy*.5) { free = false; break; } }
+    if (free) return [x, y];
+  }
+  return null;
+}
+function spawnClone(t, forced){
+  if (!glReady || !hasSeg || !bbox || tFx < .99) return false;
+  let slot = -1; for (let i = 0; i < NSLOT; i++) if (!slotUse[i]) { slot = i; break; }
+  if (slot < 0) { let old = null; for (const c of CL) if (!c.dead && (!old || c.t0 < old.t0)) old = c; if (old) { old.dead = true; slotUse[old.slot] = 0; slot = old.slot; } }
+  if (slot < 0) return false;
+  const r = rnd(), l = r < .42 ? 0 : r < .78 ? 1 : 2;
+  const spot = chooseSpot(l, t); if (!spot) return false;
+  // what to copy: hat to chest if there is a face, else the top of the body
+  let cx, top, ch;
+  if (F.ok && F.fade > .5) { ch = F.w*4.3; cx = F.c[0]; top = HT.p[1] + F.up[1]*F.w*1.05 + HT.lift; }
+  else { const b = bbox; ch = Math.min((b.y1 - b.y0)*1.15, (b.x1 - b.x0)*CH/CW*1.05); cx = (b.x0 + b.x1)/2; top = b.y1 + ch*.08; }
+  const cw = ch*CW/CH, rect = [(cx - cw/2)/W, (top - ch)/H, cw/W, ch/H];
+  renderSnapshot(slot, rect);
+  slotUse[slot] = 1;
+  CL.push({ slot, l, x: spot[0], y0: spot[1], t0: t, from: [cx, top - ch/2, ch], dead: false, forced: !!forced });
+  lastSpawn = t; spawned++;
+  chime(l);
+  return true;
+}
+function stepClones(t){
+  for (const c of CL) { if (c.dead) continue; const g = layerGeom(c.l); const y = c.y0 - (t - c.t0)*g.v; if (y < -g.hp*.6) { c.dead = true; slotUse[c.slot] = 0; } }
+  for (let i = CL.length - 1; i >= 0; i--) if (CL[i].dead) CL.splice(i, 1);
+  const mot = motion();
+  const rate = CROWD*(mot > .35 ? 1 : 0)*clamp(mot, 0, 1.6);
+  if (rate > 0 && t - lastSpawn > .55/rate) spawnClone(t, false);
+}
+function clearSky(){ for (const c of CL) { c.dead = true; slotUse[c.slot] = 0; } CL.length = 0; }
+function motion(){ return Math.max(maskMot*1.2, clamp((faceMove - .25)*.9, 0, 2)); }
+
+/* ================= rendering ================= */
+let tFx = 0, fxOn = false, tStart = 0, tDir = 0, firstState = true, skyOff = [0, 0], stateFlip = false;
+function ensureTargets(){
+  if (!comp || comp.w !== W || comp.h !== H) { freeFbo(comp); comp = mkFbo(W, H); }
+  SH = Math.max(16, Math.round(SW*H/W));
+  if (!stA || stA.h !== SH) { freeFbo(stA); freeFbo(stB); stA = mkFbo(SW, SH); stB = mkFbo(SW, SH); firstState = true; }
+}
+function statePass(dt){
+  const src = stateFlip ? stB : stA, dst = stateFlip ? stA : stB; stateFlip = !stateFlip;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, dst.f); gl.viewport(0, 0, SW, SH); gl.disable(gl.BLEND);
+  const p = P.state; gl.useProgram(p.p); bindTri(); camU(p);
+  tex(0, src.t, p, 'uPrev'); tex(1, texVid, p, 'uVid'); tex(2, texMask, p, 'uMask');
+  gl.uniform1f(p.u.uDecay, Math.exp(-dt/(1.3*(.6 + .4*HOLES)))); gl.uniform1f(p.u.uFirst, firstState ? 1 : 0); gl.uniform1f(p.u.uSeg, hasSeg ? 1 : 0);
+  gl.uniform2f(p.u.uTexel, 1/SW, 1/SH); gl.uniform1f(p.u.uDiff, clamp(dt*7, 0, 1)); gl.uniform1f(p.u.uSkinK, clamp(dt*9, 0, 1));
+  gl.drawArrays(gl.TRIANGLES, 0, 3); firstState = false;
+}
+const curState = () => stateFlip ? stB : stA;      // the one just written
+function drawPerson(view, vw, vh){
+  const p = P.person; gl.useProgram(p.p); bindTri(); camU(p);
+  tex(0, texVid, p, 'uVid'); tex(1, texMask, p, 'uMask'); tex(2, curState().t, p, 'uState'); tex(3, texSky, p, 'uSky');
+  gl.uniform4f(p.u.uView, view[0], view[1], view[2], view[3]);
+  gl.uniform2f(p.u.uRes, W, H); gl.uniform1f(p.u.uStep, SHORT/330*PAINT);
+  gl.uniform1f(p.u.uSeg, hasSeg || !modelFailed ? 1 : 0); gl.uniform1f(p.u.uFull, SC.full); gl.uniform1f(p.u.uHoles, SC.full ? 1 : HOLES*SC.holes);
+  gl.uniform1f(p.u.uNight, SC.night); gl.uniform1f(p.u.uTime, nowS() % 1000); gl.uniform1f(p.u.uFaceOK, F.fade);
+  gl.uniform2f(p.u.uSkyOff, skyOff[0], skyOff[1]); gl.uniform2f(p.u.uLamp, LAMP[0], LAMP[1]);
+  gl.uniform3f(p.u.uKey, SC.key[0], SC.key[1], SC.key[2]);
+  gl.uniform4f(p.u.uFace, F.ell[0], F.ell[1], F.ell[2], F.ell[3]);
+  gl.uniform3fv(p.u.uCoatA, SC.coat[0]); gl.uniform3fv(p.u.uCoatB, SC.coat[1]); gl.uniform3fv(p.u.uSkinA, SC.skin[0]); gl.uniform3fv(p.u.uSkinB, SC.skin[1]); gl.uniform3fv(p.u.uShirt, SC.shirt);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+// a sprite centred at c (px, y up), half sizes hw/hh (px), turned by ang
+function spr(texture, mode, c, hw, hh, ang, alpha, view, tint, sub){
+  const p = P.spr; gl.useProgram(p.p); bindQuad();
+  const co = Math.cos(ang), si = Math.sin(ang);
+  gl.uniform2f(p.u.uC, c[0]/W, c[1]/H); gl.uniform2f(p.u.uX, co*hw/W, si*hw/H); gl.uniform2f(p.u.uY, -si*hh/W, co*hh/H);
+  gl.uniform4f(p.u.uView, view[0], view[1], view[2], view[3]);
+  gl.uniform1i(p.u.uMode, mode); gl.uniform1f(p.u.uA, alpha); gl.uniform2f(p.u.uRes, W, H); gl.uniform2f(p.u.uSkyOff, skyOff[0], skyOff[1]);
+  const tn = tint || [1, 1, 1]; gl.uniform3f(p.u.uTint, tn[0], tn[1], tn[2]);
+  if (sub) gl.uniform4f(p.u.uSub, sub[0], sub[1], sub[2], sub[3]);
+  tex(0, texture || texHat, p, 'uT'); tex(1, texSky, p, 'uSky');
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+const sprTint = () => SC.night ? [.42, .38, .34] : [1, 1, 1];
+function drawProps(view, a){
+  if (!(a > .002) || !F.ok && F.fade <= 0) return;
+  const w = F.w, ang = HT.ang, ux = -Math.sin(ang), uy = Math.cos(ang);
+  if (useTie && SC.tie && !SC.full) {
+    const c = [F.chin[0] - F.up[0]*w*.72, F.chin[1] - F.up[1]*w*.72];
+    spr(texTie, 0, c, w*.2, w*.4, F.ang*.6, a, view, sprTint());
+  }
+  if (useHat && SC.hat) {
+    const hw = w*.86, lift = HT.lift, base = [HT.p[0] + ux*lift, HT.p[1] + uy*lift];
+    // felt throws a soft shadow on the brow
+    if (!SC.full) spr(null, 1, [HT_[0] - ux*w*.12, HT_[1] - uy*w*.12], w*.56, w*.16, ang, a*.42*clamp(1 - lift/(w*.8), 0, 1), view);
+    const c = [base[0] + ux*hw*.484, base[1] + uy*hw*.484];
+    spr(texHat, SC.full ? 2 : 0, c, hw, hw, ang, a, view, sprTint());
+  }
+  if (useApple && SC.apple && !SC.full) {
+    const hs = w*.62;
+    spr(null, 1, [AP.p[0] + w*.05, AP.p[1] - w*.06], hs*.62, hs*.5, 0, a*.2, view);
+    spr(texApple, 0, [AP.p[0], AP.p[1] + hs*.1], hs, hs, AP.rot + ang*.4, a, view, sprTint());
+  }
+}
+function renderSnapshot(slot, rect){
+  const sx = (slot % ACOLS)*CW, sy = (slot/ACOLS | 0)*CH;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, atlas.f); gl.viewport(sx, sy, CW, CH);
+  gl.enable(gl.SCISSOR_TEST); gl.scissor(sx, sy, CW, CH); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  drawPerson(rect); drawProps(rect, 1);
+  gl.disable(gl.SCISSOR_TEST);
+}
+const FULL = [0, 0, 1, 1];
+function renderComp(t){
+  gl.bindFramebuffer(gl.FRAMEBUFFER, comp.f); gl.viewport(0, 0, W, H); gl.disable(gl.BLEND);
+  const pc = P.copy; gl.useProgram(pc.p); bindTri(); tex(0, texBg, pc, 'uT'); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  // the ones in the sky, far rows first
+  for (let l = 0; l < 3; l++) { const g = layerGeom(l);
+    for (const c of CL) { if (c.dead || c.l !== l) continue;
+      const age = t - c.t0, k = smooth(0, 1.15, age);
+      const y = c.y0 - age*g.v; const tx = c.x, hp = g.hp;
+      const x = lerp(c.from[0], tx, k), yy = lerp(c.from[1], y, k), hh = lerp(c.from[2], hp, k);
+      const sub = [(c.slot % ACOLS)*CW/AT, (c.slot/ACOLS | 0)*CH/AT, CW/AT, CH/AT];
+      spr(atlas.t, 3, [x, yy], hh*CW/CH/2, hh/2, 0, LAYERS[l].a*smooth(0, .25, age), FULL, null, sub);
+    } }
+  // the painter's caption, on the ground of the picture (you stand in front of it)
+  if (capOn) { const cw = Math.min(W*.42, SHORT*.62), ch = cw*160/1024; spr(texCap, 0, [W*.035 + cw/2, H*(H > W ? .19 : .16) + ch*.5], cw/2, ch/2, 0, .9, FULL); }
+  drawPerson(FULL);
+  drawProps(FULL, F.fade);
+  gl.disable(gl.BLEND);
+}
+function rectAt(t){
+  // t: 0 camera .. 1 painting. First the easel and its canvas stand in the middle, then the canvas opens to the whole frame.
+  const a = smooth(0, .22, t), g = smooth(.38, 1, t), e = g*g*(3 - 2*g);
+  const h0 = .5, cx = .5, cy = .53;
+  const sc = lerp(h0*(.92 + .08*a), 1.06, e);
+  const ccx = lerp(cx, .5, e), ccy = lerp(cy, .5, e);
+  return { r: [ccx - sc/2, ccy - sc/2, ccx + sc/2, ccy + sc/2], a };
+}
+function present(){
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H); gl.disable(gl.BLEND);
+  const p = P.present; gl.useProgram(p.p); bindTri(); camU(p);
+  tex(0, comp ? comp.t : texBg, p, 'uComp'); tex(1, texVid, p, 'uVid'); tex(2, texEasel, p, 'uEasel');
+  const R = rectAt(tFx);
+  gl.uniform1f(p.u.uT, tFx); gl.uniform1f(p.u.uPaint, tFx > 0 ? 1 : 0); gl.uniform1f(p.u.uTime, nowS() % 1000); gl.uniform2f(p.u.uRes, W, H);
+  gl.uniform4f(p.u.uRect, R.r[0], R.r[1], R.r[2], R.r[3]); gl.uniform1f(p.u.uRectA, R.a);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+/* ================= sound: sea, wind, crickets; a glass note for each one hung in the sky ================= */
+let ac = null, master = null, recDest = null, bed = null;
+function audioInit(){
+  if (ac) { if (ac.state !== 'running') ac.resume().catch(() => {}); return; }
+  const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+  try { ac = new AC(); } catch (e) { ac = null; return; }
+  master = ac.createGain(); master.gain.value = sndOn ? .9 : 0; master.connect(ac.destination);
+  try { recDest = ac.createMediaStreamDestination(); master.connect(recDest); } catch (e) { recDest = null; }
+  const len = ac.sampleRate*4, buf = ac.createBuffer(1, len, ac.sampleRate), d = buf.getChannelData(0); let b = 0;
+  for (let i = 0; i < len; i++) { b = (b + .02*(Math.random()*2 - 1))/1.02; d[i] = b*3.2; }
+  const src = ac.createBufferSource(); src.buffer = buf; src.loop = true;
+  const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 520; lp.Q.value = .4;
+  const g = ac.createGain(); g.gain.value = 0;
+  const lfo = ac.createOscillator(); lfo.frequency.value = .085; const lg = ac.createGain(); lg.gain.value = 380; lfo.connect(lg); lg.connect(lp.frequency);
+  src.connect(lp); lp.connect(g); g.connect(master); src.start(); lfo.start();
+  bed = { g, lp }; ac.resume().catch(() => {});
+}
+let cricketAt = 0;
+function stepSound(t){
+  if (!ac || !bed) return;
+  const m = motion(), on = tFx > .5 ? 1 : 0;
+  const base = SC.id === 'FILS' || SC.id === 'FAMILLE' ? .16 : SC.id === 'GOLCONDE' ? .06 : .05;
+  bed.g.gain.setTargetAtTime((base + clamp(m, 0, 1.5)*.05)*on, ac.currentTime, .5);
+  bed.lp.frequency.setTargetAtTime(SC.id === 'GOLCONDE' ? 900 : SC.id === 'EMPIRE' ? 300 : 520, ac.currentTime, .6);
+  if (SC.id === 'EMPIRE' && on && t > cricketAt) { cricketAt = t + .35 + rnd()*1.4; const n = 3 + (rnd()*3 | 0), f = 4200 + rnd()*900;
+    for (let i = 0; i < n; i++) { const o = ac.createOscillator(), e = ac.createGain(), at = ac.currentTime + i*.055; o.frequency.value = f; o.type = 'sine';
+      e.gain.setValueAtTime(0, at); e.gain.linearRampToValueAtTime(.012, at + .008); e.gain.exponentialRampToValueAtTime(.0001, at + .045); o.connect(e); e.connect(master); o.start(at); o.stop(at + .06); } }
+}
+function chime(l){
+  if (!ac || !sndOn) return; const at = ac.currentTime, f = [1318.5, 987.8, 784][l]*(rnd() < .5 ? 1 : 1.122);
+  for (const [m, a, d] of [[1, .05, 1.6], [2.76, .018, .6], [5.4, .006, .3]]) { const o = ac.createOscillator(), e = ac.createGain(); o.frequency.value = f*m;
+    e.gain.setValueAtTime(0, at); e.gain.linearRampToValueAtTime(a, at + .006); e.gain.exponentialRampToValueAtTime(.0001, at + d); o.connect(e); e.connect(master); o.start(at); o.stop(at + d + .05); }
+}
+function swish(inward){
+  if (!ac || !sndOn) return; const at = ac.currentTime, len = ac.sampleRate*1.4 | 0, buf = ac.createBuffer(1, len, ac.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = (Math.random()*2 - 1);
+  const s = ac.createBufferSource(); s.buffer = buf; const bp = ac.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = .8;
+  bp.frequency.setValueAtTime(inward ? 400 : 2400, at); bp.frequency.exponentialRampToValueAtTime(inward ? 2400 : 400, at + 1.2);
+  const e = ac.createGain(); e.gain.setValueAtTime(0, at); e.gain.linearRampToValueAtTime(.07, at + .5); e.gain.exponentialRampToValueAtTime(.0001, at + 1.35);
+  s.connect(bp); bp.connect(e); e.connect(master); s.start(at);
+  const o = ac.createOscillator(), g = ac.createGain(); o.frequency.value = 196; g.gain.setValueAtTime(0, at + .6); g.gain.linearRampToValueAtTime(.03, at + .7); g.gain.exponentialRampToValueAtTime(.0001, at + 3);
+  o.connect(g); g.connect(master); o.start(at + .6); o.stop(at + 3.1);
+}
+
+/* ================= models ================= */
+let fl = null, seg = null, modelFailed = false, faceFailed = false, testHook = null, loading = false, lastVT = -1, lastTs = 0, tick = 0;
+async function initModels(){
+  if (loading || fl || seg || testHook) return; loading = true;
+  if (window.__kakusuHook && typeof window.__kakusuHook === 'object') { testHook = window.__kakusuHook; loading = false; return; }
+  try {
+    const V = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+    const fs = await V.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    const so = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite', delegate: d },
+      runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false });
+    try { seg = await V.ImageSegmenter.createFromOptions(fs, so('GPU')); } catch (e) { try { seg = await V.ImageSegmenter.createFromOptions(fs, so('CPU')); } catch (e2) { seg = null; } }
+    const fo = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task', delegate: d }, runningMode: 'VIDEO', numFaces: 1 });
+    try { fl = await V.FaceLandmarker.createFromOptions(fs, fo('GPU')); } catch (e) { try { fl = await V.FaceLandmarker.createFromOptions(fs, fo('CPU')); } catch (e2) { fl = null; faceFailed = true; } }
+    if (!seg) { modelFailed = true; say('人物の切り抜きを読み込めませんでした。（ネット接続を確認）画面全体を絵にします。', 9000); }
+  } catch (e) { console.warn(e); seg = null; fl = null; modelFailed = true; faceFailed = true;
+    say('人物の検出を読み込めませんでした：' + (e && e.message || e) + '\n（ネット接続を確認）画面全体を絵にします。', 12000); }
+  loading = false;
+}
+function detect(t){
+  if (!camOK || vid.readyState < 2) return;
+  if (testHook) { let f = null, s = null;
+    try { s = testHook.seg ? testHook.seg(t) : null; } catch (e) { s = null; }
+    try { f = testHook.face ? testHook.face(t) : null; } catch (e) { f = null; }
+    if (s && s.data) ingestSeg(s.data, s.w, s.h, t);
+    if (f) ingestFace(f, t); else lostFace(t);
+    return; }
+  if (vid.currentTime === lastVT) return;
+  lastVT = vid.currentTime; const ts = Math.max(lastTs + 1, Math.round(performance.now())); lastTs = ts; tick++;
+  if (seg) { try { seg.segmentForVideo(vid, ts, r => { const ms = r && r.confidenceMasks; if (!ms || !ms.length) return; const mk = ms[ms.length - 1];
+    try { ingestSeg(mk.getAsFloat32Array(), mk.width, mk.height, t); } catch (e) {} }); } catch (e) {} }
+  if (fl) { let r = null; try { r = fl.detectForVideo(vid, ts); } catch (e) { r = null; }
+    const lm = r && r.faceLandmarks && r.faceLandmarks[0]; if (lm) ingestFace(lm, t); else lostFace(t); }
+}
+
+/* ================= switching: camera <-> the painting ================= */
+function setFx(on){
+  if (on === fxOn) return; fxOn = on; tStart = nowS(); tDir = on ? 1 : -1;
+  $('fx').classList.toggle('on', on); $('fx').textContent = on ? 'カメラに戻す' : '絵の中へ';
+  if (on) { firstState = true; } swish(on);
+}
+function stepFx(t, dt){
+  if (tDir > 0) { tFx = clamp(tFx + dt/2.6, 0, 1); if (tFx >= 1) tDir = 0; }
+  else if (tDir < 0) { tFx = clamp(tFx - dt/1.7, 0, 1); if (tFx <= 0) tDir = 0; }
+}
+function setScene(i){
+  sceneI = (i + SCENES.length) % SCENES.length; SC = SCENES[sceneI];
+  useApple = SC.apple; useHat = SC.hat; useTie = SC.tie; CROWD = SC.crowd; $('crowd').value = CROWD;
+  $('scene').textContent = SC.jp; $('sub').textContent = SC.title + ' ─ ' + SC.jp;
+  document.querySelector('meta[name=theme-color]').setAttribute('content', SC.theme);
+  syncProps(); sizeKey = ''; paintCap();
+  if (SC.id !== 'GOLCONDE' && SC.crowd === 0) clearSky();
+}
+function syncProps(){ $('pApple').classList.toggle('sel', !!useApple); $('pHat').classList.toggle('sel', !!useHat); $('pTie').classList.toggle('sel', !!useTie); }
+
+/* ================= frame loop ================= */
+let lastT = nowS(), shotReq = false, sizeKey = '', fps = 0;
+function resize(){
+  const DPR = Math.min(window.devicePixelRatio || 1, 1.75);
+  let w = Math.max(2, Math.round(innerWidth*DPR)), h = Math.max(2, Math.round(innerHeight*DPR));
+  const k = Math.min(1, 1700/Math.max(w, h)); w = Math.round(w*k); h = Math.round(h*k);
+  if (w !== W || h !== H) { W = w; H = h; cv.width = W; cv.height = H; A = W/H; SHORT = Math.min(W, H); }
+  computeCrop();
+  const key = W + 'x' + H + ':' + sceneI;
+  if (key !== sizeKey) { sizeKey = key; paintBg(); if (gl && glReady) ensureTargets(); }
+}
+function frame(){
+  requestAnimationFrame(frame);
+  const t = nowS(), dt = clamp(t - lastT, 0, .25); lastT = t; if (dt > 0) fps += (1/dt - fps)*.05;
+  if (!glReady) return;
+  resize();
+  if (camOK && vid.readyState >= 2) { gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texVid);
+    try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, vid); } catch (e) {} }
+  if (tFx > 0 || fxOn) detect(t);
+  if (hasSeg && t - lastSegAt > 1.2) { hasSeg = false; bbox = null; maskMot = 0; }
+  stepFace(t, dt); stepFx(t, dt);
+  // the sky inside you drifts, and moves against you like a window
+  skyOff[0] += dt*.006 - bodyV[0]*dt*(SC.full ? .55 : .25); skyOff[1] += -bodyV[1]*dt*(SC.full ? .45 : .2);
+  if (tFx > 0) { ensureTargets(); statePass(dt); stepClones(t); renderComp(t); }
+  present();
+  stepSound(t);
+  if (shotReq) { shotReq = false; saveShot(); }
+}
+
+/* ================= UI ================= */
+async function begin(){
+  audioInit();
+  $('err').textContent = '';
+  if (!glOK) { $('err').textContent = 'この端末では WebGL2 が使えないため、絵を描けません。'; return; }
+  try { await startCam(); }
+  catch (e) { $('err').textContent = camErr(e); return; }
+  try { if (!glReady) initGL(); } catch (e) { $('err').textContent = '描画の準備に失敗しました：' + (e && e.message || e); return; }
+  resize(); ensureTargets(); setScene(sceneI);
+  $('start').style.display = 'none'; document.body.classList.add('live');
+  initModels();
+  say('「絵の中へ」を押すと、あなたは絵の中の人になる。', 6000);
+  document.fonts && document.fonts.ready.then(() => paintCap());
+}
+$('go').onclick = begin;
+$('flip').onclick = async () => {
+  const prev = facing; facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { facing = prev; try { await startCam(); } catch (e2) {} say(camErr(e).split('\n')[0], 4000); }
+  lastVT = -1; hasSeg = false; bbox = null; lostFace(nowS()); firstState = true; sizeKey = '';
+};
+$('gear').onclick = () => $('panel').classList.toggle('hide');
+cv.addEventListener('pointerdown', () => { const pn = $('panel'); if (!pn.classList.contains('hide')) { pn.classList.add('hide'); return; }
+  audioInit(); if (!fxOn) { setFx(true); return; } if (tFx >= 1 && !spawnClone(nowS(), true)) say('あなたが映ると、空に掛けられます。', 2000); });
+$('scene').onclick = () => setScene(sceneI + 1);
+$('fx').onclick = () => { audioInit(); setFx(!fxOn); };
+$('pApple').onclick = () => { useApple = useApple ? 0 : 1; syncProps(); };
+$('pHat').onclick = () => { useHat = useHat ? 0 : 1; syncProps(); };
+$('pTie').onclick = () => { useTie = useTie ? 0 : 1; syncProps(); };
+$('holes').oninput = e => { HOLES = +e.target.value; };
+$('crowd').oninput = e => { CROWD = +e.target.value; };
+$('paint').oninput = e => { PAINT = +e.target.value; };
+$('pCap').onclick = e => { capOn = !capOn; e.currentTarget.textContent = capOn ? '題字：あり' : '題字：なし'; };
+$('snd').onclick = e => { sndOn = !sndOn; e.currentTarget.textContent = sndOn ? '音：あり' : '音：なし'; if (master) master.gain.value = sndOn ? .9 : 0; };
+$('clear').onclick = () => clearSky();
+$('shot').onclick = () => { shotReq = true; };
+function saveShot(){
+  try { cv.toBlob(b => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'kakusu_' + Date.now() + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }, 'image/png'); say('保存しました', 1500); }
+  catch (e) { say('保存できませんでした', 2000); }
+}
+let mr = null, chunks = [];
+$('rec').onclick = e => {
+  const b = e.currentTarget; if (mr && mr.state === 'recording') { mr.stop(); return; }
+  if (!cv.captureStream || !window.MediaRecorder) { say('このブラウザでは録画できません', 3000); return; }
+  audioInit();
+  const tracks = [...cv.captureStream(30).getVideoTracks()]; if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const ms = new MediaStream(tracks), types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mt = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let r; try { r = new MediaRecorder(ms, mt ? { mimeType: mt } : {}); } catch (err) { say('録画を開始できませんでした：' + (err && err.message || err), 3000); return; }
+  mr = r; chunks = [];
+  r.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  r.onstop = () => { b.classList.remove('on'); b.textContent = '● REC';
+    const type = r.mimeType || mt || 'video/mp4', ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = 'kakusu_' + Date.now() + '.' + ext;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); };
+  r.start(1000); b.classList.add('on'); b.textContent = '■ STOP';
+};
+
+/* the start screen: the hat over the apple */
+(() => { const c = $('logo'), x = c.getContext('2d'); x.drawImage(APPLE, 60, 120, 300, 300); x.drawImage(HAT, 70, -10, 280, 280); })();
+
+/* ================= for the checks ================= */
+window.__kakusu = {
+  state: () => ({ fx: fxOn, tFx: +tFx.toFixed(3), scene: SC.id, gl: glOK, ready: glReady, face: F.ok, fade: +F.fade.toFixed(2), hasSeg, modelFailed, test: !!testHook,
+    W, H, apple: AP.init ? [+AP.p[0].toFixed(1), +AP.p[1].toFixed(1)] : null, appleTarget: F.ok ? appleTarget([0, 0]).map(v => +v.toFixed(1)) : null,
+    hat: HT.init ? [+HT.p[0].toFixed(1), +HT.p[1].toFixed(1)] : null, hatLift: +HT.lift.toFixed(1), faceW: +F.w.toFixed(1), nose: [+F.nose[0].toFixed(1), +F.nose[1].toFixed(1)],
+    clones: CL.length, spawned, motion: +motion().toFixed(3), bbox, err: $('err').textContent, fps: +fps.toFixed(1), anyNaN: [AP.p[0], AP.p[1], HT.p[0], HT.p[1], HT.lift, F.w].some(v => !isFinite(v)) }),
+  set: o => { if ('seed' in o) rnd = srand(o.seed); if ('fx' in o) setFx(!!o.fx); if ('tFx' in o) { tFx = +o.tFx; tDir = 0; }
+    if ('scene' in o) { const i = SCENES.findIndex(s => s.id === o.scene); if (i >= 0) setScene(i); }
+    if ('crowd' in o) CROWD = +o.crowd; if ('holes' in o) HOLES = +o.holes; if ('apple' in o) useApple = o.apple ? 1 : 0; if ('tie' in o) useTie = o.tie ? 1 : 0; if ('cap' in o) capOn = !!o.cap;
+    if ('spawn' in o) return spawnClone(nowS(), true); if ('clear' in o) clearSky(); return true; },
+  holes: () => { if (!glReady || !stA) return null; const s = curState(); gl.bindFramebuffer(gl.FRAMEBUFFER, s.f); const px = new Uint8Array(SW*SH*4);
+    gl.readPixels(0, 0, SW, SH, gl.RGBA, gl.UNSIGNED_BYTE, px); gl.bindFramebuffer(gl.FRAMEBUFFER, null); let o = 0, m = 0;
+    for (let i = 0; i < SW*SH; i++) { if (px[i*4 + 2] > 128) { m++; if (px[i*4] > 128) o++; } } return m ? o/m : 0; },
+};
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
