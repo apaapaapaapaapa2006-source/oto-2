@@ -58,7 +58,7 @@ input[type=range]{width:100%;accent-color:var(--amber);height:28px;margin:0}
 #meter{position:fixed;z-index:7;left:12px;top:calc(env(safe-area-inset-top) + 10px);font:11px/1.6 ui-monospace,Menlo,monospace;white-space:pre;
   background:rgba(0,0,0,.6);padding:4px 8px;border-radius:3px;pointer-events:none}
 #vbox{position:fixed;inset:0;overflow:hidden;background:#000}
-#vbox video{position:absolute;left:0;top:0;width:100%;object-fit:fill}
+#vbox video,#vbox canvas{position:absolute;left:0;top:0;width:100%;object-fit:fill}
 </style>
 </head>
 <body>
@@ -94,7 +94,7 @@ input[type=range]{width:100%;accent-color:var(--amber);height:28px;margin:0}
 </div>
 
 <!-- 子機 -->
-<div id="vbox" hidden><video id="v" playsinline muted autoplay></video></div>
+<div id="vbox" hidden><video id="v" playsinline muted autoplay></video><canvas id="jv" hidden></canvas></div>
 <div id="wait" class="sheet" hidden>
   <div class="sign"><i></i><i></i></div>
   <p id="wtext">つないでいます…</p>
@@ -291,6 +291,8 @@ function host(){
   const crop = document.createElement('canvas'), cx = crop.getContext('2d', { alpha:false });
   const ring = Array.from({ length:12 }, () => { const c = document.createElement('canvas'); return { c, x:c.getContext('2d', { alpha:false }), t:0 }; });
   const vx = $('view').getContext('2d', { alpha:false });
+  /* iOS では画面に置いていない canvas の captureStream が黒くなることがあるので、作品の裏に小さく置いておく */
+  crop.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;z-index:-1;pointer-events:none'; document.body.appendChild(crop);
   const sentAt = new Float64Array(1024);
   let n = 0, lastT = 0, fpsN = 0, fpsT = 0, fps = 0, delay = 0, got = [], lastGot = 0, rtt = 0, info = null;
   const cut = (x, r, dw, dh) => {
@@ -312,6 +314,7 @@ function host(){
       let v; if (i === 0 || i === 13) v = 1; else if (i === 1) v = 0; else if (i < 12){ v = n >> (i - 2) & 1; p ^= v; } else v = p;
       cx.fillStyle = v ? '#fff' : '#000'; cx.fillRect(Math.floor(i * cw), ph, Math.ceil(cw) + 1, crop.height - ph);
     }
+    if (link && link.jpeg) shot(n);
     const fresh = now - lastGot < 3000, use = S.sync && fresh;
     $('view').hidden = !use;
     if (use){
@@ -320,6 +323,25 @@ function host(){
       for (const q of ring) if (q.t && Math.abs(q.t - want) < Math.abs(best.t - want)) best = q;
       vx.drawImage(best.c, 0, 0);
     }
+  }
+  /* 予備の送り方：動画が映らない機種へは、1 コマずつ JPEG にしてデータ通信で送る */
+  let q = .6;
+  function shot(f){
+    const L = link, d = L.jc;
+    if (!d || d.readyState !== 'open') return;
+    if (d.bufferedAmount > 90000){ q = Math.max(.3, q - .03); return; }
+    q = Math.min(.7, q + .002);
+    /* toBlob はブラウザの手が空くまで後回しにされて 1 秒以上遅れることがあるので、その場で変換する */
+    const t = atob(crop.toDataURL('image/jpeg', q).split(',')[1]), SZ = 15000, tot = Math.ceil(t.length / SZ);
+    if (tot > 255) return;
+    try{
+      for (let i = 0; i < tot; i++){
+        const a = i * SZ, len = Math.min(SZ, t.length - a), o = new Uint8Array(4 + len);
+        o[0] = f >> 8; o[1] = f & 255; o[2] = i; o[3] = tot;
+        for (let k = 0; k < len; k++) o[4 + k] = t.charCodeAt(a + k);
+        d.send(o);
+      }
+    }catch(e){}
   }
   function echo(f){
     const now = performance.now(), d = now - sentAt[f] - rtt / 2;
@@ -355,12 +377,14 @@ function host(){
     try{ tr.contentHint = 'motion'; }catch(e){}
     const snd = pc.addTrack(tr, ms);
     const dc = L.dc = pc.createDataChannel('n');
+    L.jc = pc.createDataChannel('j', { ordered:false, maxPacketLifeTime:150 });
     dc.onopen = () => { L.seen = performance.now(); on = true; solo = false; $('bQR').hidden = true; got = []; delay = 0; lastGot = 0; layout(); showJoin(false); showUI(true); tell(); };
     dc.onmessage = e => {
       let m; try{ m = JSON.parse(e.data); }catch(_){ return; }
       L.seen = performance.now();
       if (m.k === 'pong') rtt = rtt ? rtt * .7 + (L.seen - m.t) * .3 : L.seen - m.t;
       else if (m.k === 'f') echo(m.n & 1023);
+      else if (m.k === 'dark' && !L.jpeg){ L.jpeg = true; L.why = String(m.why || '').slice(0, 60); got = []; snd.replaceTrack(null).catch(() => {}); tell(); }
       else if (m.k === 'size' && m.w > 0 && m.h > 0){ kid = { w:Math.min(m.w, 1400), h:Math.min(m.h, 1400) }; layout(); tell(); }
     };
     dc.onclose = () => { if (link === L) lost(); };
@@ -390,7 +414,7 @@ function host(){
   }, 1000);
   function meterText(){
     const d = performance.now() - lastGot < 3000 ? Math.round(delay) + 'ms' : '計測中';
-    return '接続 ' + (info ? info.kind : '…') + '\n遅れ ' + d + (S.sync ? '（そろえ中）' : '') + '\n親機 ' + fps + 'コマ/秒' + (info && info.size ? '\n映像 ' + info.size : '');
+    return '接続 ' + (info ? info.kind : '…') + '\n遅れ ' + d + (S.sync ? '（そろえ中）' : '') + '\n親機 ' + fps + 'コマ/秒' + (link && link.jpeg ? '\n方式 予備 ' + crop.width + '×' + crop.height + '\n' + link.why : '\n方式 動画' + (info && info.size ? ' ' + info.size : ''));
   }
   async function route(pc){
     const st = await pc.getStats(), by = {}; let pair = null, size = '';
@@ -499,6 +523,7 @@ function child(){
       v.srcObject = e.streams[0] || new MediaStream([e.track]); v.play().catch(() => {});
     };
     P.ondatachannel = e => {
+      if (e.channel.label === 'j'){ e.channel.binaryType = 'arraybuffer'; e.channel.onmessage = ev => piece(ev.data); return; }
       dc = e.channel;
       dc.onmessage = ev => {
         let q; try{ q = JSON.parse(ev.data); }catch(_){ return; }
@@ -506,7 +531,7 @@ function child(){
         else if (q.k === 'set'){ strip = Math.min(.2, Math.max(0, +q.strip || 0)); fit(); $('meter').hidden = !q.meter; $('meter').textContent = String(q.text || ''); }
       };
       dc.onclose = () => { if (pc === P) lost(); };
-      live = true; $('wait').hidden = true; awake();
+      live = true; liveAt = performance.now(); okAt = 0; frames = 0; asked = false; shown = -1; $('jv').hidden = true; v.hidden = false; $('wait').hidden = true; awake();
     };
     P.onconnectionstatechange = () => { if (pc === P && P.connectionState === 'failed') lost(); };
     try{
@@ -516,22 +541,55 @@ function child(){
     }catch(e){ $('wsub').textContent = 'つなげませんでした：' + esc(e); }
   }
   function lost(){ live = false; t0 = performance.now(); if (pc) pc.close(); pc = L = null; attempt++; $('meter').hidden = true; $('wait').hidden = false; show(); hello(); }
-  const fit = () => { v.style.height = innerHeight / (1 - strip) + 'px'; };      // 通し番号の帯は画面の下へ追い出す
+  const fit = () => { $('jv').style.height = v.style.height = innerHeight / (1 - strip) + 'px'; };      // 通し番号の帯は画面の下へ追い出す
   addEventListener('resize', () => { fit(); say({ k:'size', ...wsz() }); });
   addEventListener('click', () => v.play().catch(() => {}));
   document.addEventListener('visibilitychange', () => { if (!document.hidden) v.play().catch(() => {}); });
 
+  let liveAt = 0, okAt = 0, frames = 0, asked = false, last = '';
   function read(){
-    const now = performance.now();
+    const now = performance.now(); frames++;
     if (!live || !strip || !v.videoWidth || now - lastRead < 120) return;
     lastRead = now;
     const sh = v.videoHeight * strip;
     px.drawImage(v, 0, v.videoHeight - sh * .6, v.videoWidth, sh * .3, 0, 0, probe.width, 1);
     const d = px.getImageData(0, 0, probe.width, 1).data, L = i => (d[(i*4+1)*4+1] + d[(i*4+2)*4+1]) / 2;
+    last = [0, 1, 13].map(i => L(i) | 0).join('/');
     if (L(0) < 160 || L(13) < 160 || L(1) > 95) return;
     let f = 0, p = 0;
     for (let i = 0; i < 10; i++){ const b = L(i + 2) > 127 ? 1 : 0; f |= b << i; p ^= b; }
-    if ((L(12) > 127 ? 1 : 0) === p) say({ k:'f', n:f });
+    if ((L(12) > 127 ? 1 : 0) === p){ okAt = now; say({ k:'f', n:f }); }
+  }
+  /* 3 秒たっても絵を読めない（止まっている・真っ黒）なら、予備の送り方を頼む */
+  setInterval(() => {
+    const now = performance.now();
+    if (!live || asked || document.hidden || now - Math.max(liveAt, okAt) < 3000) return;
+    asked = true;
+    say({ k:'dark', why:(v.paused ? '停止' : '再生') + ' ' + v.videoWidth + '×' + v.videoHeight + ' f' + frames + ' ' + last });
+  }, 500);
+  /* JPEG の組み立てと表示 */
+  const parts = new Map(); let shown = -1, lastEcho = 0;
+  const jx = $('jv').getContext('2d', { alpha:false });
+  function piece(data){
+    const u = new Uint8Array(data), f = u[0] << 8 | u[1], i = u[2], tot = u[3];
+    let g = parts.get(f); if (!g || g.tot !== tot){ g = { tot, n:0, p:[] }; parts.set(f, g); }
+    if (!g.p[i]){ g.p[i] = u.subarray(4); g.n++; }
+    while (parts.size > 8) parts.delete(parts.keys().next().value);
+    if (g.n < tot) return;
+    parts.delete(f); paint(f, new Blob(g.p, { type:'image/jpeg' }));
+  }
+  async function paint(f, blob){
+    let im, url;
+    try{ im = await createImageBitmap(blob); }
+    catch(e){ im = new Image(); url = URL.createObjectURL(blob); im.src = url; try{ await im.decode(); }catch(_){ URL.revokeObjectURL(url); return; } }
+    const newer = shown < 0 || ((f - shown) & 1023) < 512;
+    if (live && newer){
+      const c = $('jv'); shown = f;
+      if (c.width !== im.width || c.height !== im.height){ c.width = im.width; c.height = im.height; }
+      jx.drawImage(im, 0, 0); c.hidden = false; v.hidden = true; fit();
+      const now = performance.now(); if (now - lastEcho > 100){ lastEcho = now; say({ k:'f', n:f }); }
+    }
+    if (im.close) im.close(); if (url) URL.revokeObjectURL(url);
   }
   if (v.requestVideoFrameCallback){ const cb = () => { read(); v.requestVideoFrameCallback(cb); }; v.requestVideoFrameCallback(cb); }
   else (function r(){ read(); requestAnimationFrame(r); })();
