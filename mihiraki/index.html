@@ -11,7 +11,7 @@
   モーション：指に直につく。「流す」だけがゆっくり動く ／ シグネチャ：ノドをまたぐ一枚
 
   写真と動画は「映像」ではなく「ファイルそのもの」を直接通信で隣へ渡し、2 台がそれぞれ自分の側を描く（画質が落ちない）。
-  動画は 2 台の時計を合わせ、子機が再生速度をわずかに変えて親機のコマに寄せる。音は親機だけ。
+  動画は渡し終わるのを待たずに始め、それまで（隣で開けない機種では最後まで）は絵を 1 コマずつ中継する。渡し終わると 2 台の時計を合わせ、子機が再生速度をわずかに変えて親機のコマに寄せる。音は親機だけ。
   接続まわりは narabe/ と同じ（公開の中継へは暗号化した接続情報だけ。中身は 2 台の間だけを通る）。
 -->
 <style>
@@ -23,7 +23,7 @@ html,body{margin:0;height:100%;background:#000;color:#f2efe8;overflow:hidden;ove
 button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;touch-action:manipulation}
 button:focus-visible,input:focus-visible,.file:focus-within{outline:2px solid var(--pine);outline-offset:3px}
 #stage,#touch{position:fixed;inset:0;overflow:hidden}
-#stage img,#stage video{position:absolute;max-width:none;pointer-events:none}
+#stage img,#stage video,#stage canvas{position:absolute;max-width:none;pointer-events:none}
 #touch{touch-action:none}
 .sheet{position:fixed;inset:0;z-index:10;display:flex;flex-direction:column;justify-content:safe center;align-items:center;text-align:center;gap:20px;overflow:auto;
   background:var(--paper);color:var(--ink);padding:calc(env(safe-area-inset-top) + 24px) 24px calc(env(safe-area-inset-bottom) + 24px)}
@@ -90,6 +90,7 @@ input[type=range]{width:100%;accent-color:#8fb5a1;height:28px;margin:0}
     <label class="s"><span>継ぎ目の幅</span><input type="range" id="sGap" min="0" max="120"><output></output></label>
     <label class="s"><span>ずれ</span><input type="range" id="sOff" min="-120" max="120"><output></output></label>
     <label class="s"><span>隣の大きさ %</span><input type="range" id="sS" min="85" max="120"><output></output></label>
+    <p class="diag" id="vd" style="white-space:pre-line;color:#a9a498;margin:0 auto"></p>
     <div class="row"><button id="bSide"></button><button id="bQR">QR</button></div>
   </div>
 </div>
@@ -222,11 +223,11 @@ function rects(){
   for (const r of [a, b]){ r.x -= x0; r.y -= y0; }
   return { W:x1 - x0, H:y1 - y0, host:a, kid:b };
 }
-let el = null, R = rects();
+let el = null, over = null, R = rects();                                  // over＝動画の上にかぶせる「中継の絵」（子機だけ）
 const size = () => { const f = view.fit === 'cover' ? Math.max : Math.min, s = f(R.W / cur.w, R.H / cur.h) * view.z; return [cur.w * s, cur.h * s]; };
 const lim = (p, c, L) => c <= L + .5 ? .5 : clamp(p, L / 2 / c, 1 - L / 2 / c);
 function place(){
-  if (!cur || !el) return;
+  if (!cur || !(el || over)) return;
   const [cw, ch] = size();
   if (auto){                                                              // 長い向きへ、端から端までゆっくり往復
     const wide = cw - R.W >= ch - R.H, room = Math.max(0, wide ? cw - R.W : ch - R.H), T = Math.max(6, room / 42) * 1000;
@@ -234,9 +235,10 @@ function place(){
     if (room > 1) view[wide ? 'px' : 'py'] = (L / 2 + u * room) / c;
   }
   view.px = lim(view.px, cw, R.W); view.py = lim(view.py, ch, R.H);
-  const r = HOST ? R.host : R.kid, k = HOST ? 1 : geo.s / 100, st = el.style;
+  const r = HOST ? R.host : R.kid, k = HOST ? 1 : geo.s / 100;
+  for (const e of [el, over]) if (e){ const st = e.style;
   st.left = (R.W / 2 - view.px * cw - r.x) * k + 'px'; st.top = (R.H / 2 - view.py * ch - r.y) * k + 'px';
-  st.width = cw * k + 'px'; st.height = ch * k + 'px';
+  st.width = cw * k + 'px'; st.height = ch * k + 'px'; }
 }
 (function tick(){ requestAnimationFrame(tick); if (auto) place(); })();
 
@@ -301,7 +303,7 @@ function mount(item, url, onready){
   const n = document.createElement(item.kind === 'video' ? 'video' : 'img');
   if (item.kind === 'video'){ n.playsInline = true; n.loop = true; n.muted = !HOST; n.setAttribute('playsinline', ''); if (!HOST) n.setAttribute('muted', ''); n.preload = 'auto'; n.onloadedmetadata = onready; }   // iOS は再生前に loadeddata が来ないことがある
   else n.onload = onready;
-  n.src = url + (item.kind === 'video' ? '#t=0.001' : ''); el = n; cur = item; $('stage').appendChild(n);
+  n.src = url; el = n; cur = item; $('stage').appendChild(n);
   if (item.kind === 'video' ) n.load();
   place();
 }
@@ -316,15 +318,15 @@ function host(){
   Object.assign(geo, S); R = rects();
   const save = () => { for (const k in S) S[k] = geo[k]; try{ localStorage.setItem(KEY, JSON.stringify(S)); }catch(e){} };
   let items = [], at = -1, serial = 0, link = null, on = false, solo = false, sig = null, up = false, codes = '', camDone = false;
-  let has = new Set(), job = null, wantPlay = false;
+  let has = new Set(), job = null;
   $('pick').hidden = false;
 
   /* ---------- えらぶ ---------- */
   const choose = e => {
-    const fs = [...e.target.files].filter(f => /^(image|video)\//.test(f.type) || /\.(jpe?g|png|heic|webp|gif|mov|mp4|m4v|webm)$/i.test(f.name)); e.target.value = '';
+    const fs = [...e.target.files]; e.target.value = '';
     if (!fs.length) return;
     items.forEach(i => i.url && URL.revokeObjectURL(i.url));
-    items = fs.map(f => ({ id:++serial, file:f, kind:/^video/.test(f.type) || /\.(mov|mp4|m4v|webm)$/i.test(f.name) ? 'video' : 'image' }));
+    items = fs.map(f => ({ id:++serial, file:f, kind:/^image/.test(f.type) || /\.(jpe?g|png|hei[cf]|webp|gif|avif)$/i.test(f.name) ? 'image' : 'video' }));
     has = new Set(); at = -1; $('pick').hidden = true; $('touch').hidden = false; awake();
     if (!sig){ sig = signal(id, secret, onSig, (u, c) => { up = u; codes = c; joinText(); }); makeQR(); }
     if (!on && !solo) showJoin(true);
@@ -337,9 +339,7 @@ function host(){
     if (it.url) return it;
     const raw = URL.createObjectURL(it.file);
     if (it.kind === 'video'){
-      const v = document.createElement('video'); v.muted = true; v.playsInline = true; v.preload = 'metadata'; v.src = raw; v.load();
-      await new Promise((ok, no) => { v.onloadedmetadata = ok; v.onerror = () => no(new Error('この動画は開けませんでした')); setTimeout(() => no(new Error('動画を読めませんでした')), 20000); });
-      it.w = v.videoWidth || 16; it.h = v.videoHeight || 9; v.removeAttribute('src'); v.load(); it.blob = it.file; it.url = raw; return it;
+      it.w = 16; it.h = 9; it.blob = it.file; it.url = raw; return it;      // 本当の縦横は、画面に出した動画から読む
     }
     const im = new Image(); im.src = raw;
     try{ await im.decode(); }catch(e){ URL.revokeObjectURL(raw); throw new Error('この写真は開けませんでした'); }
@@ -354,13 +354,13 @@ function host(){
   let turn = 0;
   async function show(i){
     i = (i + items.length) % items.length; if (i === at) return;
-    const my = ++turn; at = i; const it = items[i]; wantPlay = false; $('big').hidden = true;
+    const my = ++turn; at = i; const it = items[i]; $('big').hidden = true;
     try{ await ready(it); }catch(e){ if (my === turn) note(esc(e)); return; }
     if (my !== turn) return;
     const ar = it.w / it.h;
     view = { fit:it.kind === 'image' && ar > R.W / R.H * 1.15 ? 'cover' : 'contain', z:1, px:.5, py:.5 }; auto = 0;
-    mount(meta(it), it.url, () => label()); if (it.kind === 'video') hook(el);
-    send({ k:'show', it:meta(it), view, auto }); label();
+    smooth = false; err = ''; why = ''; mount(meta(it), it.url, () => label()); if (it.kind === 'video') hook(el, it);
+    send({ k:'show', it:meta(it), view, auto }); label(); if (it.kind === 'video'){ armed(); showUI(true); }
     if (items.length > 1) note((i + 1) + ' / ' + items.length);
     feed();
   }
@@ -371,7 +371,6 @@ function host(){
     if (!on || !link || at < 0) return;
     const now = items[at]; let it = has.has(now.id) ? null : now;
     if (!it && items.length > 1){ const nx = items[(at + 1) % items.length]; if (!has.has(nx.id) && nx.kind === 'image') it = nx; }
-    if (now.kind === 'video') armed();
     if (!it || (job && job.it === it)) return;
     if (job) job.stop = true;
     pump(job = { it, stop:false, link });
@@ -384,27 +383,64 @@ function host(){
       for (let p = 0; p < tot; p += 1 << 20){
         const u = await b.slice(p, p + (1 << 20)).arrayBuffer();
         for (let q = 0; q < u.byteLength; q += SZ){
-          if (d.bufferedAmount > 1.2e6) await new Promise(r => { const t = setInterval(() => { if (d.bufferedAmount < 5e5 || dead()){ clearInterval(t); r(); } }, 8); });
+          const top = el && el.tagName === 'VIDEO' && !el.paused && !smooth ? 1.5e5 : 1.2e6;      // 中継中は絵に道をゆずる
+          if (d.bufferedAmount > top) await new Promise(r => { const t = setInterval(() => { if (d.bufferedAmount < top * .4 || dead()){ clearInterval(t); r(); } }, 8); });
           if (dead()) return;
           d.send(u.slice(q, q + SZ));
         }
-        if (j.it === items[at] && tot > 3e6) note('隣へ渡しています ' + Math.round(100 * Math.min(1, (p + u.byteLength) / tot)) + '%', true);
+        j.pc = Math.round(100 * Math.min(1, (p + u.byteLength) / tot));
       }
       d.send(JSON.stringify({ k:'end', id:j.it.id }));
     }catch(e){ note('隣へ渡せませんでした：' + esc(e)); }
   }
 
   /* ---------- 動画：音は親機から。再生は指で押したときに始める ---------- */
-  const ok2 = () => !on || has.has(items[at] && items[at].id);
-  function armed(){ if (el && el.tagName === 'VIDEO') $('big').hidden = !el.paused || !ok2(); label(); }
-  function play(){ if (!el || el.tagName !== 'VIDEO') return; if (!ok2()){ wantPlay = true; note('隣へ渡し終わると始まります', true); return; } el.play().then(() => note('')).catch(() => { $('big').hidden = false; }); }
+  let smooth = false, err = '', why = '', frames = 0;                     // smooth＝隣が自分でなめらかに再生できている
+  function armed(){ if (el && el.tagName === 'VIDEO') $('big').hidden = !el.paused; label(); }
+  function play(){ if (!el || el.tagName !== 'VIDEO') return; el.play().catch(e => { err = esc(e); note('再生できませんでした：' + err); $('big').hidden = false; }); }
   const toggle = () => { if (el && el.tagName === 'VIDEO') el.paused ? play() : el.pause(); };
   $('big').onclick = () => { $('big').hidden = true; play(); };
   let lastVS = 0;
   const vs = (m, d) => { lastVS = performance.now(); send({ k:'vs', id:cur.id, m, d, p:!el.paused }); };
-  function hook(v){
-    v.onplay = v.onpause = v.onseeked = () => { if (v !== el) return; vs(v.currentTime, performance.now()); armed(); };
-    if (v.requestVideoFrameCallback){ const f = (t, m) => { if (v !== el) return; if (performance.now() - lastVS > 150 && !v.paused) vs(m.mediaTime, due(m)); v.requestVideoFrameCallback(f); }; v.requestVideoFrameCallback(f); }
+  /* 中継：隣がファイルを受け取って自分で再生できるまで（できない機種では最後まで）、動画の絵を 1 コマずつ送る */
+  const sc = document.createElement('canvas'), sx = sc.getContext('2d', { alpha:false });
+  let fn = 0, lastF = 0, q = .6;
+  function relay(force){
+    const d = link && link.jc, now = performance.now();
+    if (!on || smooth || !el || el.tagName !== 'VIDEO' || !el.videoWidth || !d || d.readyState !== 'open' || (!force && now - lastF < 38)) return;
+    if (d.bufferedAmount > 1e5){ q = Math.max(.32, q - .03); return; }
+    lastF = now; q = Math.min(.7, q + .002);
+    const k = Math.min(1, 960 / Math.max(el.videoWidth, el.videoHeight)), w = Math.round(el.videoWidth * k), h = Math.round(el.videoHeight * k);
+    if (sc.width !== w || sc.height !== h){ sc.width = w; sc.height = h; }
+    try{
+      sx.drawImage(el, 0, 0, w, h);
+      const t = atob(sc.toDataURL('image/jpeg', q).split(',')[1]), SZ = 15000, tot = Math.ceil(t.length / SZ); if (tot > 255) return;
+      fn = (fn + 1) & 1023; frames++;
+      for (let i = 0; i < tot; i++){
+        const a = i * SZ, len = Math.min(SZ, t.length - a), o = new Uint8Array(5 + len);
+        o[0] = fn >> 8; o[1] = fn & 255; o[2] = i; o[3] = tot; o[4] = cur.id & 255;
+        for (let n = 0; n < len; n++) o[5 + n] = t.charCodeAt(a + n);
+        d.send(o);
+      }
+    }catch(e){ err = '中継 ' + esc(e); }
+  }
+  setInterval(() => { if (el && el.tagName === 'VIDEO' && !el.paused && !el.requestVideoFrameCallback) relay(); }, 40);
+  setInterval(() => {
+    if (el && el.tagName === 'VIDEO' && el.paused) relay(true);            // 止まっている間も、あとからつないだ隣に絵が出るように
+    const v = cur && cur.kind === 'video';
+    $('vd').textContent = v ? '動画 ' + (el.videoWidth || 0) + '×' + (el.videoHeight || 0) + ' r' + el.readyState + (el.error ? ' E' + el.error.code : '') + ' ' + (items[at] && items[at].blob ? Math.round(items[at].blob.size / 1e5) / 10 + 'MB' : '') +
+      '\n隣：' + (!on ? '未接続' : smooth ? 'ファイル再生' : '中継 ' + frames + 'コマ') + (job ? '　渡し ' + (job.pc || 0) + '%' : has.has(cur.id) ? '　渡し済み' : '') + (why ? '\n' + why : '') + (err ? '\n' + err : '') : '';
+  }, 600);
+  function hook(v, it){
+    v.onloadedmetadata = () => {
+      if (v !== el || !v.videoWidth) return;
+      it.w = v.videoWidth; it.h = v.videoHeight; cur = meta(it); place(); send({ k:'show', it:cur, view, auto }); armed();
+      if (v.currentTime < .001) try{ v.currentTime = .001; }catch(e){}      // iOS に最初のコマを描かせる
+    };
+    v.onerror = () => { if (v !== el) return; err = 'この動画は開けませんでした（E' + (v.error ? v.error.code : '?') + '）'; note(err, true); };
+    if (v.readyState >= 1) v.onloadedmetadata();
+    v.onplay = v.onpause = v.onseeked = () => { if (v !== el) return; vs(v.currentTime, performance.now()); relay(true); armed(); };
+    if (v.requestVideoFrameCallback){ const f = (t, m) => { if (v !== el) return; if (performance.now() - lastVS > 150 && !v.paused) vs(m.mediaTime, due(m)); if (!v.paused) relay(); v.requestVideoFrameCallback(f); }; v.requestVideoFrameCallback(f); }
     else v._iv = setInterval(() => { if (v !== el) return clearInterval(v._iv); if (!v.paused) vs(v.currentTime, performance.now()); }, 150);
     v.ontimeupdate = () => { if (v === el && !seeking){ $('seek').value = v.duration ? 1000 * v.currentTime / v.duration : 0; $('tcur').textContent = mmss(v.currentTime); $('tdur').textContent = mmss(v.duration); } };
   }
@@ -434,13 +470,13 @@ function host(){
   async function call(peer, attempt){
     drop();
     const L = link = newLink(peer, rid(8), p => sig.send(peer, p)), pc = L.pc; L.try = attempt;
-    const dc = L.dc = pc.createDataChannel('n'); L.bc = pc.createDataChannel('b');
+    const dc = L.dc = pc.createDataChannel('n'); L.bc = pc.createDataChannel('b'); L.jc = pc.createDataChannel('j', { ordered:false, maxPacketLifeTime:150 });
     const open = () => {
       if (link !== L || on || dc.readyState !== 'open' || L.bc.readyState !== 'open') return;
       L.seen = performance.now(); on = true; solo = false; has = new Set(); job = null;
       send = o => { if (dc.readyState === 'open') dc.send(JSON.stringify(o)); };
       geo.kid = geoKid; R = rects(); place(); pushGeo(); showJoin(false); note('つながりました');
-      if (el && el.tagName === 'VIDEO') el.pause();
+      smooth = false; why = ''; frames = 0;
       if (cur) send({ k:'show', it:cur, view, auto }); feed(); label();
     };
     dc.onopen = L.bc.onopen = open;
@@ -452,8 +488,9 @@ function host(){
       else if (m.k === 'size' && m.w > 0 && m.h > 0){ geoKid = geo.kid = { w:Math.min(m.w, 1600), h:Math.min(m.h, 1600) }; R = rects(); place(); pushGeo(); }
       else if (m.k === 'go') go(m.d < 0 ? -1 : 1);
       else if (m.k === 'toggle') toggle();
-      else if (m.k === 'have'){ has.add(m.id); if (job && job.it.id === m.id) job = null; if (items[at] && items[at].id === m.id){ note(''); if (wantPlay){ wantPlay = false; play(); } } feed(); armed(); }
-      else if (m.k === 'bad'){ note('隣の1台でこのファイルを開けませんでした'); }
+      else if (m.k === 'have'){ has.add(m.id); if (job && job.it.id === m.id) job = null; feed(); }
+      else if (m.k === 'good'){ if (cur && m.id === cur.id){ smooth = true; why = ''; } }
+      else if (m.k === 'bad'){ if (cur && m.id === cur.id){ smooth = false; why = '隣：' + String(m.why || '').slice(0, 80); if (cur.kind === 'image') note('隣の1台でこの写真を開けませんでした'); } }
     };
     dc.onclose = () => { if (link === L) lost(); };
     pc.onconnectionstatechange = () => { if (link === L && pc.connectionState === 'failed') lost(); };
@@ -545,6 +582,7 @@ function child(){
     const l = L = newLink(target, m.sid, p => sig.send(target, p)), P = l.pc; l.add(m.ice); l.add(early[m.sid]); status();
     P.ondatachannel = e => {
       if (e.channel.label === 'b'){ e.channel.binaryType = 'arraybuffer'; e.channel.onmessage = ev => bytes(ev.data); return; }
+      if (e.channel.label === 'j'){ e.channel.binaryType = 'arraybuffer'; e.channel.onmessage = ev => piece(ev.data); return; }
       dc = e.channel; dc.onmessage = ev => { let q; try{ q = JSON.parse(ev.data); }catch(_){ return; } ctl(q); };
       dc.onclose = () => { if (L === l) lost(); };
       send = o => { if (dc.readyState === 'open') dc.send(JSON.stringify(o)); };
@@ -554,7 +592,7 @@ function child(){
     try{ await P.setRemoteDescription(m.sdp); l.flush(); await P.setLocalDescription(await P.createAnswer()); l.answer = { type:P.localDescription.type, sdp:P.localDescription.sdp }; answer(l); }
     catch(e){ $('wsub').textContent = 'つなげませんでした：' + esc(e); }
   }
-  function lost(){ live = false; send = () => {}; if (L) L.pc.close(); L = null; rx = null; want = null; attempt++; t0 = performance.now(); if (el && el.tagName === 'VIDEO') el.pause(); $('big').hidden = true; note(''); $('wait').hidden = false; status(); hello(); }
+  function lost(){ live = false; send = () => {}; if (L) L.pc.close(); L = null; rx = null; want = null; if (over) over.hidden = false; attempt++; t0 = performance.now(); if (el && el.tagName === 'VIDEO') el.pause(); $('big').hidden = true; note(''); $('wait').hidden = false; status(); hello(); }
 
   /* ---------- 時計合わせ：いちばん速く返ってきた往復を信じる ---------- */
   setInterval(() => { if (live) send({ k:'ck', t:performance.now() }); offRtt *= 1.03; }, 500);
@@ -567,12 +605,43 @@ function child(){
   }
   function open(){
     const s = want && store.get(want.id);
-    if (!want || (cur && cur.id === want.id && el)) { if (s) send({ k:'have', id:want.id }); return; }
-    ref = null; $('big').hidden = true;
-    if (!s){ if (el){ el.remove(); el = null; } cur = want; return; }
-    const it = want; mount(it, s.url, () => { note(''); send({ k:'have', id:it.id }); });
-    el.onerror = () => { send({ k:'bad', id:it.id }); note('この1台では開けないファイルです'); };
-    if (it.kind === 'video') follow(el);
+    if (!want) return;
+    if (cur && cur.id === want.id && el){ cur = want; place(); if (s) send({ k:'have', id:want.id }); return; }
+    const fresh = !cur || cur.id !== want.id;
+    if (fresh){ ref = null; shown = -1; if (el){ if (el.pause) el.pause(); el.remove(); el = null; } if (over){ over.remove(); over = null; } }
+    cur = want; $('big').hidden = true;
+    if (cur.kind === 'video' && !over){ over = document.createElement('canvas'); over.width = over.height = 2; over.style.zIndex = 2; $('stage').appendChild(over); }
+    place(); if (!s) return;
+    const it = want; send({ k:'have', id:it.id });
+    if (it.kind !== 'video'){ mount(it, s.url, () => {}); el.onerror = () => send({ k:'bad', id:it.id, why:'写真を開けない' }); return; }
+    if (s.bad) return;
+    mount(it, s.url, () => {}); const v = el; good = 0;
+    v.onerror = () => giveup(v, 'ファイルを開けない E' + (v.error ? v.error.code : '?'));
+    follow(v); if (ref) lead(ref);
+  }
+  /* 自分で再生できないときは中継の絵のまま見せる */
+  function giveup(v, why){ if (v !== el) return; const s = store.get(cur.id); if (s) s.bad = true; send({ k:'bad', id:cur.id, why:why + ' r' + v.readyState }); v.pause(); v.remove(); el = null; if (over) over.hidden = false; }
+  let good = 0, since = 0;
+  setInterval(() => {                                                     // 再生中なのに 10 秒たっても追いつけない
+    if (!live || !el || el.tagName !== 'VIDEO' || !over || over.hidden || !ref || !ref.p){ since = 0; return; }
+    since = since || performance.now(); if (performance.now() - since > 10000){ since = 0; giveup(el, '追いつけない'); }
+  }, 1000);
+
+  /* ---------- 中継の絵 ---------- */
+  const parts = new Map(); let shown = -1;
+  async function piece(data){
+    const u = new Uint8Array(data), f = u[0] << 8 | u[1], i = u[2], tot = u[3], id = u[4], K = id * 1024 + f;
+    let g = parts.get(K); if (!g || g.tot !== tot){ g = { tot, n:0, p:[] }; parts.set(K, g); }
+    if (!g.p[i]){ g.p[i] = u.subarray(5); g.n++; }
+    while (parts.size > 8) parts.delete(parts.keys().next().value);
+    if (g.n < tot) return;
+    parts.delete(K); const b = new Blob(g.p, { type:'image/jpeg' }); let im, url;
+    try{ im = await createImageBitmap(b); }catch(e){ im = new Image(); url = URL.createObjectURL(b); im.src = url; try{ await im.decode(); }catch(_){ URL.revokeObjectURL(url); return; } }
+    if (cur && over && (cur.id & 255) === id && (shown < 0 || ((f - shown) & 1023) < 512)){
+      shown = f; if (over.width !== im.width || over.height !== im.height){ over.width = im.width; over.height = im.height; }
+      over.getContext('2d', { alpha:false }).drawImage(im, 0, 0);
+    }
+    if (im.close) im.close(); if (url) URL.revokeObjectURL(url);
   }
 
   /* ---------- 受けとる：こまめに Blob へまとめて、大きな動画でもメモリを圧迫しない ---------- */
@@ -584,30 +653,29 @@ function child(){
       else if (m.k === 'end' && rx && rx.id === m.id && rx.got === rx.size){
         const b = new Blob([...rx.blobs, ...rx.buf], { type:rx.type }); store.set(rx.id, { url:URL.createObjectURL(b), video:/^video/.test(rx.type) }); rx = null;
         for (const [k, s] of store) if (store.size > 6 || (s.video && k !== m.id)){ if (k === (want && want.id) || k === m.id) continue; URL.revokeObjectURL(s.url); store.delete(k); }
-        if (want && want.id === m.id) open(); else send({ k:'have', id:m.id });
+        if (want && want.id === m.id) open(); else if (live) send({ k:'have', id:m.id });
       }
       return;
     }
     if (!rx) return;
     rx.buf.push(d); rx.got += d.byteLength; rx.n += d.byteLength;
     if (rx.n > 8e6){ rx.blobs.push(new Blob(rx.buf)); rx.buf = []; rx.n = 0; }
-    if (want && want.id === rx.id && rx.size > 3e6) note('受けとっています ' + Math.round(100 * rx.got / rx.size) + '%', true);
   }
 
   /* ---------- 動画を親機のコマに寄せる ---------- */
   let ref = null, quiet = 0, ahead = .12, avg = 0, jumped = false;
   function lead(m){
-    if (!cur || m.id !== cur.id || !el || el.tagName !== 'VIDEO') return;
-    ref = m;
-    if (m.p && el.paused) el.play().then(() => { $('big').hidden = true; }).catch(() => { $('big').hidden = false; });
+    if (!cur || m.id !== cur.id) return;
+    ref = m; const v = el; if (!v || v.tagName !== 'VIDEO') return;
+    if (m.p && v.paused) v.play().catch(e => { if (e && e.name !== 'AbortError') giveup(v, '自動再生を止められた ' + e.name); });   // 省電力モードなど
     if (!m.p){ if (!el.paused) el.pause(); $('big').hidden = true; if (Math.abs(el.currentTime - m.m) > .01) el.currentTime = m.m; }
   }
-  $('big').onclick = () => { if (el && el.play) el.play().then(() => { $('big').hidden = true; }).catch(() => {}); };   // 省電力モードでは自動再生が止められる
   function step(v, media, t){
     const now = performance.now(); if (!ref || !ref.p || v.seeking || now < quiet) return;
     const D = v.duration || 1e9, wrap = x => x - D * Math.round(x / D), d = wrap(media - (ref.m + (t + off - ref.d) / 1000));
     if (Math.abs(d) > .3){ if (jumped) ahead = clamp(ahead - d * .6, 0, 1); let x = ref.m + (now + off - ref.d) / 1000 + ahead; v.currentTime = ((x % D) + D) % D; quiet = now + 700; avg = 0; jumped = true; return; }
     if (jumped){ ahead = clamp(ahead - d * .6, 0, 1); jumped = false; }
+    if (over && !over.hidden && Math.abs(d) < .07 && ++good > 5){ over.hidden = true; send({ k:'good', id:cur.id }); }
     avg += (d - avg) * .25; const r = Math.abs(avg) < .02 ? 1 : 1 - clamp(avg * 1.2, -.12, .12);
     if (Math.abs(v.playbackRate - r) > .004) v.playbackRate = r;
   }
