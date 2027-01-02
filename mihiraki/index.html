@@ -1,0 +1,624 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>MIHIRAKI ─ 写真と動画を、2台いっぱいに</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#ebe7df">
+<!--
+  MIHIRAKI（2027-01-02） ── スマホを 2 台ならべて、1 枚の写真・1 本の動画を見開きで見る。
+  パレット：紙・墨・松葉色一色 ／ 背景：見ている間は写真だけ（黒） ／ 書体：明朝
+  モーション：指に直につく。「流す」だけがゆっくり動く ／ シグネチャ：ノドをまたぐ一枚
+
+  写真と動画は「映像」ではなく「ファイルそのもの」を直接通信で隣へ渡し、2 台がそれぞれ自分の側を描く（画質が落ちない）。
+  動画は 2 台の時計を合わせ、子機が再生速度をわずかに変えて親機のコマに寄せる。音は親機だけ。
+  接続まわりは narabe/ と同じ（公開の中継へは暗号化した接続情報だけ。中身は 2 台の間だけを通る）。
+-->
+<style>
+:root{--paper:#ebe7df;--ink:#191815;--dim:#6f6a5f;--pine:#2f5a46}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:#000;color:#f2efe8;overflow:hidden;overscroll-behavior:none;
+  font:400 14px/1.9 "Hiragino Mincho ProN","Yu Mincho","Noto Serif JP",serif;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+[hidden]{display:none!important}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;touch-action:manipulation}
+button:focus-visible,input:focus-visible,.file:focus-within{outline:2px solid var(--pine);outline-offset:3px}
+#stage,#touch{position:fixed;inset:0;overflow:hidden}
+#stage img,#stage video{position:absolute;max-width:none;pointer-events:none}
+#touch{touch-action:none}
+.sheet{position:fixed;inset:0;z-index:10;display:flex;flex-direction:column;justify-content:safe center;align-items:center;text-align:center;gap:20px;overflow:auto;
+  background:var(--paper);color:var(--ink);padding:calc(env(safe-area-inset-top) + 24px) 24px calc(env(safe-area-inset-bottom) + 24px)}
+.book{display:flex;width:128px;height:86px;border:1px solid var(--ink);background:linear-gradient(168deg,#c9d3cb 0 46%,var(--pine) 46.6% 72%,#1f3d30 72.6%)}
+.book i{flex:1}.book i+i{border-left:5px solid var(--paper);box-shadow:-1px 0 0 var(--ink),inset 1px 0 0 var(--ink)}
+h1{margin:0;font-weight:400;font-size:28px;letter-spacing:.28em;text-indent:.28em;line-height:1.3}
+p{margin:0;max-width:22em}.sub{color:var(--dim);font-size:12px}a.sub{text-underline-offset:4px}
+.file{position:relative;display:inline-block;background:var(--ink);color:var(--paper);padding:13px 30px;letter-spacing:.08em}
+.file input{position:absolute;inset:0;width:100%;height:100%;opacity:0;font-size:16px}
+.line{border:1px solid currentColor;padding:9px 22px;font-size:13px}
+#qr{background:#fff;padding:14px;width:232px;height:232px}#qr svg{display:block;width:100%;height:100%}
+.diag{font:10px/1.6 ui-monospace,Menlo,monospace;color:var(--dim);max-width:none}
+#ui{position:fixed;z-index:8;left:0;right:0;bottom:0;padding:12px 14px calc(env(safe-area-inset-bottom) + 12px);display:flex;flex-direction:column;gap:10px;
+  background:rgba(12,12,11,.78);max-height:72%;overflow:auto}
+.row{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+.row button,.row .file{border:1px solid #77736a;background:none;color:inherit;padding:7px 14px;font-size:13px;min-height:40px;line-height:1.8;letter-spacing:0}
+.row .on{background:#f2efe8;color:#191815;border-color:#f2efe8}
+label.s{display:grid;grid-template-columns:6.5em 1fr 3.4em;align-items:center;gap:10px;font-size:12px}
+label.s output{text-align:right;color:#a9a498;font-variant-numeric:tabular-nums}
+input[type=range]{width:100%;accent-color:#8fb5a1;height:28px;margin:0}
+#note{position:fixed;z-index:7;left:50%;top:calc(env(safe-area-inset-top) + 14px);transform:translateX(-50%);background:rgba(12,12,11,.78);padding:5px 14px;font-size:12px;
+  text-align:center;width:max-content;max-width:88%;pointer-events:none}
+#big{position:fixed;z-index:6;left:50%;top:50%;width:84px;height:84px;margin:-42px;border:1px solid #f2efe8;border-radius:50%;background:rgba(12,12,11,.6)}
+#big::after{content:'';position:absolute;left:33px;top:27px;border:14px solid transparent;border-left:22px solid #f2efe8;border-right:0}
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="touch" hidden></div>
+<button id="big" aria-label="再生" hidden></button>
+
+<div id="pick" class="sheet" hidden>
+  <div class="book"><i></i><i></i></div>
+  <h1>MIHIRAKI</h1>
+  <p>スマホを2台ならべて、写真や動画をひとつの大きな画面で見ます。</p>
+  <span class="file">写真・動画をえらぶ<input type="file" id="f1" accept="image/*,video/*" multiple aria-label="写真・動画をえらぶ"></span>
+  <p class="sub">まとめて選べます。写真と動画は隣の1台へ直接渡し、ほかのどこにも送りません。</p>
+  <a class="sub" href="../#duo">作品一覧へもどる</a>
+</div>
+
+<div id="join" class="sheet" hidden>
+  <p>もう1台のカメラで読みとって、<br><span id="sideText"></span>に置いてください。</p>
+  <div id="qr"></div>
+  <p class="sub" id="jst"></p>
+  <button class="line cam" hidden>カメラを許可してつなぐ</button>
+  <button class="line" id="solo">1台のまま見る</button>
+  <p class="diag" id="diag"></p>
+</div>
+
+<div id="wait" class="sheet" hidden>
+  <div class="book"><i></i><i></i></div>
+  <p id="wtext">つないでいます…</p>
+  <p class="sub" id="wsub"></p>
+  <button class="line cam" hidden>カメラを許可してつなぐ</button>
+  <button class="line" id="wretry" hidden>最初からやり直す</button>
+  <p class="diag" id="wdiag"></p>
+</div>
+
+<div id="ui" hidden>
+  <label class="s" id="seekRow"><span id="tcur"></span><input type="range" id="seek" min="0" max="1000" step="1" value="0" aria-label="再生位置"><output id="tdur"></output></label>
+  <div class="row"><button id="bPrev">前へ</button><button id="bPlay">再生</button><button id="bMute">音</button><button id="bNext">次へ</button></div>
+  <div class="row"><button id="bFit"></button><button id="bAuto">ゆっくり流す</button><button id="bAdj">調整</button><span class="file" id="bPick">えらぶ<input type="file" id="f2" accept="image/*,video/*" multiple aria-label="写真・動画をえらび直す"></span></div>
+  <div id="adj" hidden>
+    <label class="s"><span>継ぎ目の幅</span><input type="range" id="sGap" min="0" max="120"><output></output></label>
+    <label class="s"><span>ずれ</span><input type="range" id="sOff" min="-120" max="120"><output></output></label>
+    <label class="s"><span>隣の大きさ %</span><input type="range" id="sS" min="85" max="120"><output></output></label>
+    <div class="row"><button id="bSide"></button><button id="bQR">QR</button></div>
+  </div>
+</div>
+<div id="note" hidden></div>
+
+<script>/* qrcode-generator (c) Kazuhiko Arase, MIT License */
+var qrcode=(function(){var P=function(x,w){var g=236,l=17,n=x,s=O[w],t=null,r=0,h=null,i=[],v={},_=function(a,f){r=n*4+17,t=(function(e){for(var u=new Array(e),o=0;o<e;o+=1){u[o]=new Array(e);for(var d=0;d<e;d+=1)u[o][d]=null}return u})(r),B(0,0),B(r-7,0),B(0,r-7),E(),T(),m(a,f),n>=7&&N(a),h==null&&(h=nr(n,s,i)),U(h,f)},B=function(a,f){for(var e=-1;e<=7;e+=1)if(!(a+e<=-1||r<=a+e))for(var u=-1;u<=7;u+=1)f+u<=-1||r<=f+u||(0<=e&&e<=6&&(u==0||u==6)||0<=u&&u<=6&&(e==0||e==6)||2<=e&&e<=4&&2<=u&&u<=4?t[a+e][f+u]=!0:t[a+e][f+u]=!1)},y=function(){for(var a=0,f=0,e=0;e<8;e+=1){_(!0,e);var u=k.getLostPoint(v);(e==0||a>u)&&(a=u,f=e)}return f},T=function(){for(var a=8;a<r-8;a+=1)t[a][6]==null&&(t[a][6]=a%2==0);for(var f=8;f<r-8;f+=1)t[6][f]==null&&(t[6][f]=f%2==0)},E=function(){for(var a=k.getPatternPosition(n),f=0;f<a.length;f+=1)for(var e=0;e<a.length;e+=1){var u=a[f],o=a[e];if(t[u][o]==null)for(var d=-2;d<=2;d+=1)for(var c=-2;c<=2;c+=1)d==-2||d==2||c==-2||c==2||d==0&&c==0?t[u+d][o+c]=!0:t[u+d][o+c]=!1}},N=function(a){for(var f=k.getBCHTypeNumber(n),e=0;e<18;e+=1){var u=!a&&(f>>e&1)==1;t[Math.floor(e/3)][e%3+r-8-3]=u}for(var e=0;e<18;e+=1){var u=!a&&(f>>e&1)==1;t[e%3+r-8-3][Math.floor(e/3)]=u}},m=function(a,f){for(var e=s<<3|f,u=k.getBCHTypeInfo(e),o=0;o<15;o+=1){var d=!a&&(u>>o&1)==1;o<6?t[o][8]=d:o<8?t[o+1][8]=d:t[r-15+o][8]=d}for(var o=0;o<15;o+=1){var d=!a&&(u>>o&1)==1;o<8?t[8][r-o-1]=d:o<9?t[8][15-o-1+1]=d:t[8][15-o-1]=d}t[r-8][8]=!a},U=function(a,f){for(var e=-1,u=r-1,o=7,d=0,c=k.getMaskFunction(f),p=r-1;p>0;p-=2)for(p==6&&(p-=1);;){for(var b=0;b<2;b+=1)if(t[u][p-b]==null){var C=!1;d<a.length&&(C=(a[d]>>>o&1)==1);var A=c(u,p-b);A&&(C=!C),t[u][p-b]=C,o-=1,o==-1&&(d+=1,o=7)}if(u+=e,u<0||r<=u){u-=e,e=-e;break}}},H=function(a,f){for(var e=0,u=0,o=0,d=new Array(f.length),c=new Array(f.length),p=0;p<f.length;p+=1){var b=f[p].dataCount,C=f[p].totalCount-b;u=Math.max(u,b),o=Math.max(o,C),d[p]=new Array(b);for(var A=0;A<d[p].length;A+=1)d[p][A]=255&a.getBuffer()[A+e];e+=b;var R=k.getErrorCorrectPolynomial(C),I=K(d[p],R.getLength()-1),S=I.mod(R);c[p]=new Array(R.getLength()-1);for(var A=0;A<c[p].length;A+=1){var X=A+S.getLength()-c[p].length;c[p][A]=X>=0?S.getAt(X):0}}for(var Z=0,A=0;A<f.length;A+=1)Z+=f[A].totalCount;for(var J=new Array(Z),Q=0,A=0;A<u;A+=1)for(var p=0;p<f.length;p+=1)A<d[p].length&&(J[Q]=d[p][A],Q+=1);for(var A=0;A<o;A+=1)for(var p=0;p<f.length;p+=1)A<c[p].length&&(J[Q]=c[p][A],Q+=1);return J},nr=function(a,f,e){for(var u=Y.getRSBlocks(a,f),o=G(),d=0;d<e.length;d+=1){var c=e[d];o.put(c.getMode(),4),o.put(c.getLength(),k.getLengthInBits(c.getMode(),a)),c.write(o)}for(var p=0,d=0;d<u.length;d+=1)p+=u[d].dataCount;if(o.getLengthInBits()>p*8)throw"code length overflow. ("+o.getLengthInBits()+">"+p*8+")";for(o.getLengthInBits()+4<=p*8&&o.put(0,4);o.getLengthInBits()%8!=0;)o.putBit(!1);for(;!(o.getLengthInBits()>=p*8||(o.put(g,8),o.getLengthInBits()>=p*8));)o.put(l,8);return H(o,u)};v.addData=function(a,f){f=f||"Byte";var e=null;switch(f){case"Numeric":e=$(a);break;case"Alphanumeric":e=W(a);break;case"Byte":e=V(a);break;case"Kanji":e=q(a);break;default:throw"mode:"+f}i.push(e),h=null},v.isDark=function(a,f){if(a<0||r<=a||f<0||r<=f)throw a+","+f;return t[a][f]},v.getModuleCount=function(){return r},v.make=function(){if(n<1){for(var a=1;a<40;a++){for(var f=Y.getRSBlocks(a,s),e=G(),u=0;u<i.length;u++){var o=i[u];e.put(o.getMode(),4),e.put(o.getLength(),k.getLengthInBits(o.getMode(),a)),o.write(e)}for(var d=0,u=0;u<f.length;u++)d+=f[u].dataCount;if(e.getLengthInBits()<=d*8)break}n=a}_(!1,y())},v.createTableTag=function(a,f){a=a||2,f=typeof f>"u"?a*4:f;var e="";e+='<table style="',e+=" border-width: 0px; border-style: none;",e+=" border-collapse: collapse;",e+=" padding: 0px; margin: "+f+"px;",e+='">',e+="<tbody>";for(var u=0;u<v.getModuleCount();u+=1){e+="<tr>";for(var o=0;o<v.getModuleCount();o+=1)e+='<td style="',e+=" border-width: 0px; border-style: none;",e+=" border-collapse: collapse;",e+=" padding: 0px; margin: 0px;",e+=" width: "+a+"px;",e+=" height: "+a+"px;",e+=" background-color: ",e+=v.isDark(u,o)?"#000000":"#ffffff",e+=";",e+='"/>';e+="</tr>"}return e+="</tbody>",e+="</table>",e},v.createSvgTag=function(a,f,e,u){var o={};typeof arguments[0]=="object"&&(o=arguments[0],a=o.cellSize,f=o.margin,e=o.alt,u=o.title),a=a||2,f=typeof f>"u"?a*4:f,e=typeof e=="string"?{text:e}:e||{},e.text=e.text||null,e.id=e.text?e.id||"qrcode-description":null,u=typeof u=="string"?{text:u}:u||{},u.text=u.text||null,u.id=u.text?u.id||"qrcode-title":null;var d=v.getModuleCount()*a+f*2,c,p,b,C,A="",R;for(R="l"+a+",0 0,"+a+" -"+a+",0 0,-"+a+"z ",A+='<svg version="1.1" xmlns="http://www.w3.org/2000/svg"',A+=o.scalable?"":' width="'+d+'px" height="'+d+'px"',A+=' viewBox="0 0 '+d+" "+d+'" ',A+=' preserveAspectRatio="xMinYMin meet"',A+=u.text||e.text?' role="img" aria-labelledby="'+F([u.id,e.id].join(" ").trim())+'"':"",A+=">",A+=u.text?'<title id="'+F(u.id)+'">'+F(u.text)+"</title>":"",A+=e.text?'<description id="'+F(e.id)+'">'+F(e.text)+"</description>":"",A+='<rect width="100%" height="100%" fill="white" cx="0" cy="0"/>',A+='<path d="',b=0;b<v.getModuleCount();b+=1)for(C=b*a+f,c=0;c<v.getModuleCount();c+=1)v.isDark(b,c)&&(p=c*a+f,A+="M"+p+","+C+R);return A+='" stroke="transparent" fill="black"/>',A+="</svg>",A},v.createDataURL=function(a,f){a=a||2,f=typeof f>"u"?a*4:f;var e=v.getModuleCount()*a+f*2,u=f,o=e-f;return er(e,e,function(d,c){if(u<=d&&d<o&&u<=c&&c<o){var p=Math.floor((d-u)/a),b=Math.floor((c-u)/a);return v.isDark(b,p)?0:1}else return 1})},v.createImgTag=function(a,f,e){a=a||2,f=typeof f>"u"?a*4:f;var u=v.getModuleCount()*a+f*2,o="";return o+="<img",o+=' src="',o+=v.createDataURL(a,f),o+='"',o+=' width="',o+=u,o+='"',o+=' height="',o+=u,o+='"',e&&(o+=' alt="',o+=F(e),o+='"'),o+="/>",o};var F=function(a){for(var f="",e=0;e<a.length;e+=1){var u=a.charAt(e);switch(u){case"<":f+="&lt;";break;case">":f+="&gt;";break;case"&":f+="&amp;";break;case'"':f+="&quot;";break;default:f+=u;break}}return f},ar=function(a){var f=1;a=typeof a>"u"?f*2:a;var e=v.getModuleCount()*f+a*2,u=a,o=e-a,d,c,p,b,C,A={"\u2588\u2588":"\u2588","\u2588 ":"\u2580"," \u2588":"\u2584","  ":" "},R={"\u2588\u2588":"\u2580","\u2588 ":"\u2580"," \u2588":" ","  ":" "},I="";for(d=0;d<e;d+=2){for(p=Math.floor((d-u)/f),b=Math.floor((d+1-u)/f),c=0;c<e;c+=1)C="\u2588",u<=c&&c<o&&u<=d&&d<o&&v.isDark(p,Math.floor((c-u)/f))&&(C=" "),u<=c&&c<o&&u<=d+1&&d+1<o&&v.isDark(b,Math.floor((c-u)/f))?C+=" ":C+="\u2588",I+=a<1&&d+1>=o?R[C]:A[C];I+=`
+`}return e%2&&a>0?I.substring(0,I.length-e-1)+Array(e+1).join("\u2580"):I.substring(0,I.length-1)};return v.createASCII=function(a,f){if(a=a||1,a<2)return ar(f);a-=1,f=typeof f>"u"?a*2:f;var e=v.getModuleCount()*a+f*2,u=f,o=e-f,d,c,p,b,C=Array(a+1).join("\u2588\u2588"),A=Array(a+1).join("  "),R="",I="";for(d=0;d<e;d+=1){for(p=Math.floor((d-u)/a),I="",c=0;c<e;c+=1)b=1,u<=c&&c<o&&u<=d&&d<o&&v.isDark(p,Math.floor((c-u)/a))&&(b=0),I+=b?C:A;for(p=0;p<a;p+=1)R+=I+`
+`}return R.substring(0,R.length-1)},v.renderTo2dContext=function(a,f){f=f||2;for(var e=v.getModuleCount(),u=0;u<e;u++)for(var o=0;o<e;o++)a.fillStyle=v.isDark(u,o)?"black":"white",a.fillRect(o*f,u*f,f,f)},v};P.stringToBytesFuncs={default:function(x){for(var w=[],g=0;g<x.length;g+=1){var l=x.charCodeAt(g);w.push(l&255)}return w}},P.stringToBytes=P.stringToBytesFuncs.default,P.createStringToBytes=function(x,w){var g=(function(){for(var n=rr(x),s=function(){var T=n.read();if(T==-1)throw"eof";return T},t=0,r={};;){var h=n.read();if(h==-1)break;var i=s(),v=s(),_=s(),B=String.fromCharCode(h<<8|i),y=v<<8|_;r[B]=y,t+=1}if(t!=w)throw t+" != "+w;return r})(),l=63;return function(n){for(var s=[],t=0;t<n.length;t+=1){var r=n.charCodeAt(t);if(r<128)s.push(r);else{var h=g[n.charAt(t)];typeof h=="number"?(h&255)==h?s.push(h):(s.push(h>>>8),s.push(h&255)):s.push(l)}}return s}};var D={MODE_NUMBER:1,MODE_ALPHA_NUM:2,MODE_8BIT_BYTE:4,MODE_KANJI:8},O={L:1,M:0,Q:3,H:2},L={PATTERN000:0,PATTERN001:1,PATTERN010:2,PATTERN011:3,PATTERN100:4,PATTERN101:5,PATTERN110:6,PATTERN111:7},k=(function(){var x=[[],[6,18],[6,22],[6,26],[6,30],[6,34],[6,22,38],[6,24,42],[6,26,46],[6,28,50],[6,30,54],[6,32,58],[6,34,62],[6,26,46,66],[6,26,48,70],[6,26,50,74],[6,30,54,78],[6,30,56,82],[6,30,58,86],[6,34,62,90],[6,28,50,72,94],[6,26,50,74,98],[6,30,54,78,102],[6,28,54,80,106],[6,32,58,84,110],[6,30,58,86,114],[6,34,62,90,118],[6,26,50,74,98,122],[6,30,54,78,102,126],[6,26,52,78,104,130],[6,30,56,82,108,134],[6,34,60,86,112,138],[6,30,58,86,114,142],[6,34,62,90,118,146],[6,30,54,78,102,126,150],[6,24,50,76,102,128,154],[6,28,54,80,106,132,158],[6,32,58,84,110,136,162],[6,26,54,82,110,138,166],[6,30,58,86,114,142,170]],w=1335,g=7973,l=21522,n={},s=function(t){for(var r=0;t!=0;)r+=1,t>>>=1;return r};return n.getBCHTypeInfo=function(t){for(var r=t<<10;s(r)-s(w)>=0;)r^=w<<s(r)-s(w);return(t<<10|r)^l},n.getBCHTypeNumber=function(t){for(var r=t<<12;s(r)-s(g)>=0;)r^=g<<s(r)-s(g);return t<<12|r},n.getPatternPosition=function(t){return x[t-1]},n.getMaskFunction=function(t){switch(t){case L.PATTERN000:return function(r,h){return(r+h)%2==0};case L.PATTERN001:return function(r,h){return r%2==0};case L.PATTERN010:return function(r,h){return h%3==0};case L.PATTERN011:return function(r,h){return(r+h)%3==0};case L.PATTERN100:return function(r,h){return(Math.floor(r/2)+Math.floor(h/3))%2==0};case L.PATTERN101:return function(r,h){return r*h%2+r*h%3==0};case L.PATTERN110:return function(r,h){return(r*h%2+r*h%3)%2==0};case L.PATTERN111:return function(r,h){return(r*h%3+(r+h)%2)%2==0};default:throw"bad maskPattern:"+t}},n.getErrorCorrectPolynomial=function(t){for(var r=K([1],0),h=0;h<t;h+=1)r=r.multiply(K([1,M.gexp(h)],0));return r},n.getLengthInBits=function(t,r){if(1<=r&&r<10)switch(t){case D.MODE_NUMBER:return 10;case D.MODE_ALPHA_NUM:return 9;case D.MODE_8BIT_BYTE:return 8;case D.MODE_KANJI:return 8;default:throw"mode:"+t}else if(r<27)switch(t){case D.MODE_NUMBER:return 12;case D.MODE_ALPHA_NUM:return 11;case D.MODE_8BIT_BYTE:return 16;case D.MODE_KANJI:return 10;default:throw"mode:"+t}else if(r<41)switch(t){case D.MODE_NUMBER:return 14;case D.MODE_ALPHA_NUM:return 13;case D.MODE_8BIT_BYTE:return 16;case D.MODE_KANJI:return 12;default:throw"mode:"+t}else throw"type:"+r},n.getLostPoint=function(t){for(var r=t.getModuleCount(),h=0,i=0;i<r;i+=1)for(var v=0;v<r;v+=1){for(var _=0,B=t.isDark(i,v),y=-1;y<=1;y+=1)if(!(i+y<0||r<=i+y))for(var T=-1;T<=1;T+=1)v+T<0||r<=v+T||y==0&&T==0||B==t.isDark(i+y,v+T)&&(_+=1);_>5&&(h+=3+_-5)}for(var i=0;i<r-1;i+=1)for(var v=0;v<r-1;v+=1){var E=0;t.isDark(i,v)&&(E+=1),t.isDark(i+1,v)&&(E+=1),t.isDark(i,v+1)&&(E+=1),t.isDark(i+1,v+1)&&(E+=1),(E==0||E==4)&&(h+=3)}for(var i=0;i<r;i+=1)for(var v=0;v<r-6;v+=1)t.isDark(i,v)&&!t.isDark(i,v+1)&&t.isDark(i,v+2)&&t.isDark(i,v+3)&&t.isDark(i,v+4)&&!t.isDark(i,v+5)&&t.isDark(i,v+6)&&(h+=40);for(var v=0;v<r;v+=1)for(var i=0;i<r-6;i+=1)t.isDark(i,v)&&!t.isDark(i+1,v)&&t.isDark(i+2,v)&&t.isDark(i+3,v)&&t.isDark(i+4,v)&&!t.isDark(i+5,v)&&t.isDark(i+6,v)&&(h+=40);for(var N=0,v=0;v<r;v+=1)for(var i=0;i<r;i+=1)t.isDark(i,v)&&(N+=1);var m=Math.abs(100*N/r/r-50)/5;return h+=m*10,h},n})(),M=(function(){for(var x=new Array(256),w=new Array(256),g=0;g<8;g+=1)x[g]=1<<g;for(var g=8;g<256;g+=1)x[g]=x[g-4]^x[g-5]^x[g-6]^x[g-8];for(var g=0;g<255;g+=1)w[x[g]]=g;var l={};return l.glog=function(n){if(n<1)throw"glog("+n+")";return w[n]},l.gexp=function(n){for(;n<0;)n+=255;for(;n>=256;)n-=255;return x[n]},l})();function K(x,w){if(typeof x.length>"u")throw x.length+"/"+w;var g=(function(){for(var n=0;n<x.length&&x[n]==0;)n+=1;for(var s=new Array(x.length-n+w),t=0;t<x.length-n;t+=1)s[t]=x[t+n];return s})(),l={};return l.getAt=function(n){return g[n]},l.getLength=function(){return g.length},l.multiply=function(n){for(var s=new Array(l.getLength()+n.getLength()-1),t=0;t<l.getLength();t+=1)for(var r=0;r<n.getLength();r+=1)s[t+r]^=M.gexp(M.glog(l.getAt(t))+M.glog(n.getAt(r)));return K(s,0)},l.mod=function(n){if(l.getLength()-n.getLength()<0)return l;for(var s=M.glog(l.getAt(0))-M.glog(n.getAt(0)),t=new Array(l.getLength()),r=0;r<l.getLength();r+=1)t[r]=l.getAt(r);for(var r=0;r<n.getLength();r+=1)t[r]^=M.gexp(M.glog(n.getAt(r))+s);return K(t,0).mod(n)},l}var Y=(function(){var x=[[1,26,19],[1,26,16],[1,26,13],[1,26,9],[1,44,34],[1,44,28],[1,44,22],[1,44,16],[1,70,55],[1,70,44],[2,35,17],[2,35,13],[1,100,80],[2,50,32],[2,50,24],[4,25,9],[1,134,108],[2,67,43],[2,33,15,2,34,16],[2,33,11,2,34,12],[2,86,68],[4,43,27],[4,43,19],[4,43,15],[2,98,78],[4,49,31],[2,32,14,4,33,15],[4,39,13,1,40,14],[2,121,97],[2,60,38,2,61,39],[4,40,18,2,41,19],[4,40,14,2,41,15],[2,146,116],[3,58,36,2,59,37],[4,36,16,4,37,17],[4,36,12,4,37,13],[2,86,68,2,87,69],[4,69,43,1,70,44],[6,43,19,2,44,20],[6,43,15,2,44,16],[4,101,81],[1,80,50,4,81,51],[4,50,22,4,51,23],[3,36,12,8,37,13],[2,116,92,2,117,93],[6,58,36,2,59,37],[4,46,20,6,47,21],[7,42,14,4,43,15],[4,133,107],[8,59,37,1,60,38],[8,44,20,4,45,21],[12,33,11,4,34,12],[3,145,115,1,146,116],[4,64,40,5,65,41],[11,36,16,5,37,17],[11,36,12,5,37,13],[5,109,87,1,110,88],[5,65,41,5,66,42],[5,54,24,7,55,25],[11,36,12,7,37,13],[5,122,98,1,123,99],[7,73,45,3,74,46],[15,43,19,2,44,20],[3,45,15,13,46,16],[1,135,107,5,136,108],[10,74,46,1,75,47],[1,50,22,15,51,23],[2,42,14,17,43,15],[5,150,120,1,151,121],[9,69,43,4,70,44],[17,50,22,1,51,23],[2,42,14,19,43,15],[3,141,113,4,142,114],[3,70,44,11,71,45],[17,47,21,4,48,22],[9,39,13,16,40,14],[3,135,107,5,136,108],[3,67,41,13,68,42],[15,54,24,5,55,25],[15,43,15,10,44,16],[4,144,116,4,145,117],[17,68,42],[17,50,22,6,51,23],[19,46,16,6,47,17],[2,139,111,7,140,112],[17,74,46],[7,54,24,16,55,25],[34,37,13],[4,151,121,5,152,122],[4,75,47,14,76,48],[11,54,24,14,55,25],[16,45,15,14,46,16],[6,147,117,4,148,118],[6,73,45,14,74,46],[11,54,24,16,55,25],[30,46,16,2,47,17],[8,132,106,4,133,107],[8,75,47,13,76,48],[7,54,24,22,55,25],[22,45,15,13,46,16],[10,142,114,2,143,115],[19,74,46,4,75,47],[28,50,22,6,51,23],[33,46,16,4,47,17],[8,152,122,4,153,123],[22,73,45,3,74,46],[8,53,23,26,54,24],[12,45,15,28,46,16],[3,147,117,10,148,118],[3,73,45,23,74,46],[4,54,24,31,55,25],[11,45,15,31,46,16],[7,146,116,7,147,117],[21,73,45,7,74,46],[1,53,23,37,54,24],[19,45,15,26,46,16],[5,145,115,10,146,116],[19,75,47,10,76,48],[15,54,24,25,55,25],[23,45,15,25,46,16],[13,145,115,3,146,116],[2,74,46,29,75,47],[42,54,24,1,55,25],[23,45,15,28,46,16],[17,145,115],[10,74,46,23,75,47],[10,54,24,35,55,25],[19,45,15,35,46,16],[17,145,115,1,146,116],[14,74,46,21,75,47],[29,54,24,19,55,25],[11,45,15,46,46,16],[13,145,115,6,146,116],[14,74,46,23,75,47],[44,54,24,7,55,25],[59,46,16,1,47,17],[12,151,121,7,152,122],[12,75,47,26,76,48],[39,54,24,14,55,25],[22,45,15,41,46,16],[6,151,121,14,152,122],[6,75,47,34,76,48],[46,54,24,10,55,25],[2,45,15,64,46,16],[17,152,122,4,153,123],[29,74,46,14,75,47],[49,54,24,10,55,25],[24,45,15,46,46,16],[4,152,122,18,153,123],[13,74,46,32,75,47],[48,54,24,14,55,25],[42,45,15,32,46,16],[20,147,117,4,148,118],[40,75,47,7,76,48],[43,54,24,22,55,25],[10,45,15,67,46,16],[19,148,118,6,149,119],[18,75,47,31,76,48],[34,54,24,34,55,25],[20,45,15,61,46,16]],w=function(n,s){var t={};return t.totalCount=n,t.dataCount=s,t},g={},l=function(n,s){switch(s){case O.L:return x[(n-1)*4+0];case O.M:return x[(n-1)*4+1];case O.Q:return x[(n-1)*4+2];case O.H:return x[(n-1)*4+3];default:return}};return g.getRSBlocks=function(n,s){var t=l(n,s);if(typeof t>"u")throw"bad rs block @ typeNumber:"+n+"/errorCorrectionLevel:"+s;for(var r=t.length/3,h=[],i=0;i<r;i+=1)for(var v=t[i*3+0],_=t[i*3+1],B=t[i*3+2],y=0;y<v;y+=1)h.push(w(_,B));return h},g})(),G=function(){var x=[],w=0,g={};return g.getBuffer=function(){return x},g.getAt=function(l){var n=Math.floor(l/8);return(x[n]>>>7-l%8&1)==1},g.put=function(l,n){for(var s=0;s<n;s+=1)g.putBit((l>>>n-s-1&1)==1)},g.getLengthInBits=function(){return w},g.putBit=function(l){var n=Math.floor(w/8);x.length<=n&&x.push(0),l&&(x[n]|=128>>>w%8),w+=1},g},$=function(x){var w=D.MODE_NUMBER,g=x,l={};l.getMode=function(){return w},l.getLength=function(t){return g.length},l.write=function(t){for(var r=g,h=0;h+2<r.length;)t.put(n(r.substring(h,h+3)),10),h+=3;h<r.length&&(r.length-h==1?t.put(n(r.substring(h,h+1)),4):r.length-h==2&&t.put(n(r.substring(h,h+2)),7))};var n=function(t){for(var r=0,h=0;h<t.length;h+=1)r=r*10+s(t.charAt(h));return r},s=function(t){if("0"<=t&&t<="9")return t.charCodeAt(0)-48;throw"illegal char :"+t};return l},W=function(x){var w=D.MODE_ALPHA_NUM,g=x,l={};l.getMode=function(){return w},l.getLength=function(s){return g.length},l.write=function(s){for(var t=g,r=0;r+1<t.length;)s.put(n(t.charAt(r))*45+n(t.charAt(r+1)),11),r+=2;r<t.length&&s.put(n(t.charAt(r)),6)};var n=function(s){if("0"<=s&&s<="9")return s.charCodeAt(0)-48;if("A"<=s&&s<="Z")return s.charCodeAt(0)-65+10;switch(s){case" ":return 36;case"$":return 37;case"%":return 38;case"*":return 39;case"+":return 40;case"-":return 41;case".":return 42;case"/":return 43;case":":return 44;default:throw"illegal char :"+s}};return l},V=function(x){var w=D.MODE_8BIT_BYTE,g=x,l=P.stringToBytes(x),n={};return n.getMode=function(){return w},n.getLength=function(s){return l.length},n.write=function(s){for(var t=0;t<l.length;t+=1)s.put(l[t],8)},n},q=function(x){var w=D.MODE_KANJI,g=x,l=P.stringToBytesFuncs.SJIS;if(!l)throw"sjis not supported.";(function(t,r){var h=l(t);if(h.length!=2||(h[0]<<8|h[1])!=r)throw"sjis not supported."})("\u53CB",38726);var n=l(x),s={};return s.getMode=function(){return w},s.getLength=function(t){return~~(n.length/2)},s.write=function(t){for(var r=n,h=0;h+1<r.length;){var i=(255&r[h])<<8|255&r[h+1];if(33088<=i&&i<=40956)i-=33088;else if(57408<=i&&i<=60351)i-=49472;else throw"illegal char at "+(h+1)+"/"+i;i=(i>>>8&255)*192+(i&255),t.put(i,13),h+=2}if(h<r.length)throw"illegal char at "+(h+1)},s},j=function(){var x=[],w={};return w.writeByte=function(g){x.push(g&255)},w.writeShort=function(g){w.writeByte(g),w.writeByte(g>>>8)},w.writeBytes=function(g,l,n){l=l||0,n=n||g.length;for(var s=0;s<n;s+=1)w.writeByte(g[s+l])},w.writeString=function(g){for(var l=0;l<g.length;l+=1)w.writeByte(g.charCodeAt(l))},w.toByteArray=function(){return x},w.toString=function(){var g="";g+="[";for(var l=0;l<x.length;l+=1)l>0&&(g+=","),g+=x[l];return g+="]",g},w},z=function(){var x=0,w=0,g=0,l="",n={},s=function(r){l+=String.fromCharCode(t(r&63))},t=function(r){if(!(r<0)){if(r<26)return 65+r;if(r<52)return 97+(r-26);if(r<62)return 48+(r-52);if(r==62)return 43;if(r==63)return 47}throw"n:"+r};return n.writeByte=function(r){for(x=x<<8|r&255,w+=8,g+=1;w>=6;)s(x>>>w-6),w-=6},n.flush=function(){if(w>0&&(s(x<<6-w),x=0,w=0),g%3!=0)for(var r=3-g%3,h=0;h<r;h+=1)l+="="},n.toString=function(){return l},n},rr=function(x){var w=x,g=0,l=0,n=0,s={};s.read=function(){for(;n<8;){if(g>=w.length){if(n==0)return-1;throw"unexpected end of file./"+n}var r=w.charAt(g);if(g+=1,r=="=")return n=0,-1;if(r.match(/^\s$/))continue;l=l<<6|t(r.charCodeAt(0)),n+=6}var h=l>>>n-8&255;return n-=8,h};var t=function(r){if(65<=r&&r<=90)return r-65;if(97<=r&&r<=122)return r-97+26;if(48<=r&&r<=57)return r-48+52;if(r==43)return 62;if(r==47)return 63;throw"c:"+r};return s},tr=function(x,w){var g=x,l=w,n=new Array(x*w),s={};s.setPixel=function(i,v,_){n[v*g+i]=_},s.write=function(i){i.writeString("GIF87a"),i.writeShort(g),i.writeShort(l),i.writeByte(128),i.writeByte(0),i.writeByte(0),i.writeByte(0),i.writeByte(0),i.writeByte(0),i.writeByte(255),i.writeByte(255),i.writeByte(255),i.writeString(","),i.writeShort(0),i.writeShort(0),i.writeShort(g),i.writeShort(l),i.writeByte(0);var v=2,_=r(v);i.writeByte(v);for(var B=0;_.length-B>255;)i.writeByte(255),i.writeBytes(_,B,255),B+=255;i.writeByte(_.length-B),i.writeBytes(_,B,_.length-B),i.writeByte(0),i.writeString(";")};var t=function(i){var v=i,_=0,B=0,y={};return y.write=function(T,E){if(T>>>E)throw"length over";for(;_+E>=8;)v.writeByte(255&(T<<_|B)),E-=8-_,T>>>=8-_,B=0,_=0;B=T<<_|B,_=_+E},y.flush=function(){_>0&&v.writeByte(B)},y},r=function(i){for(var v=1<<i,_=(1<<i)+1,B=i+1,y=h(),T=0;T<v;T+=1)y.add(String.fromCharCode(T));y.add(String.fromCharCode(v)),y.add(String.fromCharCode(_));var E=j(),N=t(E);N.write(v,B);var m=0,U=String.fromCharCode(n[m]);for(m+=1;m<n.length;){var H=String.fromCharCode(n[m]);m+=1,y.contains(U+H)?U=U+H:(N.write(y.indexOf(U),B),y.size()<4095&&(y.size()==1<<B&&(B+=1),y.add(U+H)),U=H)}return N.write(y.indexOf(U),B),N.write(_,B),N.flush(),E.toByteArray()},h=function(){var i={},v=0,_={};return _.add=function(B){if(_.contains(B))throw"dup key:"+B;i[B]=v,v+=1},_.size=function(){return v},_.indexOf=function(B){return i[B]},_.contains=function(B){return typeof i[B]<"u"},_};return s},er=function(x,w,g){for(var l=tr(x,w),n=0;n<w;n+=1)for(var s=0;s<x;s+=1)l.setPixel(s,n,g(s,n));var t=j();l.write(t);for(var r=z(),h=t.toByteArray(),i=0;i<h.length;i+=1)r.writeByte(h[i]);return r.flush(),"data:image/gif;base64,"+r};return P})();(function(){qrcode.stringToBytesFuncs["UTF-8"]=function(P){function D(O){for(var L=[],k=0;k<O.length;k++){var M=O.charCodeAt(k);M<128?L.push(M):M<2048?L.push(192|M>>6,128|M&63):M<55296||M>=57344?L.push(224|M>>12,128|M>>6&63,128|M&63):(k++,M=65536+((M&1023)<<10|O.charCodeAt(k)&1023),L.push(240|M>>18,128|M>>12&63,128|M>>6&63,128|M&63))}return L}return D(P)}})(),(function(P){typeof define=="function"&&define.amd?define([],P):typeof exports=="object"&&(module.exports=P())})(function(){return qrcode});
+
+</script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const rid = n => Array.from(crypto.getRandomValues(new Uint8Array(n)), b => 'abcdefghjkmnpqrstuvwxyz23456789'[b % 31]).join('');
+const wsz = () => ({ w:innerWidth, h:innerHeight });
+const joinId = new URLSearchParams(location.search).get('j'), joinKey = location.hash.slice(1);
+const esc = e => (e && (e.message || e.name)) || String(e);
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+/* ---------- 画面を眠らせない ---------- */
+let lock = null;
+async function awake(){ try{ if (navigator.wakeLock && (!lock || lock.released)) lock = await navigator.wakeLock.request('screen'); }catch(e){} }
+document.addEventListener('visibilitychange', () => { if (!document.hidden) awake(); });
+addEventListener('click', awake, true);
+
+/* ---------- 合図：3 つの公開中継へ同時に流し、先に届いたものを使う。中身は QR の中の鍵で暗号化する ---------- */
+const RELAYS = [
+  ['P', null],
+  ['E', 'wss://broker.emqx.io:8084/mqtt'],
+  ['H', 'wss://broker.hivemq.com:8884/mqtt'],
+];
+const b64 = { enc:u => btoa(Array.from(u, c => String.fromCharCode(c)).join('')), dec:t => Uint8Array.from(atob(t), c => c.charCodeAt(0)) };
+const TE = new TextEncoder(), TD = new TextDecoder();
+function signal(me, secret, onmsg, onstate){
+  const up = {}, outs = [], seen = new Set();
+  const key = crypto.subtle.digest('SHA-256', TE.encode(secret)).then(h => crypto.subtle.importKey('raw', h, 'AES-GCM', false, ['encrypt', 'decrypt']));
+  const set = (n, v) => { if (up[n] !== v){ up[n] = v; onstate(RELAYS.some(r => up[r[0]]), RELAYS.map(r => r[0] + (up[r[0]] ? '○' : '×')).join(' ')); } };
+  async function take(t){
+    try{
+      const u = b64.dec(t), p = await crypto.subtle.decrypt({ name:'AES-GCM', iv:u.slice(0, 12) }, await key, u.slice(12));
+      const m = JSON.parse(TD.decode(p));
+      if (m.to !== me || seen.has(m.id)) return;
+      seen.add(m.id); onmsg(m.from, m.p);
+    }catch(e){}
+  }
+  RELAYS.forEach(([name, url]) => {
+    const token = rid(10); let ws = null, beat = 0, wait = 1500;
+    const open = () => {
+      const q = url ? mqtt(url, me, take, v => set(name, v)) : peer(me, token, take, v => set(name, v));
+      ws = q.ws; outs[name] = q.send;
+      const slow = setTimeout(() => { if (ws.readyState !== 1) ws.close(); }, 12000);
+      q.ws.addEventListener('open', () => { clearTimeout(slow); beat = setInterval(q.beat, 5000); wait = 1500; });
+      q.ws.addEventListener('close', () => { clearTimeout(slow); clearInterval(beat); set(name, false); setTimeout(open, wait); wait = Math.min(wait * 1.6, 15000); });
+    };
+    try{ open(); }catch(e){ set(name, false); }
+  });
+  return { send:async (to, p) => {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const c = new Uint8Array(await crypto.subtle.encrypt({ name:'AES-GCM', iv }, await key, TE.encode(JSON.stringify({ to, from:me, id:rid(12), p }))));
+    const u = new Uint8Array(12 + c.length); u.set(iv); u.set(c, 12);
+    const t = b64.enc(u); for (const r of RELAYS) if (up[r[0]]) try{ outs[r[0]](to, t); }catch(e){}
+  } };
+}
+function peer(me, token, take, set){
+  const ws = new WebSocket('wss://0.peerjs.com/peerjs?key=peerjs&id=' + me + '&token=' + token + '&version=1.5.5');
+  const raw = o => { if (ws.readyState === 1) ws.send(JSON.stringify(o)); };
+  ws.onmessage = e => { let m; try{ m = JSON.parse(e.data); }catch(_){ return; } if (m.type === 'OPEN') set(true); else if (m.payload && typeof m.payload.x === 'string') take(m.payload.x); };
+  return { ws, beat:() => raw({ type:'HEARTBEAT' }), send:(dst, x) => raw({ type:'CANDIDATE', dst, payload:{ x } }) };
+}
+/* MQTT 3.1.1 のうち、つなぐ・受け取る・送る（QoS 0）だけ */
+function mqtt(url, me, take, set){
+  const ws = new WebSocket(url, 'mqtt'); ws.binaryType = 'arraybuffer';
+  const str = t => { const b = TE.encode(t); return [b.length >> 8, b.length & 255, ...b]; };
+  const pkt = (h, body) => { const l = []; let n = body.length; do{ let d = n % 128; n = n / 128 | 0; if (n) d |= 128; l.push(d); }while (n); if (ws.readyState === 1) ws.send(new Uint8Array([h, ...l, ...body])); };
+  const topic = id => 'narabe/v1/' + id;
+  let buf = new Uint8Array(0);
+  ws.onopen = () => pkt(0x10, [...str('MQTT'), 4, 2, 0, 60, ...str('n' + rid(16))]);
+  ws.onmessage = e => {
+    const a = new Uint8Array(e.data), j = new Uint8Array(buf.length + a.length); j.set(buf); j.set(a, buf.length); buf = j;
+    for (;;){
+      let n = 0, k = 1, mul = 1, d;
+      do{ if (k >= buf.length) return; d = buf[k++]; n += (d & 127) * mul; mul *= 128; }while (d & 128);
+      if (buf.length < k + n) return;
+      const h = buf[0] >> 4, b = buf.slice(k, k + n); buf = buf.slice(k + n);
+      if (h === 2){ if (b[1] === 0) pkt(0x82, [0, 1, ...str(topic(me)), 0]); else ws.close(); }
+      else if (h === 9) set(b[2] !== 128);
+      else if (h === 3) take(TD.decode(b.slice(2 + (b[0] << 8 | b[1]))));
+    }
+  };
+  return { ws, beat:() => pkt(0xC0, []), send:(to, x) => pkt(0x30, [...str(topic(to)), ...TE.encode(x)]) };
+}
+
+/* ---------- 2 台の直接通信（TURN は入れない＝映像はどこにも中継されない） ---------- */
+const RTC = { iceServers:[{ urls:['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }] };
+const ctype = c => { const m = / typ (\w+)/.exec(c.candidate || ''), a = (c.candidate || '').split(' ')[4] || ''; return { t:m ? m[1] : '', a, k:/\.local$/.test(a) ? 'm' : m ? m[1][0] : '' }; };
+/* 候補は SDP より先に届くことも、二度届くこともある */
+function newLink(peerId, sid, send){
+  const pc = new RTCPeerConnection(RTC), L = { peer:peerId, sid, pc, born:performance.now(), seen:0, mine:[], theirs:[], keys:new Set(), q:[] };
+  pc.onicecandidate = e => { if (e.candidate && e.candidate.candidate){ const c = e.candidate.toJSON(); L.mine.push(c); send({ k:'ice', sid, c:[c] }); } };
+  L.add = list => { for (const c of list || []){ if (!c || typeof c.candidate !== 'string' || L.keys.has(c.candidate)) continue; L.keys.add(c.candidate); L.theirs.push(c); L.q.push(c); } L.flush(); };
+  L.flush = () => { if (pc.remoteDescription) L.q.splice(0).forEach(c => pc.addIceCandidate(c).catch(() => {})); };
+  const sum = l => { const o = {}; l.forEach(c => { const k = ctype(c).k; if (k) o[k] = (o[k] || 0) + 1; }); return Object.keys(o).sort().map(k => k + o[k]).join('') || '-'; };
+  L.text = () => sum(L.mine) + '→' + sum(L.theirs) + ' ' + pc.iceConnectionState;
+  /* 外から見た IPv4 が違えば、たぶん別々の回線にいる */
+  const ext = l => l.map(ctype).filter(c => c.t === 'srflx' && /^\d+\./.test(c.a)).map(c => c.a);
+  L.apart = () => { const a = ext(L.mine), b = ext(L.theirs); return a.length > 0 && b.length > 0 && !a.some(x => b.includes(x)); };
+  return L;
+}
+const APART = '2台が別々の回線につながっているようです。片方のテザリング（または同じWi‑Fi）に入れて、やり直してください。';
+
+
+const HOST = !(joinId && /^mihiraki-[a-z0-9]{18}$/.test(joinId) && joinKey);
+
+/* ======================= 見開きの配置（2 台とも同じ計算をする） ======================= */
+let geo = { side:'right', gap:36, off:0, s:100, me:wsz(), kid:null };     // me＝親機, kid＝子機。単位は親機の pt
+let cur = null;                                                           // { id, kind, w, h, n, of }
+let view = { fit:'contain', z:1, px:.5, py:.5 }, auto = 0;                // auto＝流しはじめた親機時刻
+let off = 0, offRtt = 1e9;                                                // 親機時刻 − 自分の時刻
+const hostNow = () => performance.now() + off;
+function rects(){
+  const a = { x:0, y:0, w:geo.me.w, h:geo.me.h };
+  if (!geo.kid) return { W:a.w, H:a.h, host:a, kid:a };
+  const k = geo.s / 100, b = { w:geo.kid.w / k, h:geo.kid.h / k };
+  const mid = (A, B) => (A - B) / 2 + geo.off;
+  if (geo.side === 'right') { b.x = a.w + geo.gap; b.y = mid(a.h, b.h); }
+  else if (geo.side === 'left') { b.x = -geo.gap - b.w; b.y = mid(a.h, b.h); }
+  else if (geo.side === 'below') { b.x = mid(a.w, b.w); b.y = a.h + geo.gap; }
+  else { b.x = mid(a.w, b.w); b.y = -geo.gap - b.h; }
+  const x0 = Math.min(a.x, b.x), y0 = Math.min(a.y, b.y), x1 = Math.max(a.x + a.w, b.x + b.w), y1 = Math.max(a.y + a.h, b.y + b.h);
+  for (const r of [a, b]){ r.x -= x0; r.y -= y0; }
+  return { W:x1 - x0, H:y1 - y0, host:a, kid:b };
+}
+let el = null, R = rects();
+const size = () => { const f = view.fit === 'cover' ? Math.max : Math.min, s = f(R.W / cur.w, R.H / cur.h) * view.z; return [cur.w * s, cur.h * s]; };
+const lim = (p, c, L) => c <= L + .5 ? .5 : clamp(p, L / 2 / c, 1 - L / 2 / c);
+function place(){
+  if (!cur || !el) return;
+  const [cw, ch] = size();
+  if (auto){                                                              // 長い向きへ、端から端までゆっくり往復
+    const wide = cw - R.W >= ch - R.H, room = Math.max(0, wide ? cw - R.W : ch - R.H), T = Math.max(6, room / 42) * 1000;
+    const u = .5 - .5 * Math.cos(Math.PI * Math.max(0, hostNow() - auto) / T), c = wide ? cw : ch, L = wide ? R.W : R.H;
+    if (room > 1) view[wide ? 'px' : 'py'] = (L / 2 + u * room) / c;
+  }
+  view.px = lim(view.px, cw, R.W); view.py = lim(view.py, ch, R.H);
+  const r = HOST ? R.host : R.kid, k = HOST ? 1 : geo.s / 100, st = el.style;
+  st.left = (R.W / 2 - view.px * cw - r.x) * k + 'px'; st.top = (R.H / 2 - view.py * ch - r.y) * k + 'px';
+  st.width = cw * k + 'px'; st.height = ch * k + 'px';
+}
+(function tick(){ requestAnimationFrame(tick); if (auto) place(); })();
+
+/* ---------- 2 台で同じ状態を持つ：さわった側が送り、受けた側はそのまま従う ---------- */
+let send = () => {};
+const pushView = () => send({ k:'view', view, auto });
+let noteT = 0;
+function note(t, hold){ clearTimeout(noteT); $('note').hidden = !t; $('note').textContent = t || ''; if (t && !hold) noteT = setTimeout(() => { $('note').hidden = true; }, 2600); }
+let hideT = 0;
+function showUI(v){ $('ui').hidden = !v; clearTimeout(hideT); if (v && $('adj').hidden) hideT = setTimeout(() => showUI(false), 6000); }
+
+/* ---------- 指：なぞる・つまむ・2 度たたく・はじいて次へ（どちらの画面でもできる） ---------- */
+{
+  const P = new Map(), T = $('touch'); let g = null, lastTap = 0, tapT = 0;
+  const k = () => HOST ? 1 : geo.s / 100;
+  const pos = e => { const r = HOST ? R.host : R.kid; return { x:e.clientX / k() + r.x, y:e.clientY / k() + r.y }; };
+  const grab = () => {
+    const a = [...P.values()], [cw, ch] = size();
+    const m = a.length > 1 ? { x:(a[0].x + a[1].x) / 2, y:(a[0].y + a[1].y) / 2 } : a[0];
+    g = Object.assign(g || { moved:0, t:performance.now(), x0:m.x, y0:m.y, multi:false }, { n:a.length, z:view.z, d:a.length > 1 ? Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y) : 0,
+      u:(m.x - R.W / 2) / cw + view.px, v:(m.y - R.H / 2) / ch + view.py });
+    if (a.length > 1) g.multi = true;
+    if (g.edge === undefined) g.edge = cw <= R.W + 1 ? 'both' : view.px <= R.W / 2 / cw + .002 ? 'L' : view.px >= 1 - R.W / 2 / cw - .002 ? 'R' : '';
+  };
+  T.addEventListener('pointerdown', e => { if (!cur) return; try{ T.setPointerCapture(e.pointerId); }catch(_){} P.set(e.pointerId, pos(e)); grab(); });
+  T.addEventListener('pointermove', e => {
+    if (!P.has(e.pointerId) || !g) return;
+    P.set(e.pointerId, pos(e));
+    const a = [...P.values()], m = a.length > 1 ? { x:(a[0].x + a[1].x) / 2, y:(a[0].y + a[1].y) / 2 } : a[0];
+    g.moved = Math.max(g.moved, Math.hypot(m.x - g.x0, m.y - g.y0)); g.dx = m.x - g.x0; g.dy = m.y - g.y0;
+    if (g.moved < 6 && !g.multi) return;
+    if (auto){ auto = 0; label(); }
+    if (a.length > 1) view.z = clamp(g.z * Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y) / (g.d || 1), 1, 12);
+    const [cw, ch] = size();
+    view.px = g.u - (m.x - R.W / 2) / cw; view.py = g.v - (m.y - R.H / 2) / ch;
+    place(); pushView();
+  });
+  const end = e => {
+    if (!P.delete(e.pointerId) || !g) return;
+    if (P.size){ grab(); return; }
+    const q = g, now = performance.now(); g = null;
+    if (e.type === 'pointercancel' || q.multi) return;
+    if (q.moved < 8){
+      clearTimeout(tapT);
+      if (now - lastTap < 300){
+        lastTap = 0; auto = 0; const p = pos(e), [cw, ch] = size(), u = (p.x - R.W / 2) / cw + view.px, v = (p.y - R.H / 2) / ch + view.py;
+        view.z = view.z > 1.05 ? 1 : 2.5; const [nw, nh] = size(); view.px = u - (p.x - R.W / 2) / nw; view.py = v - (p.y - R.H / 2) / nh;
+        place(); pushView(); label();
+      }else{ lastTap = now; tapT = setTimeout(() => HOST ? showUI($('ui').hidden) : cur.kind === 'video' && send({ k:'toggle' }), 300); }
+    }else if (Math.abs(q.dx) > 50 && Math.abs(q.dx) > Math.abs(q.dy) * 1.5 && now - q.t < 700){
+      const d = q.dx < 0 ? 1 : -1;
+      if (q.edge === 'both' || (q.edge === 'L' && d < 0) || (q.edge === 'R' && d > 0)) go(d);
+    }
+  };
+  T.addEventListener('pointerup', end); T.addEventListener('pointercancel', end);
+}
+let go = () => {}, label = () => {};
+
+/* ---------- 1 枚を出す ---------- */
+function mount(item, url, onready){
+  if (el){ if (el.tagName === 'VIDEO') el.pause(); el.remove(); }
+  const n = document.createElement(item.kind === 'video' ? 'video' : 'img');
+  if (item.kind === 'video'){ n.playsInline = true; n.loop = true; n.muted = !HOST; n.setAttribute('playsinline', ''); if (!HOST) n.setAttribute('muted', ''); n.preload = 'auto'; n.onloadedmetadata = onready; }   // iOS は再生前に loadeddata が来ないことがある
+  else n.onload = onready;
+  n.src = url + (item.kind === 'video' ? '#t=0.001' : ''); el = n; cur = item; $('stage').appendChild(n);
+  if (item.kind === 'video' ) n.load();
+  place();
+}
+addEventListener('resize', () => { if (HOST) geo.me = wsz(); else send({ k:'size', ...wsz() }); R = rects(); place(); if (HOST) pushGeo(); });
+let pushGeo = () => {};
+
+/* ======================= 親機 ======================= */
+function host(){
+  const KEY = 'mihiraki1', id = 'mihiraki-' + rid(18), secret = rid(24);
+  const S = { side:'right', gap:36, off:0, s:100 };
+  try{ const o = JSON.parse(localStorage.getItem('narabe1') || '{}'); if (o.gap >= 0) S.gap = o.gap; if (o.side === 'left') S.side = 'left'; Object.assign(S, JSON.parse(localStorage.getItem(KEY) || '{}')); }catch(e){}
+  Object.assign(geo, S); R = rects();
+  const save = () => { for (const k in S) S[k] = geo[k]; try{ localStorage.setItem(KEY, JSON.stringify(S)); }catch(e){} };
+  let items = [], at = -1, serial = 0, link = null, on = false, solo = false, sig = null, up = false, codes = '', camDone = false;
+  let has = new Set(), job = null, wantPlay = false;
+  $('pick').hidden = false;
+
+  /* ---------- えらぶ ---------- */
+  const choose = e => {
+    const fs = [...e.target.files].filter(f => /^(image|video)\//.test(f.type) || /\.(jpe?g|png|heic|webp|gif|mov|mp4|m4v|webm)$/i.test(f.name)); e.target.value = '';
+    if (!fs.length) return;
+    items.forEach(i => i.url && URL.revokeObjectURL(i.url));
+    items = fs.map(f => ({ id:++serial, file:f, kind:/^video/.test(f.type) || /\.(mov|mp4|m4v|webm)$/i.test(f.name) ? 'video' : 'image' }));
+    has = new Set(); at = -1; $('pick').hidden = true; $('touch').hidden = false; awake();
+    if (!sig){ sig = signal(id, secret, onSig, (u, c) => { up = u; codes = c; joinText(); }); makeQR(); }
+    if (!on && !solo) showJoin(true);
+    show(0);
+  };
+  $('f1').onchange = $('f2').onchange = choose;
+
+  /* 写真は 2 台ぶんに十分な大きさの JPEG にそろえる（HEIC や巨大なパノラマでも隣で必ず開けるように） */
+  async function ready(it){
+    if (it.url) return it;
+    const raw = URL.createObjectURL(it.file);
+    if (it.kind === 'video'){
+      const v = document.createElement('video'); v.muted = true; v.playsInline = true; v.preload = 'metadata'; v.src = raw; v.load();
+      await new Promise((ok, no) => { v.onloadedmetadata = ok; v.onerror = () => no(new Error('この動画は開けませんでした')); setTimeout(() => no(new Error('動画を読めませんでした')), 20000); });
+      it.w = v.videoWidth || 16; it.h = v.videoHeight || 9; v.removeAttribute('src'); v.load(); it.blob = it.file; it.url = raw; return it;
+    }
+    const im = new Image(); im.src = raw;
+    try{ await im.decode(); }catch(e){ URL.revokeObjectURL(raw); throw new Error('この写真は開けませんでした'); }
+    const k = Math.min(1, 8192 / Math.max(im.naturalWidth, im.naturalHeight), Math.sqrt(15e6 / (im.naturalWidth * im.naturalHeight)));
+    const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(im.naturalWidth * k)); c.height = Math.max(1, Math.round(im.naturalHeight * k));
+    const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(im, 0, 0, c.width, c.height);
+    it.w = c.width; it.h = c.height; it.blob = await new Promise(r => c.toBlob(r, 'image/jpeg', .92)); c.width = c.height = 0; URL.revokeObjectURL(raw);
+    if (!it.blob) throw new Error('写真を変換できませんでした');
+    it.url = URL.createObjectURL(it.blob); return it;
+  }
+  const meta = it => ({ id:it.id, kind:it.kind, w:it.w, h:it.h });
+  let turn = 0;
+  async function show(i){
+    i = (i + items.length) % items.length; if (i === at) return;
+    const my = ++turn; at = i; const it = items[i]; wantPlay = false; $('big').hidden = true;
+    try{ await ready(it); }catch(e){ if (my === turn) note(esc(e)); return; }
+    if (my !== turn) return;
+    const ar = it.w / it.h;
+    view = { fit:it.kind === 'image' && ar > R.W / R.H * 1.15 ? 'cover' : 'contain', z:1, px:.5, py:.5 }; auto = 0;
+    mount(meta(it), it.url, () => label()); if (it.kind === 'video') hook(el);
+    send({ k:'show', it:meta(it), view, auto }); label();
+    if (items.length > 1) note((i + 1) + ' / ' + items.length);
+    feed();
+  }
+  go = d => { if (items.length > 1) show(at + d); };
+
+  /* ---------- ファイルを隣へ：いま見ているものを最優先、終わったら次の 1 枚を先に渡す ---------- */
+  function feed(){
+    if (!on || !link || at < 0) return;
+    const now = items[at]; let it = has.has(now.id) ? null : now;
+    if (!it && items.length > 1){ const nx = items[(at + 1) % items.length]; if (!has.has(nx.id) && nx.kind === 'image') it = nx; }
+    if (now.kind === 'video') armed();
+    if (!it || (job && job.it === it)) return;
+    if (job) job.stop = true;
+    pump(job = { it, stop:false, link });
+  }
+  async function pump(j){
+    const d = j.link.bc, dead = () => j.stop || j.link !== link || d.readyState !== 'open', SZ = 16000;
+    try{
+      await ready(j.it); if (dead()) return;
+      const b = j.it.blob, tot = b.size; d.send(JSON.stringify({ k:'file', id:j.it.id, size:tot, type:b.type || (j.it.kind === 'video' ? 'video/mp4' : 'image/jpeg') }));
+      for (let p = 0; p < tot; p += 1 << 20){
+        const u = await b.slice(p, p + (1 << 20)).arrayBuffer();
+        for (let q = 0; q < u.byteLength; q += SZ){
+          if (d.bufferedAmount > 1.2e6) await new Promise(r => { const t = setInterval(() => { if (d.bufferedAmount < 5e5 || dead()){ clearInterval(t); r(); } }, 8); });
+          if (dead()) return;
+          d.send(u.slice(q, q + SZ));
+        }
+        if (j.it === items[at] && tot > 3e6) note('隣へ渡しています ' + Math.round(100 * Math.min(1, (p + u.byteLength) / tot)) + '%', true);
+      }
+      d.send(JSON.stringify({ k:'end', id:j.it.id }));
+    }catch(e){ note('隣へ渡せませんでした：' + esc(e)); }
+  }
+
+  /* ---------- 動画：音は親機から。再生は指で押したときに始める ---------- */
+  const ok2 = () => !on || has.has(items[at] && items[at].id);
+  function armed(){ if (el && el.tagName === 'VIDEO') $('big').hidden = !el.paused || !ok2(); label(); }
+  function play(){ if (!el || el.tagName !== 'VIDEO') return; if (!ok2()){ wantPlay = true; note('隣へ渡し終わると始まります', true); return; } el.play().then(() => note('')).catch(() => { $('big').hidden = false; }); }
+  const toggle = () => { if (el && el.tagName === 'VIDEO') el.paused ? play() : el.pause(); };
+  $('big').onclick = () => { $('big').hidden = true; play(); };
+  let lastVS = 0;
+  const vs = (m, d) => { lastVS = performance.now(); send({ k:'vs', id:cur.id, m, d, p:!el.paused }); };
+  function hook(v){
+    v.onplay = v.onpause = v.onseeked = () => { if (v !== el) return; vs(v.currentTime, performance.now()); armed(); };
+    if (v.requestVideoFrameCallback){ const f = (t, m) => { if (v !== el) return; if (performance.now() - lastVS > 150 && !v.paused) vs(m.mediaTime, due(m)); v.requestVideoFrameCallback(f); }; v.requestVideoFrameCallback(f); }
+    else v._iv = setInterval(() => { if (v !== el) return clearInterval(v._iv); if (!v.paused) vs(v.currentTime, performance.now()); }, 150);
+    v.ontimeupdate = () => { if (v === el && !seeking){ $('seek').value = v.duration ? 1000 * v.currentTime / v.duration : 0; $('tcur').textContent = mmss(v.currentTime); $('tdur').textContent = mmss(v.duration); } };
+  }
+  const mmss = t => isFinite(t) ? Math.floor(t / 60) + ':' + String(Math.floor(t % 60)).padStart(2, '0') : '';
+  let seeking = false;
+  $('seek').oninput = () => { seeking = true; if (el && el.duration) el.currentTime = $('seek').value / 1000 * el.duration; };
+  $('seek').onchange = () => { seeking = false; };
+
+  /* ---------- つなぐ（narabe と同じ手順） ---------- */
+  function onSig(from, m){
+    if (!m) return;
+    if (m.k === 'hello'){
+      const now = performance.now();
+      if (link && link.peer === from && link.try === m.try){ if (!on && link.offer) offer(link); return; }
+      if (link && link.peer !== from && on && now - link.seen < 4000){ sig.send(from, { k:'busy' }); return; }
+      if (m.w > 0 && m.h > 0) geoKid = { w:Math.min(m.w, 1600), h:Math.min(m.h, 1600) };
+      call(from, m.try);
+    }else if (link && from === link.peer && m.sid === link.sid){
+      const L = link;
+      if (m.k === 'answer' && L.pc.signalingState === 'have-local-offer' && !L.got){ L.got = true; L.pc.setRemoteDescription(m.sdp).then(L.flush).catch(fail); }
+      L.add(m.ice || m.c);
+    }
+  }
+  let geoKid = null;
+  const offer = L => sig.send(L.peer, { k:'offer', sid:L.sid, sdp:L.offer, ice:L.mine });
+  const fail = e => { $('jst').textContent = 'つなげませんでした：' + esc(e); };
+  async function call(peer, attempt){
+    drop();
+    const L = link = newLink(peer, rid(8), p => sig.send(peer, p)), pc = L.pc; L.try = attempt;
+    const dc = L.dc = pc.createDataChannel('n'); L.bc = pc.createDataChannel('b');
+    const open = () => {
+      if (link !== L || on || dc.readyState !== 'open' || L.bc.readyState !== 'open') return;
+      L.seen = performance.now(); on = true; solo = false; has = new Set(); job = null;
+      send = o => { if (dc.readyState === 'open') dc.send(JSON.stringify(o)); };
+      geo.kid = geoKid; R = rects(); place(); pushGeo(); showJoin(false); note('つながりました');
+      if (el && el.tagName === 'VIDEO') el.pause();
+      if (cur) send({ k:'show', it:cur, view, auto }); feed(); label();
+    };
+    dc.onopen = L.bc.onopen = open;
+    dc.onmessage = e => {
+      let m; try{ m = JSON.parse(e.data); }catch(_){ return; }
+      L.seen = performance.now();
+      if (m.k === 'ck') send({ k:'ckr', t:m.t, h:performance.now() });
+      else if (m.k === 'view') takeView(m);
+      else if (m.k === 'size' && m.w > 0 && m.h > 0){ geoKid = geo.kid = { w:Math.min(m.w, 1600), h:Math.min(m.h, 1600) }; R = rects(); place(); pushGeo(); }
+      else if (m.k === 'go') go(m.d < 0 ? -1 : 1);
+      else if (m.k === 'toggle') toggle();
+      else if (m.k === 'have'){ has.add(m.id); if (job && job.it.id === m.id) job = null; if (items[at] && items[at].id === m.id){ note(''); if (wantPlay){ wantPlay = false; play(); } } feed(); armed(); }
+      else if (m.k === 'bad'){ note('隣の1台でこのファイルを開けませんでした'); }
+    };
+    dc.onclose = () => { if (link === L) lost(); };
+    pc.onconnectionstatechange = () => { if (link === L && pc.connectionState === 'failed') lost(); };
+    joinText();
+    try{ await pc.setLocalDescription(await pc.createOffer()); L.offer = { type:pc.localDescription.type, sdp:pc.localDescription.sdp }; offer(L); }catch(e){ fail(e); }
+  }
+  function drop(){ const L = link; link = null; on = false; job = null; send = () => {}; if (L) try{ L.pc.close(); }catch(e){} geo.kid = null; R = rects(); place(); }
+  function lost(){ drop(); if (el && el.tagName === 'VIDEO') el.pause(); showUI(false); showJoin(true); label(); }
+  setInterval(() => { if (on && performance.now() - link.seen > 9000) lost(); joinText(); }, 1000);
+  pushGeo = () => send({ k:'geo', geo });
+
+  const PLACE = { right:'右', left:'左', below:'下', above:'上' };
+  function makeQR(){ const q = qrcode(0, 'M'); q.addData(location.origin + location.pathname + '?j=' + id + '#' + secret); q.make(); $('qr').innerHTML = q.createSvgTag({ cellSize:4, margin:0, scalable:true }); }
+  function joinText(){
+    if (on) return;
+    const stuck = link && performance.now() - link.born > 7000;
+    $('jst').textContent = !up ? '① 中継サービスにつないでいます…（電波が必要です）' : !link ? '① 中継OK。② QRを読むと自動でつながります。' :
+      link.apart() ? '③ ' + APART : stuck ? (camDone ? '③ 2台のあいだが通りません。テザリングを試してください。' : '③ つながりにくいときは下のボタンを。映像は使わず、許可だけ使います。') : '② もう1台を見つけました。③ 直接つないでいます…';
+    document.querySelector('#join .cam').hidden = !(stuck && !camDone);
+    $('diag').textContent = '親機 ' + codes + (link ? '  ' + link.text() : '');
+  }
+  document.querySelector('#join .cam').onclick = () => allow(() => on, () => { camDone = true; if (link) call(link.peer, link.try); }, fail);
+  function showJoin(v){ $('join').hidden = !v || solo; $('sideText').textContent = 'この画面の' + PLACE[geo.side]; if (v) joinText(); }
+  $('solo').onclick = () => { solo = true; showJoin(false); armed(); showUI(true); };
+
+  /* ---------- 操作 ---------- */
+  label = () => {
+    const v = cur && cur.kind === 'video';
+    $('seekRow').hidden = $('bPlay').hidden = $('bMute').hidden = !v; $('bPrev').hidden = $('bNext').hidden = items.length < 2; $('bAuto').hidden = !!v;
+    $('bFit').textContent = view.fit === 'cover' ? '全体を見せる' : '画面いっぱい'; $('bAuto').classList.toggle('on', !!auto);
+    if (v){ $('bPlay').textContent = el.paused ? '再生' : '止める'; $('bMute').textContent = el.muted ? '音を出す' : '音を消す'; }
+    $('bSide').textContent = '隣の場所：' + PLACE[geo.side]; $('bQR').hidden = on;
+  };
+  $('bPrev').onclick = () => go(-1); $('bNext').onclick = () => go(1); $('bPlay').onclick = toggle;
+  $('bMute').onclick = () => { el.muted = !el.muted; label(); };
+  $('bFit').onclick = () => { view = { fit:view.fit === 'cover' ? 'contain' : 'cover', z:1, px:.5, py:.5 }; auto = 0; place(); pushView(); label(); };
+  $('bAuto').onclick = () => { if (auto) auto = 0; else { view.fit = 'cover'; if (view.z < 1.02){ const [a, b] = size(); if (a - R.W < 40 && b - R.H < 40) view.z = 1.35; } auto = hostNow(); } place(); pushView(); label(); };
+  $('bAdj').onclick = () => { $('adj').hidden = !$('adj').hidden; $('bAdj').classList.toggle('on', !$('adj').hidden); showUI(true); };
+  $('bSide').onclick = () => { const o = ['right', 'left', 'below', 'above']; geo.side = o[(o.indexOf(geo.side) + 1) % 4]; save(); R = rects(); place(); pushGeo(); label(); };
+  $('bQR').onclick = () => { solo = false; showUI(false); showJoin(true); };
+  for (const [e, k] of [['sGap', 'gap'], ['sOff', 'off'], ['sS', 's']]){ const i = $(e), o = i.nextElementSibling; i.value = geo[k]; o.textContent = geo[k]; i.oninput = () => { geo[k] = +i.value; o.textContent = geo[k]; save(); R = rects(); place(); pushGeo(); }; }
+  for (const t of ['pointerdown', 'input']) $('ui').addEventListener(t, () => showUI(true));
+}
+const due = m => { const n = performance.now(), d = m.expectedDisplayTime; return d && Math.abs(d - n) < 300 ? d : n; };
+function takeView(m){
+  const v = m.view || {}; if (![v.z, v.px, v.py].every(Number.isFinite)) return;
+  view = { fit:v.fit === 'cover' ? 'cover' : 'contain', z:clamp(v.z, 1, 12), px:v.px, py:v.py }; auto = Number.isFinite(m.auto) ? m.auto : 0; place(); label();
+}
+/* カメラを許可すると Safari が本当のローカルアドレスを相手に渡せるようになる */
+async function allow(done, then, bad){
+  try{ const s = await navigator.mediaDevices.getUserMedia({ video:true, audio:false }), t = performance.now(); then();
+    const h = setInterval(() => { if (done() || performance.now() - t > 30000){ clearInterval(h); s.getTracks().forEach(k => k.stop()); } }, 500);
+  }catch(e){ bad(e); }
+}
+
+/* ======================= 子機 ======================= */
+function child(){
+  const me = 'mihiraki-c-' + rid(14), target = joinId, early = {};
+  let L = null, dc = null, live = false, t0 = performance.now(), attempt = 1, codes = '', up = false, busy = false, camDone = false, want = null;
+  const store = new Map();                                                // id -> { url, kind }
+  $('wait').hidden = false; $('touch').hidden = false; awake();
+  const sig = signal(me, joinKey, onSig, (u, c) => { codes = c; if (u && !up) hello(); up = u; status(); });
+  function hello(){ if (!live) sig.send(target, { k:'hello', try:attempt, ...wsz() }); }
+  function status(){
+    if (live) return;
+    const t = performance.now() - t0, stuck = L && performance.now() - L.born > 7000;
+    $('wtext').textContent = !up ? '① 中継サービスにつないでいます…' : !L ? '② 親機をさがしています…' : '③ 2台を直接つないでいます…';
+    $('wsub').textContent = busy ? '親機は別の1台とつながっています。' : !up ? (t > 12000 ? '電波が弱いか、中継サービスが止まっています。' : '') :
+      !L ? (t > 12000 ? '親機の画面がQRのままか確かめて、QRを読み直してください。' : '') : L.apart() ? APART :
+      stuck ? (camDone ? '同じWi‑Fiでも機器どうしの通信を止めている場合があります。テザリングを試してください。' : 'つながりにくいときは下のボタンを。映像は使わず、許可だけ使います。') : '';
+    document.querySelector('#wait .cam').hidden = !(stuck && !camDone); $('wretry').hidden = t < 15000;
+    $('wdiag').textContent = '子機 ' + codes + (L ? '  ' + L.text() : '');
+  }
+  setInterval(status, 1000);
+  setInterval(() => { if (live) return; if (L && performance.now() - L.born > 25000){ L.pc.close(); L = null; attempt++; } hello(); }, 3000);
+  const again = () => { attempt++; if (L) L.pc.close(); L = null; t0 = performance.now(); hello(); status(); };
+  document.querySelector('#wait .cam').onclick = () => allow(() => live, () => { camDone = true; again(); }, e => { $('wsub').textContent = 'カメラを使えませんでした：' + esc(e); });
+  $('wretry').onclick = () => location.reload();
+
+  async function onSig(from, m){
+    if (from !== target || !m) return;
+    if (m.k === 'busy'){ busy = true; status(); return; }
+    if (m.k === 'ice'){ if (L && L.sid === m.sid) L.add(m.c); else (early[m.sid] = early[m.sid] || []).push(...(m.c || [])); return; }
+    if (m.k !== 'offer') return;
+    busy = false;
+    const answer = l => sig.send(target, { k:'answer', sid:l.sid, sdp:l.answer, ice:l.mine });
+    if (L && L.sid === m.sid){ L.add(m.ice); if (L.answer && !live) answer(L); return; }
+    if (L) L.pc.close();
+    const l = L = newLink(target, m.sid, p => sig.send(target, p)), P = l.pc; l.add(m.ice); l.add(early[m.sid]); status();
+    P.ondatachannel = e => {
+      if (e.channel.label === 'b'){ e.channel.binaryType = 'arraybuffer'; e.channel.onmessage = ev => bytes(ev.data); return; }
+      dc = e.channel; dc.onmessage = ev => { let q; try{ q = JSON.parse(ev.data); }catch(_){ return; } ctl(q); };
+      dc.onclose = () => { if (L === l) lost(); };
+      send = o => { if (dc.readyState === 'open') dc.send(JSON.stringify(o)); };
+      live = true; offRtt = 1e9; $('wait').hidden = true; awake();
+    };
+    P.onconnectionstatechange = () => { if (L === l && P.connectionState === 'failed') lost(); };
+    try{ await P.setRemoteDescription(m.sdp); l.flush(); await P.setLocalDescription(await P.createAnswer()); l.answer = { type:P.localDescription.type, sdp:P.localDescription.sdp }; answer(l); }
+    catch(e){ $('wsub').textContent = 'つなげませんでした：' + esc(e); }
+  }
+  function lost(){ live = false; send = () => {}; if (L) L.pc.close(); L = null; rx = null; want = null; attempt++; t0 = performance.now(); if (el && el.tagName === 'VIDEO') el.pause(); $('big').hidden = true; note(''); $('wait').hidden = false; status(); hello(); }
+
+  /* ---------- 時計合わせ：いちばん速く返ってきた往復を信じる ---------- */
+  setInterval(() => { if (live) send({ k:'ck', t:performance.now() }); offRtt *= 1.03; }, 500);
+  function ctl(m){
+    if (m.k === 'ckr'){ const n = performance.now(), r = n - m.t; if (r >= 0 && r < offRtt){ offRtt = r; off = m.h - (m.t + n) / 2; } }
+    else if (m.k === 'geo'){ geo = m.geo; R = rects(); place(); }
+    else if (m.k === 'view') takeView(m);
+    else if (m.k === 'show'){ want = m.it; takeView(m); open(); }
+    else if (m.k === 'vs') lead(m);
+  }
+  function open(){
+    const s = want && store.get(want.id);
+    if (!want || (cur && cur.id === want.id && el)) { if (s) send({ k:'have', id:want.id }); return; }
+    ref = null; $('big').hidden = true;
+    if (!s){ if (el){ el.remove(); el = null; } cur = want; return; }
+    const it = want; mount(it, s.url, () => { note(''); send({ k:'have', id:it.id }); });
+    el.onerror = () => { send({ k:'bad', id:it.id }); note('この1台では開けないファイルです'); };
+    if (it.kind === 'video') follow(el);
+  }
+
+  /* ---------- 受けとる：こまめに Blob へまとめて、大きな動画でもメモリを圧迫しない ---------- */
+  let rx = null;
+  function bytes(d){
+    if (typeof d === 'string'){
+      let m; try{ m = JSON.parse(d); }catch(_){ return; }
+      if (m.k === 'file') rx = { id:m.id, size:m.size, type:m.type, got:0, buf:[], n:0, blobs:[] };
+      else if (m.k === 'end' && rx && rx.id === m.id && rx.got === rx.size){
+        const b = new Blob([...rx.blobs, ...rx.buf], { type:rx.type }); store.set(rx.id, { url:URL.createObjectURL(b), video:/^video/.test(rx.type) }); rx = null;
+        for (const [k, s] of store) if (store.size > 6 || (s.video && k !== m.id)){ if (k === (want && want.id) || k === m.id) continue; URL.revokeObjectURL(s.url); store.delete(k); }
+        if (want && want.id === m.id) open(); else send({ k:'have', id:m.id });
+      }
+      return;
+    }
+    if (!rx) return;
+    rx.buf.push(d); rx.got += d.byteLength; rx.n += d.byteLength;
+    if (rx.n > 8e6){ rx.blobs.push(new Blob(rx.buf)); rx.buf = []; rx.n = 0; }
+    if (want && want.id === rx.id && rx.size > 3e6) note('受けとっています ' + Math.round(100 * rx.got / rx.size) + '%', true);
+  }
+
+  /* ---------- 動画を親機のコマに寄せる ---------- */
+  let ref = null, quiet = 0, ahead = .12, avg = 0, jumped = false;
+  function lead(m){
+    if (!cur || m.id !== cur.id || !el || el.tagName !== 'VIDEO') return;
+    ref = m;
+    if (m.p && el.paused) el.play().then(() => { $('big').hidden = true; }).catch(() => { $('big').hidden = false; });
+    if (!m.p){ if (!el.paused) el.pause(); $('big').hidden = true; if (Math.abs(el.currentTime - m.m) > .01) el.currentTime = m.m; }
+  }
+  $('big').onclick = () => { if (el && el.play) el.play().then(() => { $('big').hidden = true; }).catch(() => {}); };   // 省電力モードでは自動再生が止められる
+  function step(v, media, t){
+    const now = performance.now(); if (!ref || !ref.p || v.seeking || now < quiet) return;
+    const D = v.duration || 1e9, wrap = x => x - D * Math.round(x / D), d = wrap(media - (ref.m + (t + off - ref.d) / 1000));
+    if (Math.abs(d) > .3){ if (jumped) ahead = clamp(ahead - d * .6, 0, 1); let x = ref.m + (now + off - ref.d) / 1000 + ahead; v.currentTime = ((x % D) + D) % D; quiet = now + 700; avg = 0; jumped = true; return; }
+    if (jumped){ ahead = clamp(ahead - d * .6, 0, 1); jumped = false; }
+    avg += (d - avg) * .25; const r = Math.abs(avg) < .02 ? 1 : 1 - clamp(avg * 1.2, -.12, .12);
+    if (Math.abs(v.playbackRate - r) > .004) v.playbackRate = r;
+  }
+  function follow(v){
+    avg = 0; jumped = false;
+    if (v.requestVideoFrameCallback){ const f = (t, m) => { if (v !== el) return; step(v, m.mediaTime, due(m)); v.requestVideoFrameCallback(f); }; v.requestVideoFrameCallback(f); }
+    else v._iv = setInterval(() => { if (v !== el) return clearInterval(v._iv); step(v, v.currentTime, performance.now()); }, 60);
+  }
+  go = d => send({ k:'go', d });
+}
+HOST ? host() : child();
+</script>
+</body>
+</html>
